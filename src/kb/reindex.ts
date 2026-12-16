@@ -117,26 +117,51 @@ export async function reindexKnowledgeBase(
       return typeof row.content === 'string' ? row.content : ''
     })
 
-    let res: any
-    try {
-      res = await fetchImpl(buildModelUrl(embed.baseUrl, 'embed'), {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${embed.apiKey}`,
-        },
-        body: JSON.stringify({ model: embed.model, input: texts }),
-      })
-    } catch {
-      throw new Error('向量模型请求失败，请检查接口地址与网络状态')
+    const embedUrl = buildModelUrl(embed.baseUrl, 'embed')
+    const embedHeaders = {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${embed.apiKey}`,
+    }
+    const postEmbed = async (payloadBody: Record<string, unknown>): Promise<any> => {
+      try {
+        return await fetchImpl(embedUrl, {
+          method: 'POST',
+          headers: embedHeaders,
+          body: JSON.stringify(payloadBody),
+        })
+      } catch {
+        throw new Error('向量模型请求失败，请检查接口地址与网络状态')
+      }
+    }
+    const isOkRes = (resp: any): boolean => {
+      const code = Number(resp?.status)
+      return Boolean(resp?.ok) || (Number.isFinite(code) && code >= 200 && code < 400)
+    }
+    const snippetOf = async (resp: any): Promise<string> => {
+      try {
+        if (typeof resp?.text === 'function') return String((await resp.text()) ?? '')
+        if (typeof resp?.json === 'function') return JSON.stringify(await resp.json())
+      } catch {
+        /* ignore */
+      }
+      return ''
     }
 
-    const statusNum = Number(res?.status)
-    const ok =
-      Boolean(res?.ok) || (Number.isFinite(statusNum) && statusNum >= 200 && statusNum < 400)
-    if (!ok) {
+    let res: any = await postEmbed({ model: embed.model, input: texts })
+    if (!isOkRes(res)) {
+      const snippet = await snippetOf(res)
+      // NVIDIA 等非对称向量模型要求 input_type：仅针对该错误自动重试一次
+      if (/input_type|asymmetric/i.test(snippet)) {
+        res = await postEmbed({ model: embed.model, input: texts, input_type: 'passage' })
+      }
+    }
+    if (!isOkRes(res)) {
+      const statusNum = Number(res?.status)
       const statusLabel = Number.isFinite(statusNum) && statusNum > 0 ? `（HTTP ${statusNum}）` : ''
-      throw new Error(`向量模型请求失败${statusLabel}`)
+      const snippet = await snippetOf(res).catch(() => '')
+      throw new Error(
+        `向量模型请求失败${statusLabel}${snippet ? `：${snippet.slice(0, 160)}` : ''}`,
+      )
     }
 
     let payload: any

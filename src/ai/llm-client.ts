@@ -47,6 +47,8 @@ export interface LlmChatOptions {
 
 export interface LlmEmbedOptions {
   model?: string
+  /** 非对称向量模型（如 NVIDIA）的输入类型：文档 passage / 查询 query */
+  inputType?: 'passage' | 'query'
 }
 
 export interface LlmClient {
@@ -118,19 +120,115 @@ export function normalizeBaseUrl(raw: string): string {
 
 /**
  * 统一拼接模型接口完整 URL：
- * chat/vision → /chat/completions，embed → /embeddings，rerank → /rerank。
- * base 已以对应后缀结尾（忽略大小写）时不再重复拼接。
+ * chat/vision → /v1/chat/completions，embed → /v1/embeddings，rerank → /v1/rerank。
+ * - base 已以对应后缀结尾（忽略大小写）时不再重复拼接
+ * - base 只有域名/端口（无路径）时自动补 /v1（兼容 llama.cpp llama-server、OpenAI）
+ * - TEI 的 /embed、NVIDIA 的 /reranking、DashScope 的 /reranks 原样保留
  */
 export function buildModelUrl(baseUrl: string, kind: 'chat' | 'vision' | 'embed' | 'rerank'): string {
   const base = normalizeBaseUrl(baseUrl)
-  const suffix =
-    kind === 'embed' ? '/embeddings' : kind === 'rerank' ? '/rerank' : '/chat/completions'
   if (!base) return base
   const lower = base.toLowerCase()
-  const suffixLower = suffix.toLowerCase()
-  // 同时兼容已带后缀（可能大小写不同/带尾斜杠）的输入
-  if (lower.endsWith(suffixLower)) return base
-  return `${base}${suffix}`
+  const m = base.match(/^([a-z][a-z0-9+.-]*:\/\/[^/]+)(\/.*)?$/i)
+  const basePath = (m && m[2] ? m[2] : '').replace(/\/+$/, '')
+
+  if (kind === 'embed') {
+    if (lower.endsWith('/embeddings') || lower.endsWith('/embedding') || lower.endsWith('/embed')) {
+      return base
+    }
+    if (!basePath || basePath === '/') return `${base}/v1/embeddings`
+    return `${base}/embeddings`
+  }
+  if (kind === 'rerank') {
+    if (
+      lower.endsWith('/rerank') ||
+      lower.endsWith('/reranks') ||
+      lower.endsWith('/reranking')
+    ) {
+      return base
+    }
+    if (!basePath || basePath === '/') return `${base}/v1/rerank`
+    return `${base}/rerank`
+  }
+  // chat / vision
+  if (lower.endsWith('/chat/completions')) return base
+  if (!basePath || basePath === '/') return `${base}/v1/chat/completions`
+  return `${base}/chat/completions`
+}
+
+/** 是否已指向 TEI 原生 embedding 端点（/embed） */
+export function isTeiEmbedUrl(baseUrl: string): boolean {
+  const base = normalizeBaseUrl(baseUrl).toLowerCase()
+  return base.endsWith('/embed')
+}
+
+/** 推导 TEI 原生 embedding 端点：{base 去掉 /v1 或 /embeddings} + /embed */
+export function buildTeiEmbedUrl(baseUrl: string): string {
+  const base = normalizeBaseUrl(baseUrl)
+  if (!base) return base
+  if (/\/embed$/i.test(base)) return base
+  let stripped = base.replace(/\/(v1|v1beta\/openai)$/i, '')
+  stripped = stripped.replace(/\/embeddings?$/i, '')
+  return `${stripped}/embed`
+}
+
+/** 解析各种向量响应：OpenAI data、llama.cpp/TEI 顶层数组或对象数组、单对象 embedding */
+export function parseEmbeddingPayload(payload: any, expectedCount?: number): number[][] {
+  const toVec = (raw: any): number[] | null => {
+    const arr = raw && typeof raw === 'object' && Array.isArray(raw.values) ? raw.values : raw
+    if (!Array.isArray(arr) || arr.length === 0) return null
+    const vec = arr.map((v: any) => Number(v))
+    if (!vec.every((v) => Number.isFinite(v))) return null
+    return vec
+  }
+  const fromObjects = (list: any[]): number[][] => {
+    const mapped = list.map((item, i) => {
+      const idx = Number.isInteger(item?.index) ? Number(item.index) : i
+      const vec = toVec(item?.embedding ?? item)
+      return { idx, vec }
+    })
+    if (mapped.some((m) => m.vec === null)) {
+      throw new Error('向量模型返回格式异常：embedding 不是有效数值数组')
+    }
+    mapped.sort((a, b) => a.idx - b.idx)
+    return mapped.map((m) => m.vec as number[])
+  }
+
+  let vectors: number[][] | null = null
+  if (Array.isArray(payload)) {
+    if (payload.length === 0) throw new Error('向量模型返回空数组')
+    if (Array.isArray(payload[0]) || (payload[0] && Array.isArray(payload[0].values))) {
+      vectors = payload.map((item) => {
+        const vec = toVec(item)
+        if (!vec) throw new Error('向量模型返回格式异常：顶层数组元素不是向量')
+        return vec
+      })
+    } else if (typeof payload[0] === 'number') {
+      vectors = [payload]
+    } else {
+      vectors = fromObjects(payload)
+    }
+  } else if (payload && Array.isArray(payload.data)) {
+    vectors = fromObjects(payload.data)
+  } else if (payload && Array.isArray(payload.embeddings)) {
+    vectors =
+      Array.isArray(payload.embeddings[0]) ? payload.embeddings : fromObjects(payload.embeddings)
+  } else if (payload && Array.isArray(payload.output?.embeddings)) {
+    vectors =
+      Array.isArray(payload.output.embeddings[0])
+        ? payload.output.embeddings
+        : fromObjects(payload.output.embeddings)
+  } else if (payload && Array.isArray(payload.output?.data)) {
+    vectors = fromObjects(payload.output.data)
+  } else if (payload && (Array.isArray(payload.embedding) || Array.isArray(payload.embedding?.values))) {
+    const vec = toVec(payload.embedding)
+    vectors = vec ? [vec] : null
+  }
+  if (!vectors) throw new Error('向量模型返回格式异常：缺少 data 数组')
+  if (typeof expectedCount === 'number' && vectors.length !== expectedCount) {
+    throw new Error(`向量模型返回数量不匹配：期望 ${expectedCount}，实际 ${vectors.length}`)
+  }
+  return vectors
 }
 
 function decryptStoredSecret(enc: string | null | undefined, secretKey?: Buffer | null): string {
@@ -404,11 +502,11 @@ export function createLlmClient(config: LlmConfig, opts: CreateLlmClientOptions 
     return msg.split(key).join('***')
   }
 
-  async function doFetch(ep: ResolvedEndpoint, body: unknown): Promise<Response> {
+  async function doFetch(ep: ResolvedEndpoint, body: unknown, urlOverride?: string): Promise<Response> {
     requireConfigured(ep)
     const timeoutMs = timeoutFor(ep)
     const t = buildTimeoutSignal(timeoutMs)
-    const url = buildModelUrl(ep.baseUrl, ep.kind)
+    const url = urlOverride || buildModelUrl(ep.baseUrl, ep.kind)
     try {
       return (await fetchImpl(url, {
         method: 'POST',
@@ -600,32 +698,93 @@ export function createLlmClient(config: LlmConfig, opts: CreateLlmClientOptions 
     requireConfigured(embedEndpoint)
     const inputs = Array.isArray(texts) ? texts.map((t) => String(t ?? '')) : []
     if (inputs.length === 0) return []
-    const body = { model: options?.model || embedEndpoint.model, input: inputs }
-    const res = await doFetch(embedEndpoint, body)
-    await assertOk(res, '向量化')
-    let payload: any
-    try {
-      payload = typeof (res as any).json === 'function' ? await (res as any).json() : JSON.parse(await (res as any).text())
-    } catch (err: any) {
-      throw new Error(`向量模型响应解析失败：${String(err?.message ?? err)}`)
+    const model = options?.model || embedEndpoint.model
+
+    const requestEmbed = async (
+      url: string,
+      body: Record<string, unknown>,
+    ): Promise<{
+      ok: boolean
+      status: number
+      text: string
+      payload: any
+      url: string
+    }> => {
+      const res: any = await doFetch(embedEndpoint, body, url)
+      const status = statusOf(res)
+      const ok = isOkResponse(res)
+      let text = ''
+      let payload: any = null
+      try {
+        if (typeof res?.text === 'function') {
+          text = String((await res.text()) ?? '')
+          if (text.trim()) {
+            try {
+              payload = JSON.parse(text)
+            } catch {
+              payload = null
+            }
+          }
+        }
+        if (!text && typeof res?.json === 'function') {
+          payload = await res.json()
+          try {
+            text = JSON.stringify(payload) ?? ''
+          } catch {
+            text = ''
+          }
+        }
+      } catch {
+        /* 正文读取失败交给上层报错 */
+      }
+      return { ok, status, text, payload, url }
     }
-    const data = payload?.data
-    if (!Array.isArray(data)) throw new Error('向量模型返回格式异常：缺少 data 数组')
-    const ordered = data
-      .map((item: any, i: number) => ({
-        index: Number.isInteger(item?.index) ? Number(item.index) : i,
-        embedding: item?.embedding,
-      }))
-      .sort((a: any, b: any) => a.index - b.index)
-    const vectors: number[][] = []
-    for (const item of ordered) {
-      if (!Array.isArray(item.embedding)) throw new Error('向量模型返回格式异常：embedding 不是数组')
-      vectors.push(item.embedding.map((v: any) => Number(v)))
+
+    type EmbedAttempt = Awaited<ReturnType<typeof requestEmbed>>
+    const teiMode = isTeiEmbedUrl(embedEndpoint.baseUrl)
+    let attempt: EmbedAttempt
+    if (teiMode) {
+      // TEI 原生协议：POST {base}/embed，请求 {inputs} 不含 model，响应顶层数组
+      attempt = await requestEmbed(buildTeiEmbedUrl(embedEndpoint.baseUrl), { inputs })
+    } else {
+      const primaryUrl = buildModelUrl(embedEndpoint.baseUrl, 'embed')
+      // 首个请求保持 OpenAI/硅基流动最简标准体 {model, input}
+      attempt = await requestEmbed(primaryUrl, { model, input: inputs })
+      // NVIDIA 非对称模型要求 input_type：仅针对该错误自动重试
+      if (!attempt.ok && /input_type|asymmetric/i.test(attempt.text)) {
+        attempt = await requestEmbed(primaryUrl, {
+          model,
+          input: inputs,
+          input_type: options?.inputType === 'query' ? 'query' : 'passage',
+        })
+      }
+      // TEI / 路由不匹配兜底：404/405 或明确提示 inputs/TEI 时改走 /embed + {inputs}
+      if (
+        !attempt.ok &&
+        (attempt.status === 404 ||
+          attempt.status === 405 ||
+          /(?:require|missing|expected|unknown)[^\n]{0,30}inputs|"inputs"|unknown field[^\n]{0,20}model|route not found/i.test(
+            attempt.text,
+          )) &&
+        !isTeiEmbedUrl(primaryUrl)
+      ) {
+        attempt = await requestEmbed(buildTeiEmbedUrl(embedEndpoint.baseUrl), { inputs })
+      }
     }
-    if (vectors.length !== inputs.length) {
-      throw new Error(`向量模型返回数量不匹配：期望 ${inputs.length}，实际 ${vectors.length}`)
+
+    if (!attempt.ok) {
+      const snippet = scrubKey(attempt.text, embedEndpoint.apiKey).slice(0, 300)
+      throw new Error(`LLM 向量化失败（HTTP ${attempt.status}）${snippet ? `：${snippet}` : ''}`)
     }
-    return vectors
+    let payload = attempt.payload
+    if (payload === null) {
+      try {
+        payload = JSON.parse(attempt.text)
+      } catch (err: any) {
+        throw new Error(`向量模型响应解析失败：${String(err?.message ?? err)}`)
+      }
+    }
+    return parseEmbeddingPayload(payload, inputs.length)
   }
 
   function isConfigured(): boolean {

@@ -16,7 +16,8 @@ import {
 import { PERMISSION_DENIED_ERROR } from '../../auth/permissions.js'
 import type { SessionUserRow } from '../../auth/session.js'
 import { reindexKnowledgeBase } from '../../kb/reindex.js'
-import { buildModelUrl } from '../../ai/llm-client.js'
+import { buildModelUrl, buildTeiEmbedUrl, isTeiEmbedUrl } from '../../ai/llm-client.js'
+import { buildRerankCandidates, resolveRerankRequest } from '../../kb/rerank.js'
 import { writeAuditLog } from '../../ledger/db.js'
 import { listBackups } from '../../ops/backup.js'
 import type { AppSettingsRow, AuditLogRow, QaFeedbackRow } from '../../ledger/types.js'
@@ -527,8 +528,20 @@ async function readProbeBody(resp: any): Promise<{ text: string; payload: any }>
   return { text, payload }
 }
 
-// 解析向量维度：兼容 OpenAI data[0].embedding / output.embeddings / Base64 浮点数组
+// 解析向量维度：兼容 OpenAI data[0].embedding / llama.cpp·TEI 顶层数组 / Base64 浮点数组
 function extractEmbedDim(payload: any): number | null {
+  if (Array.isArray(payload)) {
+    if (payload.length === 0) return null
+    const first: any = payload[0]
+    if (Array.isArray(first)) return first.length
+    if (first && typeof first === 'object') {
+      if (Array.isArray(first.embedding)) return first.embedding.length
+      if (Array.isArray(first.embedding?.values)) return first.embedding.values.length
+      if (Array.isArray(first.values)) return first.values.length
+    }
+    if (typeof first === 'number') return payload.length
+    return null
+  }
   if (!payload || typeof payload !== 'object') return null
   const candidates: unknown[] = [
     payload?.data?.[0]?.embedding,
@@ -583,19 +596,22 @@ function buildProbeRequest(
 ): { url: string; payload: Record<string, unknown> } {
   const url = buildModelUrl(endpoint.baseUrl, target)
   if (target === 'embed') {
+    // TEI 原生端点：POST {base}/embed，请求 {inputs} 不含 model
+    if (isTeiEmbedUrl(endpoint.baseUrl)) {
+      return { url, payload: { inputs: ['测试连通'] } }
+    }
     // input 必须为字符串，且不附带 dimensions / encoding_format 等额外字段
     return { url, payload: { model: endpoint.model, input: '测试连通' } }
   }
   if (target === 'rerank') {
-    return {
-      url,
-      payload: {
-        model: endpoint.model,
-        query: '测试连通',
-        documents: ['测试文档一', '测试文档二'],
-        top_n: endpoint.topN ?? 2,
-      },
-    }
+    const spec = resolveRerankRequest({
+      baseUrl: endpoint.baseUrl,
+      model: endpoint.model,
+      query: '测试连通',
+      documents: ['测试文档一', '测试文档二'],
+      topN: endpoint.topN ?? 2,
+    })
+    return { url: spec.url, payload: spec.payload }
   }
   if (target === 'vision') {
     return {
@@ -655,7 +671,19 @@ async function probeAiEndpoint(
     const error = '未配置接口地址'
     return finish({ error, errorDetail: clampText(scrubSecrets(error, secrets), PROBE_DETAIL_MAX) })
   }
-  const targetUrl = buildModelUrl(endpoint.baseUrl, target)
+  const isTeiBase = isEmbed && isTeiEmbedUrl(endpoint.baseUrl)
+  type ProbeAttempt = { url: string; payload: Record<string, unknown>; protocol?: string }
+  const attempts: ProbeAttempt[] =
+    target === 'rerank'
+      ? buildRerankCandidates({
+          baseUrl: endpoint.baseUrl,
+          model: endpoint.model,
+          query: '测试连通',
+          documents: ['测试文档一', '测试文档二'],
+          topN: endpoint.topN ?? 2,
+        }).map((c) => ({ url: c.url, payload: c.payload, protocol: c.protocol }))
+      : [{ ...buildProbeRequest(target, endpoint) }]
+  let targetUrl = attempts[0]?.url ?? buildModelUrl(endpoint.baseUrl, target)
   if (!endpoint.apiKey) {
     const error = '未配置 API Key'
     return finish({
@@ -665,7 +693,6 @@ async function probeAiEndpoint(
     })
   }
 
-  const { url, payload } = buildProbeRequest(target, endpoint)
   const headers = {
     'Content-Type': 'application/json',
     Authorization: `Bearer ${endpoint.apiKey}`,
@@ -680,22 +707,73 @@ async function probeAiEndpoint(
   if (typeof (timer as any).unref === 'function') (timer as any).unref()
 
   try {
-    const resp: any = await fetchImpl(url, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify(payload),
-      signal: controller.signal,
-    })
-    const statusNum = Number(resp?.status)
-    const httpStatus = Number.isFinite(statusNum) && statusNum > 0 ? statusNum : null
-    const ok = Boolean(resp?.ok) || (httpStatus !== null && httpStatus >= 200 && httpStatus < 400)
-    const body = await readProbeBody(resp)
+    let currentUrl = attempts[0]?.url ?? buildModelUrl(endpoint.baseUrl, target)
+    const send = async (url: string, reqPayload: Record<string, unknown>): Promise<any> => {
+      currentUrl = url
+      targetUrl = url
+      return fetchImpl(url, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(reqPayload),
+        signal: controller.signal,
+      })
+    }
+    const readResult = async (resp: any): Promise<{
+      ok: boolean
+      httpStatus: number | null
+      body: { text: string; payload: any }
+    }> => {
+      const statusNum = Number(resp?.status)
+      const httpStatus = Number.isFinite(statusNum) && statusNum > 0 ? statusNum : null
+      const ok = Boolean(resp?.ok) || (httpStatus !== null && httpStatus >= 200 && httpStatus < 400)
+      return { ok, httpStatus, body: await readProbeBody(resp) }
+    }
+    const retryableStatus = (status: number | null): boolean =>
+      status === 400 || status === 404 || status === 405 || status === 415 || status === 422
+
+    let current = await readResult(await send(attempts[0].url, attempts[0].payload))
+    // NVIDIA 等非对称向量模型要求 input_type：首个最简请求明确报缺该参数时自动重试一次
+    if (
+      !current.ok &&
+      target === 'embed' &&
+      !isTeiBase &&
+      /input_type|asymmetric/i.test(current.body.text || '')
+    ) {
+      const retryPayload = {
+        model: endpoint.model,
+        input: ['测试连通'],
+        input_type: 'passage',
+      }
+      current = await readResult(await send(currentUrl, retryPayload))
+    }
+    // TEI / 路由不匹配兜底：标准 /embeddings 遇到 404/405 或明确报缺 inputs 时尝试 /embed + {inputs}
+    if (!current.ok && target === 'embed' && !isTeiBase) {
+      const status = current.httpStatus
+      const text = current.body.text || ''
+      const teiUrl = buildTeiEmbedUrl(endpoint.baseUrl)
+      if (
+        teiUrl !== currentUrl &&
+        ((status !== null && (status === 404 || status === 405)) ||
+          /inputs/i.test(text))
+      ) {
+        current = await readResult(await send(teiUrl, { inputs: ['测试连通'] }))
+      }
+    }
+    // 精排协议兜底：标准 /rerank 失败时依次尝试根路径 /rerank 与 TEI 请求体
+    if (!current.ok && target === 'rerank' && attempts.length > 1) {
+      for (let i = 1; i < attempts.length; i++) {
+        if (!retryableStatus(current.httpStatus)) break
+        current = await readResult(await send(attempts[i].url, attempts[i].payload))
+        if (current.ok) break
+      }
+    }
+    const { ok, httpStatus, body } = current
     const failMessage = httpStatus !== null ? `接口返回异常（HTTP ${httpStatus}）` : '接口返回异常'
     // 成功时不再回显响应正文，仅在失败时提供上游错误片段（截断 240 并脱敏）
     const detailSource = ok ? '' : body.text ? body.text : failMessage
     const patch: Record<string, unknown> = {
       ok,
-      targetUrl: url,
+      targetUrl: currentUrl,
       httpStatus,
       errorDetail: clampText(scrubSecrets(detailSource, secrets), PROBE_DETAIL_MAX),
       ...(httpStatus !== null ? { status: httpStatus } : {}),
@@ -712,7 +790,7 @@ async function probeAiEndpoint(
     const safeMsg = clampText(scrubSecrets(rawMsg, secrets), 200)
     const error = `连通测试失败：${safeMsg || '网络异常或服务不可达'}`
     return finish({
-      targetUrl: url,
+      targetUrl,
       httpStatus: null,
       error,
       errorDetail: clampText(scrubSecrets(rawMsg, secrets), PROBE_DETAIL_MAX),

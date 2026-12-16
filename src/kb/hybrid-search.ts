@@ -19,6 +19,14 @@ export interface HybridSearchOptions {
   expandWindow?: boolean
   maxExpandedChars?: number
   queryVector?: number[] | Float32Array
+  /** 维度混存 / 查询维度不一致时的提示回调（如「需重建索引」） */
+  onNotice?: (message: string) => void
+}
+
+export interface EmbedDimCheckResult {
+  consistent: boolean
+  dims: number[]
+  message: string
 }
 
 export interface HybridSearchAsyncOptions extends HybridSearchOptions {
@@ -176,6 +184,50 @@ function loadSpaceVectors(db: Db, spaceIds: number[]): CachedVector[] {
   return vectors
 }
 
+const warnedDimNotices = new Set<string>()
+
+/**
+ * 检索前校验授权空间内向量维度一致性：
+ * - 多维度混存（如换过向量模型但只重建了部分切片）→ consistent=false 并返回「需重建索引」提示
+ * - 传入 queryVector 且与索引维度不一致同样视为不一致
+ */
+export function checkEmbedDimConsistency(
+  db: Db,
+  allowedSpaceIds: number[],
+  queryVector?: number[] | Float32Array,
+): EmbedDimCheckResult {
+  const spaceIds = normalizeSpaceIds(allowedSpaceIds)
+  if (spaceIds.length === 0) return { consistent: true, dims: [], message: '' }
+  let rows: Array<{ dim: number }> = []
+  try {
+    const sql = `SELECT DISTINCT embed_dim AS dim FROM kb_chunks
+                 WHERE space_id IN (${spaceIds.map(() => '?').join(', ')})
+                   AND embedding IS NOT NULL AND embed_dim > 0
+                 ORDER BY embed_dim ASC`
+    rows = cachedStatement(db, sql).all(...spaceIds) as Array<{ dim: number }>
+  } catch {
+    return { consistent: true, dims: [], message: '' }
+  }
+  const dims = rows.map((r) => Number(r.dim)).filter((n) => Number.isFinite(n) && n > 0)
+  if (dims.length === 0) return { consistent: true, dims, message: '' }
+  if (dims.length > 1) {
+    return {
+      consistent: false,
+      dims,
+      message: `检测到知识库向量维度不一致（${dims.join(' / ')} 维混存），需重建索引`,
+    }
+  }
+  const qLen = queryVector && queryVector.length > 0 ? queryVector.length : 0
+  if (qLen > 0 && dims[0] !== qLen) {
+    return {
+      consistent: false,
+      dims,
+      message: `当前查询向量维度（${qLen} 维）与索引维度（${dims[0]} 维）不一致，需重建索引`,
+    }
+  }
+  return { consistent: true, dims, message: '' }
+}
+
 function vectorRecall(
   queryVec: Float32Array,
   vectors: CachedVector[],
@@ -224,8 +276,18 @@ function collectCandidates(
       }
     }
     if (nonZero) {
-      const vectors = loadSpaceVectors(db, spaceIds)
-      vecHits = vectorRecall(queryVec, vectors, vectorLimit)
+      // 检索前校验 embed_dim 一致性：混存或查询维度不一致时跳过向量通道并给出重建提示（不中断 FTS 检索）
+      const dimCheck = checkEmbedDimConsistency(db, spaceIds, queryVec)
+      if (!dimCheck.consistent) {
+        opts.onNotice?.(dimCheck.message)
+        if (!warnedDimNotices.has(dimCheck.message)) {
+          warnedDimNotices.add(dimCheck.message)
+          console.warn(`[检索] ${dimCheck.message}`)
+        }
+      } else {
+        const vectors = loadSpaceVectors(db, spaceIds)
+        vecHits = vectorRecall(queryVec, vectors, vectorLimit)
+      }
     }
   }
 

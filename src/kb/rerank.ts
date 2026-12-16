@@ -1,5 +1,6 @@
-// 可选「检索精排模型」调用：标准 /rerank 接口（兼容硅基流动 / Jina / Cohere / 百炼）
-import { buildModelUrl } from '../ai/llm-client.js'
+// 可选「检索精排模型」调用：自动兼容标准 /rerank、TEI、DashScope 原生与 NVIDIA NIM 协议
+// 参考 hivemtk 的协议判定与请求/响应转换，仅保留极简纯 TypeScript 实现。
+import { buildModelUrl, normalizeBaseUrl } from '../ai/llm-client.js'
 
 export interface RerankCallInput {
   baseUrl: string
@@ -17,20 +18,234 @@ export interface RerankCallResult {
   score: number
 }
 
+export type RerankProtocol = 'standard' | 'tei' | 'dashscope' | 'nvidia'
+
+export interface RerankCandidateRequest {
+  protocol: RerankProtocol
+  url: string
+  payload: Record<string, unknown>
+}
+
 const DEFAULT_RERANK_TIMEOUT_MS = 6000
 
-/** 从各家响应结构中提取结果数组：results / data / output.results */
-function extractResultArray(payload: any): any[] | null {
+function parseUrlParts(raw: string): { origin: string; host: string; path: string } {
+  const base = normalizeBaseUrl(raw)
+  try {
+    const u = new URL(base)
+    return {
+      origin: `${u.protocol}//${u.host}`,
+      host: u.hostname.toLowerCase(),
+      path: u.pathname.replace(/\/+$/, ''),
+    }
+  } catch {
+    return { origin: base, host: '', path: '' }
+  }
+}
+
+function isDashscopeNative(base: string, model: string): boolean {
+  const { host, path } = parseUrlParts(base)
+  if (!host) return false
+  if (path.includes('/services/rerank/')) return true
+  if (host === 'dashscope.aliyuncs.com') return true
+  if (host.endsWith('.maas.aliyuncs.com')) {
+    // 工作空间 MaaS 域名：带 compatible-mode/compatible-api 走 OpenAI 兼容（/reranks），否则原生
+    if (/compatible-(mode|api)/i.test(path)) return false
+    return true
+  }
+  return false
+}
+
+function isNvidiaRerank(base: string, model: string): boolean {
+  const { host, path } = parseUrlParts(base)
+  if (path.includes('/retrieval/')) return true
+  if (host === 'ai.api.nvidia.com' || host === 'integrate.api.nvidia.com') {
+    if (/rerank/i.test(model) || path.includes('/retrieval')) return true
+  }
+  return false
+}
+
+function completeDashscopeNativeEndpoint(base: string): string {
+  const { origin, path } = parseUrlParts(base)
+  if (path.includes('/services/rerank/')) return normalizeBaseUrl(base)
+  if (path.endsWith('/api/v1')) {
+    return `${origin}${path}/services/rerank/text-rerank/text-rerank`
+  }
+  return `${origin}/api/v1/services/rerank/text-rerank/text-rerank`
+}
+
+function nvidiaEndpoint(base: string, model: string): string {
+  const normalized = normalizeBaseUrl(base)
+  const { origin, path } = parseUrlParts(normalized)
+  if (/\/reranking$/i.test(path)) return normalized
+  if (path.includes('/retrieval/')) return `${normalized}/reranking`
+  const slug = String(model ?? '').trim().replace(/^nvidia\//i, '')
+  // base 可能只到域名或带 /v1，统一落到 {origin}/v1/retrieval/nvidia/{model}/reranking
+  return `${origin}/v1/retrieval/nvidia/${slug}/reranking`
+}
+
+/**
+ * 生成按优先级排列的重排请求候选：
+ * 1) 标准 /rerank（OpenAI / 硅基流动 / Jina / Cohere / llama.cpp / 百炼兼容）
+ * 2) llama.cpp 根路径 /rerank（当主候选被补了 /v1 时）
+ * 3) TEI 原生 {query,texts,truncate}（同路径）
+ * DashScope 原生与 NVIDIA NIM 直接生成对应单一协议请求。
+ */
+export function buildRerankCandidates(input: {
+  baseUrl: string
+  model: string
+  query: string
+  documents: string[]
+  topN: number
+}): RerankCandidateRequest[] {
+  const baseUrl = normalizeBaseUrl(input.baseUrl)
+  const model = String(input.model ?? '').trim()
+  const query = String(input.query ?? '')
+  const documents = Array.isArray(input.documents) ? input.documents : []
+  const topN = Math.max(1, Math.floor(Number(input.topN) || 6))
+
+  if (isDashscopeNative(baseUrl, model)) {
+    const url = completeDashscopeNativeEndpoint(baseUrl)
+    return [
+      {
+        protocol: 'dashscope',
+        url,
+        payload: {
+          model,
+          input: { query, documents },
+          parameters: { return_documents: false },
+        },
+      },
+    ]
+  }
+
+  if (isNvidiaRerank(baseUrl, model)) {
+    return [
+      {
+        protocol: 'nvidia',
+        url: nvidiaEndpoint(baseUrl, model),
+        payload: {
+          model,
+          query: { text: query },
+          passages: documents.map((text) => ({ text })),
+        },
+      },
+    ]
+  }
+
+  let primaryUrl = buildModelUrl(baseUrl, 'rerank')
+  const parts = parseUrlParts(baseUrl)
+  // 工作空间 MaaS 的 OpenAI 兼容精排端点为复数 /reranks
+  if (
+    parts.host.endsWith('.maas.aliyuncs.com') &&
+    /compatible-(mode|api)/i.test(parts.path) &&
+    /\/rerank$/i.test(primaryUrl)
+  ) {
+    primaryUrl = `${primaryUrl}s`
+  }
+
+  const standardBody = { model, query, documents, top_n: topN }
+  const teiBody = { query, texts: documents, truncate: true }
+  const candidates: RerankCandidateRequest[] = [
+    { protocol: 'standard', url: primaryUrl, payload: standardBody },
+  ]
+  // 仅当主候选是以 /v1/rerank 结尾时，补充根路径候选（llama.cpp server 根 /rerank / TEI 无 /v1）
+  if (/\/v1\/rerank$/i.test(primaryUrl)) {
+    const altRoot = primaryUrl.replace(/\/v1\/rerank$/i, '/rerank')
+    candidates.push({ protocol: 'standard', url: altRoot, payload: standardBody })
+    candidates.push({ protocol: 'tei', url: altRoot, payload: teiBody })
+  } else {
+    candidates.push({ protocol: 'tei', url: primaryUrl, payload: teiBody })
+  }
+  return candidates
+}
+
+export function resolveRerankRequest(input: {
+  baseUrl: string
+  model: string
+  query: string
+  documents: string[]
+  topN: number
+}): RerankCandidateRequest {
+  return buildRerankCandidates(input)[0]
+}
+
+function sigmoid(x: number): number {
+  if (!Number.isFinite(x)) return 0
+  if (x >= 0) return 1 / (1 + Math.exp(-x))
+  const e = Math.exp(x)
+  return e / (1 + e)
+}
+
+function pickScore(item: any, protocol: RerankProtocol): number {
+  if (protocol === 'nvidia') {
+    if (item?.logit !== undefined && item?.logit !== null) {
+      const n = Number(item.logit)
+      return Number.isFinite(n) ? sigmoid(n) : 0
+    }
+    if (item?.relevance_score !== undefined) {
+      const n = Number(item.relevance_score)
+      return Number.isFinite(n) ? n : 0
+    }
+  }
+  const raw = item?.relevance_score ?? item?.score ?? item?.relevance ?? item?.logit ?? 0
+  const n = Number(raw)
+  return Number.isFinite(n) ? n : 0
+}
+
+function extractResultArray(payload: any, protocol: RerankProtocol): any[] | null {
+  if (protocol === 'dashscope') {
+    if (Array.isArray(payload?.output?.results)) return payload.output.results
+    return null
+  }
+  if (protocol === 'nvidia') {
+    if (Array.isArray(payload?.rankings)) return payload.rankings
+    return null
+  }
+  if (Array.isArray(payload)) return payload
   if (Array.isArray(payload?.results)) return payload.results
   if (Array.isArray(payload?.data)) return payload.data
   if (Array.isArray(payload?.output?.results)) return payload.output.results
   return null
 }
 
-function pickScore(item: any): number {
-  const raw = item?.relevance_score ?? item?.score ?? item?.relevance ?? 0
-  const n = Number(raw)
-  return Number.isFinite(n) ? n : 0
+function parseRerankPayload(
+  protocol: RerankProtocol,
+  payload: any,
+  documentsLength: number,
+): RerankCallResult[] | null {
+  if (!payload || typeof payload !== 'object') {
+    // 顶层数组也是合法响应
+    if (!Array.isArray(payload)) return null
+  }
+  if (protocol === 'dashscope' && typeof payload?.code === 'string' && payload.code.trim()) {
+    return null
+  }
+  if (protocol === 'nvidia' && payload?.error && payload.error.message) return null
+  if (payload?.error && typeof payload.error === 'object' && payload.error.message) return null
+  if (payload?.ok === false) return null
+
+  const rawList = extractResultArray(payload, protocol)
+  if (!rawList) return null
+
+  const byIndex = new Map<number, number>()
+  for (let i = 0; i < rawList.length; i++) {
+    const item = rawList[i]
+    if (!item || typeof item !== 'object') continue
+    const idx = item.index === undefined || item.index === null ? i : Number(item.index)
+    if (!Number.isInteger(idx) || idx < 0 || idx >= documentsLength) continue
+    const score = pickScore(item, protocol)
+    const prev = byIndex.get(idx)
+    if (prev === undefined || score > prev) byIndex.set(idx, score)
+  }
+  if (byIndex.size === 0) return null
+
+  return Array.from(byIndex.entries())
+    .map(([index, score]) => ({ index, score }))
+    .sort((a, b) => b.score - a.score || a.index - b.index)
+}
+
+function canRetryRerankStatus(status: number): boolean {
+  return status === 400 || status === 404 || status === 405 || status === 415 || status === 422
 }
 
 export async function callRerank(input: RerankCallInput): Promise<RerankCallResult[] | null> {
@@ -45,69 +260,71 @@ export async function callRerank(input: RerankCallInput): Promise<RerankCallResu
       ? input.timeoutMs
       : DEFAULT_RERANK_TIMEOUT_MS
   const fetchImpl = input?.fetchImpl ?? globalThis.fetch
-  const url = buildModelUrl(baseUrl, 'rerank')
   const topN = Number.isFinite(Number(input?.topN)) ? Math.max(1, Math.floor(Number(input.topN))) : 6
+  const candidates = buildRerankCandidates({
+    baseUrl,
+    model: String(input?.model ?? '').trim(),
+    query,
+    documents,
+    topN,
+  })
 
-  const controller = new AbortController()
-  let timedOut = false
-  const timer = setTimeout(() => {
-    timedOut = true
-    controller.abort()
-  }, timeoutMs)
-  if (typeof (timer as any).unref === 'function') (timer as any).unref()
+  let lastReason = '无可用响应'
+  for (let ci = 0; ci < candidates.length; ci++) {
+    const cand = candidates[ci]
+    const controller = new AbortController()
+    let timedOut = false
+    const timer = setTimeout(() => {
+      timedOut = true
+      controller.abort()
+    }, timeoutMs)
+    if (typeof (timer as any).unref === 'function') (timer as any).unref()
 
-  let res: Response | any
-  try {
-    res = await fetchImpl(url, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${apiKey}`,
-      },
-      body: JSON.stringify({
-        model: String(input?.model ?? '').trim(),
-        query,
-        documents,
-        top_n: topN,
-      }),
-      signal: controller.signal,
-    })
-  } catch (err: any) {
-    const reason = timedOut
-      ? `请求超时（${timeoutMs}ms）`
-      : String(err?.name === 'AbortError' ? '请求已中止' : (err?.message ?? err))
-    // 错误信息严禁回显 API Key
-    throw new Error(reason.split(apiKey).join('***'))
-  } finally {
-    clearTimeout(timer)
-  }
+    let res: any
+    let status = 0
+    try {
+      res = await fetchImpl(cand.url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${apiKey}`,
+        },
+        body: JSON.stringify(cand.payload),
+        signal: controller.signal,
+      })
+      status = Number(res?.status) || (res?.ok === false ? 0 : 200)
+    } catch (err: any) {
+      const reason = timedOut
+        ? `请求超时（${timeoutMs}ms）`
+        : String(err?.name === 'AbortError' ? '请求已中止' : (err?.message ?? err))
+      // 网络错误 / 超时不重试、不中断；错误信息严禁回显 API Key
+      throw new Error(reason.split(apiKey).join('***'))
+    } finally {
+      clearTimeout(timer)
+    }
 
-  if (!res || res.ok === false || (typeof res.status === 'number' && res.status >= 400)) return null
+    const ok =
+      Boolean(res?.ok) || (Number.isFinite(status) && status >= 200 && status < 400)
+    if (!ok) {
+      lastReason = `HTTP ${status || '未知'}`
+      if (canRetryRerankStatus(status) && ci < candidates.length - 1) continue
+      return null
+    }
 
-  let payload: any
-  try {
-    payload = typeof res.json === 'function' ? await res.json() : JSON.parse(String(await res.text()))
-  } catch {
+    let payload: any
+    try {
+      if (typeof res.json === 'function') payload = await res.json()
+      else payload = JSON.parse(String(await res.text()))
+    } catch {
+      lastReason = '响应不是合法 JSON'
+      if (ci < candidates.length - 1) continue
+      return null
+    }
+    const parsed = parseRerankPayload(cand.protocol, payload, documents.length)
+    if (parsed && parsed.length > 0) return parsed
+    lastReason = '响应无可用精排结果'
+    if (ci < candidates.length - 1) continue
     return null
   }
-  if (payload && payload.ok === false) return null
-
-  const rawList = extractResultArray(payload)
-  if (!rawList) return null
-
-  const byIndex = new Map<number, number>()
-  for (let i = 0; i < rawList.length; i++) {
-    const item = rawList[i]
-    if (!item || typeof item !== 'object') continue
-    const idx = item.index === undefined || item.index === null ? i : Number(item.index)
-    if (!Number.isInteger(idx) || idx < 0 || idx >= documents.length) continue
-    const score = pickScore(item)
-    const prev = byIndex.get(idx)
-    if (prev === undefined || score > prev) byIndex.set(idx, score)
-  }
-  if (byIndex.size === 0) return null
-
-  return Array.from(byIndex.entries())
-    .map(([index, score]) => ({ index, score }))
-    .sort((a, b) => b.score - a.score || a.index - b.index)
+  throw new Error(lastReason)
 }

@@ -354,6 +354,7 @@ function expirationCitation(row: ExpirationWithDays, index: number): Citation {
 export interface ExecuteToolOptions {
   fetchImpl?: typeof fetch
   secretKey?: Buffer | null
+  onNotice?: (message: string) => void
 }
 
 export async function executeTool(
@@ -549,6 +550,7 @@ export async function executeTool(
             ? (rawVec as number[])
             : undefined
         const limit = argInt(safeArgs, ['limit'], 1, 20) ?? 6
+        const notices: string[] = []
         // 异步混合检索：已开启「检索精排模型」时先精排，失败/超时自动回退原排序
         const hits = await hybridSearchAsync(db, {
           query,
@@ -557,6 +559,10 @@ export async function executeTool(
           queryVector,
           fetchImpl: opts?.fetchImpl,
           secretKey: opts?.secretKey ?? null,
+          onNotice: (message) => {
+            notices.push(message)
+            opts?.onNotice?.(message)
+          },
         })
         const citations: Citation[] = hits.map((hit, i) => ({
           index: i + 1,
@@ -574,7 +580,12 @@ export async function executeTool(
         }))
         return {
           ok: true,
-          data: { hits, count: hits.length, allowed_space_ids: allowedSpaceIds },
+          data: {
+            hits,
+            count: hits.length,
+            allowed_space_ids: allowedSpaceIds,
+            ...(notices.length > 0 ? { warning: notices.join('；') } : {}),
+          },
           citations,
           cards: [],
         }
@@ -1073,7 +1084,7 @@ export async function handleChatSend(input: ChatSendInput): Promise<ChatSendResu
     }
     if (execArgs.queryVector === undefined && llmReady && typeof llm.embed === 'function') {
       try {
-        const vectors = await llm.embed([String(execArgs.query)])
+        const vectors = await llm.embed([String(execArgs.query)], { inputType: 'query' })
         if (Array.isArray(vectors) && Array.isArray(vectors[0]) && vectors[0].length > 0) {
           execArgs.queryVector = vectors[0]
         }
@@ -1091,9 +1102,13 @@ export async function handleChatSend(input: ChatSendInput): Promise<ChatSendResu
     emitStatus('querying_ledger', '正在查询合同与收款台账...')
   }
 
+  const runtimeNotices: string[] = []
   const toolResult = await executeTool(db, user, toolName, execArgs, {
     fetchImpl: input.fetchImpl,
     secretKey: input.secretKey ?? null,
+    onNotice: (message) => {
+      if (message) runtimeNotices.push(message)
+    },
   })
 
   if (!toolResult.ok) {
@@ -1155,6 +1170,17 @@ export async function handleChatSend(input: ChatSendInput): Promise<ChatSendResu
       reply = buildLocalAnswer(toolName, citations)
       emit('delta', { text: reply })
     }
+  }
+
+  // 向量维度混存 / 查询维度不一致时，在回答末尾追加清晰的「需重建索引」提示
+  const warning =
+    toolName === 'search_kb'
+      ? String(data?.warning ?? (runtimeNotices.length > 0 ? runtimeNotices.join('；') : '') ?? '')
+      : ''
+  if (warning && !reply.includes('需重建索引')) {
+    const suffix = `\n\n提示：${warning}`
+    reply += suffix
+    emit('delta', { text: suffix })
   }
 
   return finish(reply, { citations, cards, draft: null })
