@@ -1,0 +1,527 @@
+import { mkdirSync } from 'node:fs'
+import { dirname } from 'node:path'
+import Database from 'better-sqlite3'
+import { applySqlitePragmas } from '../perf/sqlite-pragmas.js'
+import type { MountSpaceRow, UserRow } from './types.js'
+
+export type Db = Database.Database
+export type { Database }
+
+export const MANUAL_SPACE_CODE = 'manual_public'
+export const MANUAL_SPACE_NAME = '公共知识库'
+
+// WORK-ORDER §3 完整 DDL（建表 / 索引 / 视图 / FTS5 虚表），全部幂等
+export const SCHEMA_DDL = `
+-- ==================== 1. 认证与双维权限 ====================
+CREATE TABLE IF NOT EXISTS users (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  username TEXT NOT NULL UNIQUE,
+  display_name TEXT NOT NULL,
+  password_hash TEXT NOT NULL,
+  is_admin INTEGER NOT NULL DEFAULT 0,
+  can_view_finance INTEGER NOT NULL DEFAULT 0,
+  can_view_all_quotes INTEGER NOT NULL DEFAULT 0,
+  can_edit_ledger INTEGER NOT NULL DEFAULT 1,
+  can_manage_kb INTEGER NOT NULL DEFAULT 1,
+  active INTEGER NOT NULL DEFAULT 1,
+  must_change_pwd INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS sessions (
+  token TEXT PRIMARY KEY,
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  expires_at INTEGER NOT NULL,
+  created_at INTEGER NOT NULL,
+  view_as_user_id TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at);
+
+CREATE TABLE IF NOT EXISTS mount_spaces (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  code TEXT NOT NULL UNIQUE,
+  name TEXT NOT NULL,
+  host_mount_path TEXT NOT NULL DEFAULT '',
+  lan_path_prefix TEXT NOT NULL DEFAULT '',
+  ingest_mode TEXT NOT NULL DEFAULT 'kb_only' CHECK(ingest_mode IN ('kb_only','ledger_inbox','both')),
+  inbox_hints TEXT NOT NULL DEFAULT 'contract,invoice,payment,quote,expiration',
+  allow_cloud_ocr INTEGER NOT NULL DEFAULT 1,
+  enabled INTEGER NOT NULL DEFAULT 1,
+  last_scan_at INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS user_spaces (
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  space_id INTEGER NOT NULL REFERENCES mount_spaces(id) ON DELETE CASCADE,
+  PRIMARY KEY (user_id, space_id)
+);
+
+-- ==================== 2. 文件索引与内容哈希复用缓存 ====================
+CREATE TABLE IF NOT EXISTS parse_cache (
+  content_hash TEXT PRIMARY KEY,
+  parsed_md TEXT NOT NULL,
+  ocr_pages INTEGER NOT NULL DEFAULT 0,
+  chunks_json TEXT NOT NULL DEFAULT '[]',
+  embed_model TEXT NOT NULL DEFAULT '',
+  updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS indexed_files (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  space_id INTEGER NOT NULL REFERENCES mount_spaces(id) ON DELETE CASCADE,
+  rel_path TEXT NOT NULL,
+  archive_parent TEXT NOT NULL DEFAULT '',
+  file_ext TEXT NOT NULL,
+  mtime_ms INTEGER NOT NULL,
+  file_size INTEGER NOT NULL,
+  content_hash TEXT NOT NULL DEFAULT '',
+  ocr_pages_used INTEGER NOT NULL DEFAULT 0,
+  status TEXT NOT NULL DEFAULT 'indexed'
+    CHECK(status IN ('indexed','skipped','encrypted_skipped','ocr_capped','error')),
+  error_msg TEXT NOT NULL DEFAULT '',
+  updated_at INTEGER NOT NULL,
+  UNIQUE(space_id, rel_path)
+);
+CREATE INDEX IF NOT EXISTS idx_indexed_files_space ON indexed_files(space_id, status);
+
+-- ==================== 3. 混合检索知识库 ====================
+CREATE TABLE IF NOT EXISTS kb_documents (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  space_id INTEGER NOT NULL REFERENCES mount_spaces(id) ON DELETE CASCADE,
+  indexed_file_id INTEGER REFERENCES indexed_files(id) ON DELETE CASCADE,
+  title TEXT NOT NULL,
+  category TEXT NOT NULL DEFAULT '通用',
+  source_path TEXT NOT NULL DEFAULT '',
+  file_mtime_date TEXT NOT NULL DEFAULT '',
+  content_md TEXT NOT NULL,
+  content_hash TEXT NOT NULL,
+  chunk_count INTEGER NOT NULL DEFAULT 0,
+  enabled INTEGER NOT NULL DEFAULT 1,
+  created_by TEXT NOT NULL DEFAULT 'system',
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_kb_docs_space ON kb_documents(space_id, enabled);
+
+CREATE TABLE IF NOT EXISTS kb_chunks (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  doc_id INTEGER NOT NULL REFERENCES kb_documents(id) ON DELETE CASCADE,
+  space_id INTEGER NOT NULL,
+  chunk_index INTEGER NOT NULL,
+  heading_path TEXT NOT NULL,
+  page_hint TEXT NOT NULL DEFAULT '',
+  content TEXT NOT NULL,
+  context_text TEXT NOT NULL,
+  segmented_text TEXT NOT NULL,
+  embedding BLOB,
+  embed_dim INTEGER NOT NULL DEFAULT 0,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_kb_chunks_space ON kb_chunks(space_id);
+CREATE INDEX IF NOT EXISTS idx_kb_chunks_doc_idx ON kb_chunks(doc_id, chunk_index);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS kb_chunks_fts USING fts5(
+  chunk_id UNINDEXED,
+  space_id UNINDEXED,
+  segmented_text,
+  tokenize = 'unicode61'
+);
+
+-- ==================== 4. 业务台账、收款节点与红冲合规 ====================
+CREATE TABLE IF NOT EXISTS entity_aliases (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  canonical_name TEXT NOT NULL,
+  alias_name TEXT NOT NULL UNIQUE,
+  entity_type TEXT NOT NULL DEFAULT 'customer' CHECK(entity_type IN ('customer','internal_entity')),
+  created_by TEXT NOT NULL DEFAULT 'system',
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_aliases_canonical ON entity_aliases(canonical_name);
+
+CREATE TABLE IF NOT EXISTS quotes (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  customer_name TEXT NOT NULL,
+  project_or_product TEXT NOT NULL,
+  amount REAL NOT NULL,
+  tax_note TEXT NOT NULL DEFAULT '',
+  quoted_date TEXT NOT NULL,
+  owner_name TEXT NOT NULL DEFAULT '',
+  source_ref TEXT NOT NULL DEFAULT '',
+  business_fp TEXT NOT NULL DEFAULT '',
+  note TEXT NOT NULL DEFAULT '',
+  created_by TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_quotes_customer ON quotes(customer_name);
+
+CREATE TABLE IF NOT EXISTS expirations (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  target_name TEXT NOT NULL,
+  category TEXT NOT NULL DEFAULT '人员证书',
+  expire_date TEXT NOT NULL,
+  remind_days INTEGER NOT NULL DEFAULT 30,
+  owner_name TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','renewed','archived')),
+  last_reminded_date TEXT NOT NULL DEFAULT '',
+  source_ref TEXT NOT NULL DEFAULT '',
+  note TEXT NOT NULL DEFAULT '',
+  created_by TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_expirations_date ON expirations(status, expire_date);
+
+CREATE TABLE IF NOT EXISTS contracts (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  contract_no TEXT UNIQUE,
+  customer_name TEXT NOT NULL,
+  project_name TEXT NOT NULL,
+  signing_entity TEXT NOT NULL DEFAULT '',
+  total_amount REAL NOT NULL,
+  sign_date TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','completed','terminated')),
+  source_ref TEXT NOT NULL DEFAULT '',
+  file_hash TEXT NOT NULL DEFAULT '',
+  note TEXT NOT NULL DEFAULT '',
+  created_by TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_contracts_customer ON contracts(customer_name);
+
+CREATE TABLE IF NOT EXISTS contract_milestones (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  contract_id INTEGER NOT NULL REFERENCES contracts(id) ON DELETE CASCADE,
+  stage_name TEXT NOT NULL,
+  planned_amount REAL NOT NULL,
+  due_date TEXT NOT NULL DEFAULT '',
+  trigger_condition TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','paid','waived')),
+  last_reminded_date TEXT NOT NULL DEFAULT '',
+  note TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_milestones_due ON contract_milestones(status, due_date);
+CREATE INDEX IF NOT EXISTS idx_milestones_contract ON contract_milestones(contract_id);
+
+CREATE TABLE IF NOT EXISTS invoices (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  contract_id INTEGER REFERENCES contracts(id) ON DELETE SET NULL,
+  invoice_no TEXT UNIQUE,
+  issuer_entity TEXT NOT NULL DEFAULT '',
+  buyer_name TEXT NOT NULL DEFAULT '',
+  amount REAL NOT NULL,
+  issue_date TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'valid' CHECK(status IN ('valid','voided','red_offset')),
+  source_ref TEXT NOT NULL DEFAULT '',
+  file_hash TEXT NOT NULL DEFAULT '',
+  note TEXT NOT NULL DEFAULT '',
+  created_by TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_invoices_contract ON invoices(contract_id);
+
+CREATE TABLE IF NOT EXISTS payments (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  contract_id INTEGER REFERENCES contracts(id) ON DELETE SET NULL,
+  receiver_entity TEXT NOT NULL DEFAULT '',
+  payer_name TEXT NOT NULL DEFAULT '',
+  amount REAL NOT NULL,
+  pay_date TEXT NOT NULL,
+  source_ref TEXT NOT NULL DEFAULT '',
+  file_hash TEXT NOT NULL DEFAULT '',
+  business_fp TEXT NOT NULL DEFAULT '',
+  note TEXT NOT NULL DEFAULT '',
+  created_by TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_payments_contract ON payments(contract_id);
+
+-- 合同实时进度视图（自动剔除 voided 作废发票，含未收逾期节点数与最早开票账龄）
+CREATE VIEW IF NOT EXISTS v_contract_progress AS
+SELECT
+  c.id, c.contract_no, c.customer_name, c.project_name, c.signing_entity,
+  c.total_amount, c.sign_date, c.status, c.source_ref, c.note,
+  ROUND(COALESCE((SELECT SUM(i.amount) FROM invoices i WHERE i.contract_id = c.id AND i.status != 'voided'), 0), 2) AS invoiced_amount,
+  ROUND(COALESCE((SELECT SUM(p.amount) FROM payments p WHERE p.contract_id = c.id), 0), 2) AS paid_amount,
+  ROUND(c.total_amount - COALESCE((SELECT SUM(p.amount) FROM payments p WHERE p.contract_id = c.id), 0), 2) AS unpaid_amount,
+  ROUND(COALESCE((SELECT SUM(i.amount) FROM invoices i WHERE i.contract_id = c.id AND i.status != 'voided'), 0)
+      - COALESCE((SELECT SUM(p.amount) FROM payments p WHERE p.contract_id = c.id), 0), 2) AS invoiced_unpaid,
+  CASE WHEN c.total_amount > 0
+    THEN ROUND(COALESCE((SELECT SUM(p.amount) FROM payments p WHERE p.contract_id = c.id), 0) * 100.0 / c.total_amount, 1)
+    ELSE 0 END AS paid_percent,
+  CASE WHEN c.total_amount > 0
+    THEN ROUND(COALESCE((SELECT SUM(i.amount) FROM invoices i WHERE i.contract_id = c.id AND i.status != 'voided'), 0) * 100.0 / c.total_amount, 1)
+    ELSE 0 END AS invoiced_percent,
+  (SELECT COUNT(*) FROM contract_milestones m
+   WHERE m.contract_id = c.id AND m.status = 'pending'
+     AND m.due_date != '' AND m.due_date < date('now','localtime')) AS overdue_milestone_count,
+  COALESCE((SELECT CAST(julianday('now','localtime') - julianday(MIN(i.issue_date)) AS INTEGER)
+   FROM invoices i WHERE i.contract_id = c.id AND i.status = 'valid'), 0) AS oldest_invoice_days
+FROM contracts c;
+
+-- ==================== 5. 待确认草稿箱（含三层防重标记） ====================
+CREATE TABLE IF NOT EXISTS pending_drafts (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  source_origin TEXT NOT NULL CHECK(source_origin IN ('chat','upload','nas_auto')),
+  space_id INTEGER REFERENCES mount_spaces(id) ON DELETE SET NULL,
+  source_ref TEXT NOT NULL DEFAULT '',
+  file_hash TEXT NOT NULL DEFAULT '',
+  business_fp TEXT NOT NULL DEFAULT '',
+  duplicate_warning TEXT NOT NULL DEFAULT '',
+  record_type TEXT NOT NULL CHECK(record_type IN ('contract','invoice','payment','quote','expiration','kb_doc')),
+  summary TEXT NOT NULL,
+  fields_json TEXT NOT NULL,
+  candidates_json TEXT NOT NULL DEFAULT '[]',
+  suggested_contract_id INTEGER,
+  confidence REAL NOT NULL DEFAULT 0,
+  status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','confirmed','discarded')),
+  confirmed_record_id INTEGER,
+  created_by TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  resolved_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_drafts_status ON pending_drafts(status, created_at DESC);
+
+-- ==================== 6. 对话、反馈、加密配置与审计 ====================
+CREATE TABLE IF NOT EXISTS chat_sessions (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  title TEXT NOT NULL DEFAULT '新对话',
+  updated_at INTEGER NOT NULL,
+  created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS chat_messages (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  session_id INTEGER NOT NULL REFERENCES chat_sessions(id) ON DELETE CASCADE,
+  role TEXT NOT NULL CHECK(role IN ('user','assistant')),
+  content TEXT NOT NULL,
+  citations_json TEXT NOT NULL DEFAULT '[]',
+  cards_json TEXT NOT NULL DEFAULT '[]',
+  draft_id INTEGER REFERENCES pending_drafts(id) ON DELETE SET NULL,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_chat_msg_session ON chat_messages(session_id, id ASC);
+
+CREATE TABLE IF NOT EXISTS qa_feedback (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  message_id INTEGER NOT NULL REFERENCES chat_messages(id) ON DELETE CASCADE,
+  username TEXT NOT NULL,
+  question TEXT NOT NULL,
+  rating TEXT NOT NULL CHECK(rating IN ('up','down')),
+  note TEXT NOT NULL DEFAULT '',
+  resolved INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS app_settings (
+  id INTEGER PRIMARY KEY CHECK(id = 1),
+  base_url TEXT NOT NULL DEFAULT 'https://api.siliconflow.cn/v1',
+  api_key_enc TEXT NOT NULL DEFAULT '',
+  chat_model TEXT NOT NULL DEFAULT 'Qwen/Qwen2.5-32B-Instruct',
+  vision_model TEXT NOT NULL DEFAULT 'Qwen/Qwen2.5-VL-72B-Instruct',
+  embed_model TEXT NOT NULL DEFAULT 'BAAI/bge-m3',
+  chat_base_url TEXT NOT NULL DEFAULT 'https://api.siliconflow.cn/v1',
+  chat_api_key_enc TEXT NOT NULL DEFAULT '',
+  vision_same_as_chat INTEGER NOT NULL DEFAULT 1,
+  vision_base_url TEXT NOT NULL DEFAULT '',
+  vision_api_key_enc TEXT NOT NULL DEFAULT '',
+  embed_same_as_chat INTEGER NOT NULL DEFAULT 1,
+  embed_base_url TEXT NOT NULL DEFAULT '',
+  embed_api_key_enc TEXT NOT NULL DEFAULT '',
+  similarity_threshold REAL NOT NULL DEFAULT 0.52,
+  max_ocr_pages_per_file INTEGER NOT NULL DEFAULT 20,
+  daily_ocr_page_budget INTEGER NOT NULL DEFAULT 200,
+  ocr_pages_today INTEGER NOT NULL DEFAULT 0,
+  ocr_budget_date TEXT NOT NULL DEFAULT '',
+  ar_aging_alert_days INTEGER NOT NULL DEFAULT 60,
+  scan_interval_min INTEGER NOT NULL DEFAULT 3,
+  webhook_type TEXT NOT NULL DEFAULT 'none' CHECK(webhook_type IN ('none','wecom','feishu','dingtalk','custom')),
+  webhook_url_enc TEXT NOT NULL DEFAULT '',
+  remind_hour INTEGER NOT NULL DEFAULT 9,
+  updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS audit_logs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  username TEXT NOT NULL,
+  action TEXT NOT NULL,
+  target_type TEXT NOT NULL,
+  target_id TEXT NOT NULL DEFAULT '',
+  summary TEXT NOT NULL DEFAULT '',
+  snapshot_json TEXT NOT NULL DEFAULT '{}',
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_logs(created_at DESC);
+`
+
+// 旧库缺列清单（幂等 ALTER TABLE 迁移；chat_base_url 用空默认值以便从旧列复制）
+const APP_SETTINGS_MIGRATE_COLUMNS: Array<[string, string]> = [
+  ['chat_base_url', `TEXT NOT NULL DEFAULT ''`],
+  ['chat_api_key_enc', `TEXT NOT NULL DEFAULT ''`],
+  ['vision_same_as_chat', `INTEGER NOT NULL DEFAULT 1`],
+  ['vision_base_url', `TEXT NOT NULL DEFAULT ''`],
+  ['vision_api_key_enc', `TEXT NOT NULL DEFAULT ''`],
+  ['embed_same_as_chat', `INTEGER NOT NULL DEFAULT 1`],
+  ['embed_base_url', `TEXT NOT NULL DEFAULT ''`],
+  ['embed_api_key_enc', `TEXT NOT NULL DEFAULT ''`],
+]
+
+const SESSIONS_MIGRATE_COLUMNS: Array<[string, string]> = [
+  ['view_as_user_id', `TEXT NOT NULL DEFAULT ''`],
+]
+
+function ensureColumns(db: Db, table: string, columns: Array<[string, string]>): void {
+  const existing = new Set(
+    (db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>).map((c) => c.name),
+  )
+  for (const [name, def] of columns) {
+    if (!existing.has(name)) {
+      db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${def}`)
+    }
+  }
+}
+
+// 旧库单端点配置迁移到三模型新列（仅当新列为空时复制，保持幂等）
+function migrateLegacySettings(db: Db): void {
+  db.prepare(
+    `UPDATE app_settings SET chat_base_url = base_url
+     WHERE id = 1 AND (chat_base_url IS NULL OR chat_base_url = '')
+       AND base_url IS NOT NULL AND base_url != ''`,
+  ).run()
+  db.prepare(
+    `UPDATE app_settings SET chat_api_key_enc = api_key_enc
+     WHERE id = 1 AND (chat_api_key_enc IS NULL OR chat_api_key_enc = '')
+       AND api_key_enc IS NOT NULL AND api_key_enc != ''`,
+  ).run()
+}
+
+// 幂等建表 + 旧库迁移 + 内置数据（manual_public 空间 + app_settings id=1）
+export function initSchema(db: Db, now: number = Date.now()): void {
+  db.exec(SCHEMA_DDL)
+  ensureColumns(db, 'app_settings', APP_SETTINGS_MIGRATE_COLUMNS)
+  ensureColumns(db, 'sessions', SESSIONS_MIGRATE_COLUMNS)
+  seedDefaults(db, now)
+  migrateLegacySettings(db)
+}
+
+// 写入内置空间与默认配置；已存在则保持不动
+export function seedDefaults(db: Db, now: number = Date.now()): void {
+  db.prepare(
+    `INSERT INTO mount_spaces (code, name, host_mount_path, lan_path_prefix, ingest_mode, inbox_hints, allow_cloud_ocr, enabled, last_scan_at, created_at)
+     SELECT ?, ?, '', '', 'kb_only', 'contract,invoice,payment,quote,expiration', 1, 1, 0, ?
+     WHERE NOT EXISTS (SELECT 1 FROM mount_spaces WHERE code = ?)`,
+  ).run(MANUAL_SPACE_CODE, MANUAL_SPACE_NAME, now, MANUAL_SPACE_CODE)
+
+  db.prepare(
+    `INSERT OR IGNORE INTO app_settings (
+       id, base_url, api_key_enc, chat_model, vision_model, embed_model,
+       chat_base_url, chat_api_key_enc, vision_same_as_chat, vision_base_url, vision_api_key_enc,
+       embed_same_as_chat, embed_base_url, embed_api_key_enc, similarity_threshold,
+       max_ocr_pages_per_file, daily_ocr_page_budget, ar_aging_alert_days, scan_interval_min,
+       webhook_type, webhook_url_enc, remind_hour, updated_at
+     ) VALUES (
+       1, 'https://api.siliconflow.cn/v1', '', 'Qwen/Qwen2.5-32B-Instruct', 'Qwen/Qwen2.5-VL-72B-Instruct', 'BAAI/bge-m3',
+       'https://api.siliconflow.cn/v1', '', 1, '', '',
+       1, '', '', 0.52,
+       20, 200, 60, 3, 'none', '', 9, ?
+     )`,
+  ).run(now)
+}
+
+// 打开主库：建目录 → 建连接 → PRAGMA → 建表与内置数据
+export function openDatabase(dbPath: string = ':memory:'): Db {
+  if (dbPath !== ':memory:') mkdirSync(dirname(dbPath), { recursive: true })
+  const db = new Database(dbPath)
+  applySqlitePragmas(db)
+  // 双保险：外键约束必须开启（PRAGMA 不能在事务内切换，此处不在事务中）
+  db.pragma('foreign_keys = ON')
+  initSchema(db)
+  seedDefaults(db)
+  return db
+}
+
+export function getManualPublicSpace(db: Db): MountSpaceRow {
+  const row = db.prepare(`SELECT * FROM mount_spaces WHERE code = ?`).get(MANUAL_SPACE_CODE) as
+    | MountSpaceRow
+    | undefined
+  if (!row) throw new Error('内置空间 manual_public 缺失，请检查数据库初始化')
+  return row
+}
+
+// ---------- 审计日志 ----------
+
+export interface WriteAuditLogInput {
+  username: string
+  action: string
+  target_type: string
+  target_id?: string | number | null
+  summary?: string
+  snapshot?: unknown
+}
+
+export function writeAuditLog(db: Db, input: WriteAuditLogInput, now: number = Date.now()): void {
+  let snapshotJson = '{}'
+  if (input.snapshot !== undefined && input.snapshot !== null) {
+    if (typeof input.snapshot === 'string') snapshotJson = input.snapshot
+    else {
+      try {
+        snapshotJson = JSON.stringify(input.snapshot)
+      } catch {
+        snapshotJson = '{}'
+      }
+    }
+  }
+  db.prepare(
+    `INSERT INTO audit_logs (username, action, target_type, target_id, summary, snapshot_json, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`,
+  ).run(
+    input.username,
+    input.action,
+    input.target_type,
+    input.target_id === undefined || input.target_id === null ? '' : String(input.target_id),
+    input.summary ?? '',
+    snapshotJson,
+    now,
+  )
+}
+
+// ---------- 初始管理员 ----------
+
+export interface EnsureInitialAdminInput {
+  username: string
+  passwordHash: string
+  displayName?: string
+}
+
+// 不存在则创建初始管理员（首次登录强制改密），已存在则不动
+export function ensureInitialAdmin(
+  db: Db,
+  input: EnsureInitialAdminInput,
+): { created: boolean; id?: number } {
+  const username = (input.username ?? '').trim()
+  const passwordHash = (input.passwordHash ?? '').trim()
+  if (!username) throw new Error('用户名不能为空')
+  if (!passwordHash) throw new Error('密码哈希不能为空')
+  const existing = db.prepare(`SELECT id FROM users WHERE username = ?`).get(username) as
+    | { id: number }
+    | undefined
+  if (existing) return { created: false, id: existing.id }
+
+  const now = Date.now()
+  const info = db
+    .prepare(
+      `INSERT INTO users (username, display_name, password_hash, is_admin, can_view_finance, can_view_all_quotes,
+         can_edit_ledger, can_manage_kb, active, must_change_pwd, created_at)
+       VALUES (?, ?, ?, 1, 1, 1, 1, 1, 1, 1, ?)`,
+    )
+    .run(username, (input.displayName ?? '').trim() || username, passwordHash, now)
+  return { created: true, id: Number(info.lastInsertRowid) }
+}
+
+export function getUserByUsername(db: Db, username: string): UserRow | undefined {
+  return db.prepare(`SELECT * FROM users WHERE username = ?`).get(username) as UserRow | undefined
+}
+
+export function getUserById(db: Db, id: number): UserRow | undefined {
+  return db.prepare(`SELECT * FROM users WHERE id = ?`).get(id) as UserRow | undefined
+}

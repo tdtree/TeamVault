@@ -1,0 +1,482 @@
+// kb_documents / kb_chunks / kb_chunks_fts DAO
+import type Database from 'better-sqlite3'
+import type { ChunkDraft } from './chunker.js'
+import { segmentText, tokenizeZh } from './tokenizer.js'
+
+export type Db = Database.Database
+
+export interface ChunkWriteInput extends ChunkDraft {
+  embedding?: string | Uint8Array | null
+  embed_dim?: number
+}
+
+export interface DocumentWriteInput {
+  space_id: number
+  indexed_file_id?: number | null
+  title: string
+  category?: string
+  source_path?: string
+  file_mtime_date?: string
+  content_md: string
+  content_hash: string
+  created_by?: string
+  enabled?: number
+  chunks: ChunkWriteInput[]
+}
+
+export interface KbDocumentRow {
+  id: number
+  space_id: number
+  indexed_file_id: number | null
+  title: string
+  category: string
+  source_path: string
+  file_mtime_date: string
+  content_md: string
+  content_hash: string
+  chunk_count: number
+  enabled: number
+  created_by: string
+  updated_at: number
+}
+
+export interface KbDocumentMeta {
+  id: number
+  space_id: number
+  indexed_file_id: number | null
+  title: string
+  category: string
+  source_path: string
+  file_mtime_date: string
+  content_hash: string
+  chunk_count: number
+  enabled: number
+  created_by: string
+  updated_at: number
+}
+
+export interface KbChunkRow {
+  id: number
+  doc_id: number
+  space_id: number
+  chunk_index: number
+  heading_path: string
+  page_hint: string
+  content: string
+  context_text: string
+  segmented_text: string
+  embedding: Buffer | null
+  embed_dim: number
+  updated_at: number
+}
+
+export interface FtsHit {
+  chunk_id: number
+  score: number
+}
+
+// ---------- 预处理语句缓存（按连接隔离，避免每次检索重新编译 SQL） ----------
+
+const stmtCache = new WeakMap<object, Map<string, Database.Statement>>()
+
+export function cachedStatement(db: Db, sql: string): Database.Statement {
+  let map = stmtCache.get(db)
+  if (!map) {
+    map = new Map()
+    stmtCache.set(db, map)
+  }
+  let stmt = map.get(sql)
+  if (!stmt) {
+    if (map.size > 300) map.clear()
+    stmt = db.prepare(sql)
+    map.set(sql, stmt)
+  }
+  return stmt
+}
+
+function resolveEmbeddingBlob(embedding: string | Uint8Array | null | undefined): Buffer | null {
+  if (embedding === null || embedding === undefined) return null
+  if (typeof embedding === 'string') {
+    const text = embedding.trim()
+    if (!text) return null
+    const buf = Buffer.from(text, 'base64')
+    return buf.byteLength > 0 ? buf : null
+  }
+  if (embedding instanceof Uint8Array) {
+    if (embedding.byteLength === 0) return null
+    return Buffer.from(embedding)
+  }
+  return null
+}
+
+function resolveEmbedDim(blob: Buffer | null, embedDim: number | undefined): number {
+  if (!blob) return 0
+  const given = Number(embedDim)
+  if (Number.isFinite(given) && given > 0) return Math.floor(given)
+  return Math.floor(blob.byteLength / 4)
+}
+
+function insertChunkRows(
+  db: Db,
+  docId: number,
+  spaceId: number,
+  chunks: ChunkWriteInput[],
+  now: number,
+): number {
+  const stmtChunk = db.prepare(
+    `INSERT INTO kb_chunks (
+       doc_id, space_id, chunk_index, heading_path, page_hint, content, context_text,
+       segmented_text, embedding, embed_dim, updated_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  )
+  const stmtFts = db.prepare(
+    `INSERT INTO kb_chunks_fts (rowid, chunk_id, space_id, segmented_text) VALUES (?, ?, ?, ?)`,
+  )
+
+  let count = 0
+  for (let i = 0; i < chunks.length; i++) {
+    const c = chunks[i]
+    const chunkIndex = Number.isInteger(c.chunk_index) ? c.chunk_index : i
+    const headingPath = c.heading_path ?? ''
+    const pageHint = c.page_hint ?? ''
+    const content = c.content ?? ''
+    const contextText = c.context_text || content
+    const segmented =
+      typeof c.segmented_text === 'string' && c.segmented_text.trim()
+        ? c.segmented_text
+        : segmentText(contextText)
+    const blob = resolveEmbeddingBlob(c.embedding)
+    const dim = resolveEmbedDim(blob, c.embed_dim)
+
+    const info = stmtChunk.run(
+      docId,
+      spaceId,
+      chunkIndex,
+      headingPath,
+      pageHint,
+      content,
+      contextText,
+      segmented,
+      blob,
+      dim,
+      now,
+    )
+    const chunkId = Number(info.lastInsertRowid)
+    // FTS 行 rowid 与 kb_chunks.id 对齐，便于按 rowid 精确删除与 join
+    stmtFts.run(chunkId, chunkId, spaceId, segmented)
+    count++
+  }
+  return count
+}
+
+export function insertDocumentWithChunks(
+  db: Db,
+  input: DocumentWriteInput,
+  now: number = Date.now(),
+): number {
+  const chunks = Array.isArray(input.chunks) ? input.chunks : []
+  const tx = db.transaction(() => {
+    const info = db
+      .prepare(
+        `INSERT INTO kb_documents (
+           space_id, indexed_file_id, title, category, source_path, file_mtime_date,
+           content_md, content_hash, chunk_count, enabled, created_by, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        input.space_id,
+        input.indexed_file_id ?? null,
+        input.title ?? '',
+        input.category ?? '通用',
+        input.source_path ?? '',
+        input.file_mtime_date ?? '',
+        input.content_md ?? '',
+        input.content_hash ?? '',
+        chunks.length,
+        Number(input.enabled ?? 1),
+        input.created_by ?? 'system',
+        now,
+      )
+    const docId = Number(info.lastInsertRowid)
+    insertChunkRows(db, docId, input.space_id, chunks, now)
+    return docId
+  })
+  return tx()
+}
+
+export function updateDocumentWithChunks(
+  db: Db,
+  docId: number,
+  input: DocumentWriteInput,
+  now: number = Date.now(),
+): number {
+  const chunks = Array.isArray(input.chunks) ? input.chunks : []
+  const tx = db.transaction(() => {
+    const existing = db.prepare(`SELECT id FROM kb_documents WHERE id = ?`).get(docId)
+    if (!existing) throw new Error(`kb_documents 不存在：${docId}`)
+
+    db.prepare(
+      `DELETE FROM kb_chunks_fts WHERE rowid IN (SELECT id FROM kb_chunks WHERE doc_id = ?)`,
+    ).run(docId)
+    db.prepare(`DELETE FROM kb_chunks WHERE doc_id = ?`).run(docId)
+    db.prepare(
+      `UPDATE kb_documents SET
+         space_id = ?, indexed_file_id = ?, title = ?, category = ?, source_path = ?,
+         file_mtime_date = ?, content_md = ?, content_hash = ?, chunk_count = ?,
+         enabled = ?, created_by = ?, updated_at = ?
+       WHERE id = ?`,
+    ).run(
+      input.space_id,
+      input.indexed_file_id ?? null,
+      input.title ?? '',
+      input.category ?? '通用',
+      input.source_path ?? '',
+      input.file_mtime_date ?? '',
+      input.content_md ?? '',
+      input.content_hash ?? '',
+      chunks.length,
+      Number(input.enabled ?? 1),
+      input.created_by ?? 'system',
+      now,
+      docId,
+    )
+    insertChunkRows(db, docId, input.space_id, chunks, now)
+    return docId
+  })
+  return tx()
+}
+
+// 仅更新文档元数据（不重建切片）：正文哈希未变时复用现有切片与向量；空间变动时同步切片与 FTS 的 space_id
+export function updateDocumentMetaOnly(
+  db: Db,
+  docId: number,
+  input: {
+    space_id: number
+    title: string
+    category?: string
+    source_path?: string
+    enabled?: number
+  },
+  now: number = Date.now(),
+): void {
+  const tx = db.transaction(() => {
+    const existing = db
+      .prepare(`SELECT id, space_id, chunk_count FROM kb_documents WHERE id = ?`)
+      .get(docId) as { id: number; space_id: number; chunk_count: number } | undefined
+    if (!existing) throw new Error(`kb_documents 不存在：${docId}`)
+    const oldSpaceId = Number(existing.space_id)
+    const newSpaceId = Number(input.space_id)
+
+    db.prepare(
+      `UPDATE kb_documents SET space_id = ?, title = ?, category = ?, source_path = ?, enabled = ?, updated_at = ?
+       WHERE id = ?`,
+    ).run(
+      newSpaceId,
+      input.title ?? '',
+      input.category ?? '通用',
+      input.source_path ?? '',
+      Number(input.enabled ?? 1),
+      now,
+      docId,
+    )
+
+    if (oldSpaceId !== newSpaceId) {
+      // 先记下 FTS 行（rowid 与 kb_chunks.id 对齐），改完切片空间后原样回写
+      const ftsRows = db
+        .prepare(
+          `SELECT rowid AS rid, chunk_id, segmented_text FROM kb_chunks_fts
+           WHERE rowid IN (SELECT id FROM kb_chunks WHERE doc_id = ?)`,
+        )
+        .all(docId) as Array<{ rid: number; chunk_id: number; segmented_text: string }>
+      db.prepare(
+        `DELETE FROM kb_chunks_fts WHERE rowid IN (SELECT id FROM kb_chunks WHERE doc_id = ?)`,
+      ).run(docId)
+      db.prepare(`UPDATE kb_chunks SET space_id = ? WHERE doc_id = ?`).run(newSpaceId, docId)
+      const ins = db.prepare(
+        `INSERT INTO kb_chunks_fts (rowid, chunk_id, space_id, segmented_text) VALUES (?, ?, ?, ?)`,
+      )
+      for (const row of ftsRows) {
+        ins.run(Number(row.rid), Number(row.chunk_id), newSpaceId, row.segmented_text ?? '')
+      }
+    }
+  })
+  tx()
+}
+
+export function deleteDocument(db: Db, docId: number): void {
+  const tx = db.transaction(() => {
+    db.prepare(
+      `DELETE FROM kb_chunks_fts WHERE rowid IN (SELECT id FROM kb_chunks WHERE doc_id = ?)`,
+    ).run(docId)
+    db.prepare(`DELETE FROM kb_chunks WHERE doc_id = ?`).run(docId)
+    db.prepare(`DELETE FROM kb_documents WHERE id = ?`).run(docId)
+  })
+  tx()
+}
+
+export interface ListDocumentsOptions {
+  space_id?: number
+  allowedSpaceIds?: number[]
+  search?: string
+}
+
+function normalizeSpaceIds(ids: number[] | undefined): number[] {
+  if (!Array.isArray(ids)) return []
+  const set = new Set<number>()
+  for (const raw of ids) {
+    const n = Number(raw)
+    if (Number.isInteger(n) && n > 0) set.add(n)
+  }
+  return Array.from(set).sort((a, b) => a - b)
+}
+
+function escapeLikePattern(text: string): string {
+  return text.replace(/[\\%_]/g, (m) => `\\${m}`)
+}
+
+export function listDocuments(db: Db, opts: ListDocumentsOptions = {}): KbDocumentMeta[] {
+  const where: string[] = []
+  const params: Array<string | number> = []
+
+  if (opts.space_id !== undefined && opts.space_id !== null) {
+    where.push('space_id = ?')
+    params.push(Number(opts.space_id))
+  }
+  if (opts.allowedSpaceIds !== undefined) {
+    const ids = normalizeSpaceIds(opts.allowedSpaceIds)
+    if (ids.length === 0) return []
+    where.push(`space_id IN (${ids.map(() => '?').join(', ')})`)
+    params.push(...ids)
+  }
+  const search = (opts.search ?? '').trim()
+  if (search) {
+    const pattern = `%${escapeLikePattern(search)}%`
+    where.push(
+      `(title LIKE ? ESCAPE '\\' OR source_path LIKE ? ESCAPE '\\' OR category LIKE ? ESCAPE '\\' OR content_hash LIKE ? ESCAPE '\\')`,
+    )
+    params.push(pattern, pattern, pattern, pattern)
+  }
+
+  const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : ''
+  const sql = `SELECT id, space_id, indexed_file_id, title, category, source_path, file_mtime_date,
+                      content_hash, chunk_count, enabled, created_by, updated_at
+               FROM kb_documents ${whereSql}
+               ORDER BY updated_at DESC, id DESC`
+  return db.prepare(sql).all(...params) as KbDocumentMeta[]
+}
+
+export function getDocument(
+  db: Db,
+  docId: number,
+): { doc: KbDocumentRow; chunks: KbChunkRow[] } | null {
+  const doc = db.prepare(`SELECT * FROM kb_documents WHERE id = ?`).get(docId) as
+    | KbDocumentRow
+    | undefined
+  if (!doc) return null
+  const chunks = db
+    .prepare(`SELECT * FROM kb_chunks WHERE doc_id = ? ORDER BY chunk_index ASC, id ASC`)
+    .all(docId) as KbChunkRow[]
+  return { doc, chunks }
+}
+
+export interface GetChunkRowsOptions {
+  doc_id?: number
+  docIds?: number[]
+  space_id?: number
+  allowedSpaceIds?: number[]
+  chunkIds?: number[]
+  includeEmbedding?: boolean
+  limit?: number
+  offset?: number
+}
+
+export function getChunkRows(db: Db, opts: GetChunkRowsOptions = {}): KbChunkRow[] {
+  const where: string[] = []
+  const params: Array<number> = []
+
+  if (opts.doc_id !== undefined && opts.doc_id !== null) {
+    where.push('doc_id = ?')
+    params.push(Number(opts.doc_id))
+  }
+  if (opts.docIds !== undefined) {
+    const ids = opts.docIds.map(Number).filter((n) => Number.isInteger(n))
+    if (ids.length === 0) return []
+    where.push(`doc_id IN (${ids.map(() => '?').join(', ')})`)
+    params.push(...ids)
+  }
+  if (opts.space_id !== undefined && opts.space_id !== null) {
+    where.push('space_id = ?')
+    params.push(Number(opts.space_id))
+  }
+  if (opts.allowedSpaceIds !== undefined) {
+    const ids = normalizeSpaceIds(opts.allowedSpaceIds)
+    if (ids.length === 0) return []
+    where.push(`space_id IN (${ids.map(() => '?').join(', ')})`)
+    params.push(...ids)
+  }
+  if (opts.chunkIds !== undefined) {
+    const ids = opts.chunkIds.map(Number).filter((n) => Number.isInteger(n))
+    if (ids.length === 0) return []
+    where.push(`id IN (${ids.map(() => '?').join(', ')})`)
+    params.push(...ids)
+  }
+
+  const columns = `id, doc_id, space_id, chunk_index, heading_path, page_hint, content,
+                    context_text, segmented_text, embed_dim, updated_at${
+                      opts.includeEmbedding ? ', embedding' : ''
+                    }`
+  const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : ''
+  let sql = `SELECT ${columns} FROM kb_chunks ${whereSql} ORDER BY doc_id ASC, chunk_index ASC, id ASC`
+  if (opts.limit !== undefined) {
+    sql += ` LIMIT ?`
+    params.push(Math.max(0, Math.floor(Number(opts.limit))))
+    if (opts.offset !== undefined) {
+      sql += ` OFFSET ?`
+      params.push(Math.max(0, Math.floor(Number(opts.offset))))
+    }
+  }
+  return db.prepare(sql).all(...params) as KbChunkRow[]
+}
+
+function buildFtsMatchQuery(query: string): string {
+  const tokens = tokenizeZh(query)
+  const unique: string[] = []
+  const seen = new Set<string>()
+  for (const token of tokens) {
+    const t = token.trim()
+    if (!t || t.length > 64) continue
+    if (seen.has(t)) continue
+    seen.add(t)
+    unique.push(t)
+  }
+  if (unique.length === 0) return ''
+  // 每个词元用双引号包裹并转义内部引号，绝不把原始用户串直接拼进 MATCH
+  return unique.map((t) => `"${t.replace(/"/g, '""')}"`).join(' OR ')
+}
+
+export function searchFts(
+  db: Db,
+  query: string,
+  allowedSpaceIds: number[],
+  limit: number = 20,
+): FtsHit[] {
+  const matchQuery = buildFtsMatchQuery(query ?? '')
+  if (!matchQuery) return []
+  const spaceIds = normalizeSpaceIds(allowedSpaceIds)
+  if (spaceIds.length === 0) return []
+  const lim = Math.max(1, Math.floor(Number(limit) || 20))
+
+  const sql = `SELECT c.id AS chunk_id, (-bm25(kb_chunks_fts)) AS score
+               FROM kb_chunks_fts
+               JOIN kb_chunks c ON c.id = kb_chunks_fts.rowid
+               WHERE kb_chunks_fts MATCH ?
+                 AND c.space_id IN (${spaceIds.map(() => '?').join(', ')})
+               ORDER BY bm25(kb_chunks_fts) ASC, c.id ASC
+               LIMIT ?`
+  try {
+    const rows = cachedStatement(db, sql).all(matchQuery, ...spaceIds, lim) as FtsHit[]
+    return rows.map((r) => ({ chunk_id: Number(r.chunk_id), score: Number(r.score) }))
+  } catch {
+    return []
+  }
+}

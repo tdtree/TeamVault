@@ -1,0 +1,720 @@
+import { readdirSync, realpathSync, statSync } from 'node:fs'
+import { join } from 'node:path'
+import type Database from 'better-sqlite3'
+import { isInsideRoot } from '../auth/permissions.js'
+import { parseSemaphore } from '../perf/concurrency.js'
+import type { IndexedFileRow, MountSpaceRow } from '../ledger/types.js'
+import {
+  deleteDocument,
+  insertDocumentWithChunks,
+  updateDocumentWithChunks,
+  type ChunkWriteInput,
+} from '../kb/db.js'
+import { base64ToFloat32 } from '../kb/vector.js'
+import { collectArchiveEntries, isArchivePath } from './archive.js'
+import { isIgnored, loadIgnoreRules, type IgnoreRules } from './ignore.js'
+import {
+  parseBufferToMarkdown,
+  parseFileToMarkdown,
+  type CachedChunk,
+  type ParseOptions,
+  type ParseResult,
+} from './parser.js'
+
+// ==================== 扫描进度（供顶栏抽屉轮询） ====================
+
+export interface ScanProgress {
+  scanning: boolean
+  spaceId?: number
+  spaceName?: string
+  processed: number
+  total: number
+  startedAt: number
+  lastScanAt: number
+  errors: string[]
+}
+
+const MAX_PROGRESS_ERRORS = 50
+
+const progressState: ScanProgress = {
+  scanning: false,
+  processed: 0,
+  total: 0,
+  startedAt: 0,
+  lastScanAt: 0,
+  errors: [],
+}
+
+export function getScanProgress(): ScanProgress {
+  return {
+    scanning: progressState.scanning,
+    spaceId: progressState.spaceId,
+    spaceName: progressState.spaceName,
+    processed: progressState.processed,
+    total: progressState.total,
+    startedAt: progressState.startedAt,
+    lastScanAt: progressState.lastScanAt,
+    errors: [...progressState.errors],
+  }
+}
+
+function pushProgressError(message: string): void {
+  progressState.errors.push(message)
+  if (progressState.errors.length > MAX_PROGRESS_ERRORS) {
+    progressState.errors.splice(0, progressState.errors.length - MAX_PROGRESS_ERRORS)
+  }
+}
+
+// ==================== 扫描结果 / 选项类型 ====================
+
+export interface ScanSpaceResult {
+  processed: number
+  indexed: number
+  skipped: number
+  encrypted: number
+  capped: number
+  errors: number
+}
+
+export interface ScanAllSpacesResult extends ScanSpaceResult {
+  spaceId: number
+  spaceName: string
+}
+
+export interface LedgerCandidateInput {
+  spaceId: number
+  spaceName: string
+  relPath: string
+  virtualPath: string
+  sourceRef: string
+  markdown: string
+  contentHash: string
+  fileHash: string
+  mtimeMs: number
+  fileExt: string
+  ingestMode: string
+}
+
+export interface ScanOptions {
+  onLedgerCandidate?: (
+    input: LedgerCandidateInput,
+  ) => Promise<{ skipped?: boolean; draftId?: number } | void>
+  parserOptions?: Partial<ParseOptions>
+  nowMs?: number
+}
+
+export interface ScanLoopOptions extends ScanOptions {
+  intervalMin?: number
+}
+
+type ForcedStatus = 'encrypted_skipped' | 'skipped'
+
+interface ScanItem {
+  relPath: string
+  physicalPath: string | null
+  isArchiveInner: boolean
+  archiveParent: string
+  fileExt: string
+  mtimeMs: number
+  size: number
+  extract?: () => Promise<Buffer>
+  forcedStatus?: ForcedStatus
+  forcedReason?: string
+}
+
+// ==================== 小工具 ====================
+
+function formatLocalDate(ms: number): string {
+  const d = new Date(ms)
+  const y = d.getFullYear()
+  const m = String(d.getMonth() + 1).padStart(2, '0')
+  const day = String(d.getDate()).padStart(2, '0')
+  return `${y}-${m}-${day}`
+}
+
+function extOf(p: string): string {
+  const clean = String(p ?? '').replace(/\\/g, '/')
+  const base = clean.includes('::') ? clean.slice(clean.lastIndexOf('::') + 2) : clean
+  const name = base.split('/').pop() ?? ''
+  const idx = name.lastIndexOf('.')
+  return idx > 0 ? name.slice(idx + 1).toLowerCase() : ''
+}
+
+function titleOf(relPath: string): string {
+  const clean = relPath.replace(/\\/g, '/')
+  const base = clean.includes('::') ? clean.slice(clean.lastIndexOf('::') + 2) : clean
+  const name = base.split('/').pop() ?? base
+  const idx = name.lastIndexOf('.')
+  return idx > 0 ? name.slice(0, idx) : name || '未命名文档'
+}
+
+function toEmbeddingBytes(b64: string | null): Uint8Array | null {
+  if (!b64) return null
+  const f32 = base64ToFloat32(b64)
+  return new Uint8Array(f32.buffer, f32.byteOffset, f32.byteLength).slice()
+}
+
+function mapChunksForDb(chunks: CachedChunk[]): ChunkWriteInput[] {
+  return chunks.map((c) => ({
+    chunk_index: c.chunk_index,
+    heading_path: c.heading_path,
+    page_hint: c.page_hint,
+    content: c.content,
+    context_text: c.context_text,
+    segmented_text: c.segmented_text,
+    embedding: toEmbeddingBytes(c.embedding),
+    embed_dim: c.embed_dim,
+  }))
+}
+
+// ==================== 文件树收集（含压缩包虚拟条目） ====================
+
+interface CollectCounters {
+  ignored: number
+}
+
+async function collectItems(
+  rootReal: string,
+  dirAbs: string,
+  relDir: string,
+  rules: IgnoreRules,
+  items: ScanItem[],
+  counters: CollectCounters,
+): Promise<void> {
+  let entries: import('node:fs').Dirent[]
+  try {
+    entries = readdirSync(dirAbs, { withFileTypes: true })
+  } catch (err: any) {
+    pushProgressError(`读取目录失败 ${relDir || '.'}: ${String(err?.message ?? err)}`)
+    return
+  }
+  const sorted = [...entries].sort((a, b) => String(a.name).localeCompare(String(b.name)))
+
+  for (const entry of sorted) {
+    const name = String(entry.name)
+    const rel = relDir ? `${relDir}/${name}` : name
+    const abs = join(dirAbs, name)
+    let isDir = Boolean(entry.isDirectory())
+    let isFile = Boolean(entry.isFile())
+
+    if (entry.isSymbolicLink()) {
+      // 符号链接必须先 realpath 校验，指向挂载目录外的一律跳过；目录软链跳过防环
+      let realTarget: string
+      try {
+        realTarget = realpathSync(abs)
+      } catch {
+        continue
+      }
+      if (!isInsideRoot(rootReal, realTarget)) continue
+      try {
+        const st = statSync(realTarget)
+        if (st.isDirectory()) continue
+        if (!st.isFile()) continue
+        isFile = true
+        isDir = false
+      } catch {
+        continue
+      }
+    }
+
+    if (isDir) {
+      if (isIgnored(rel, true, rules)) {
+        counters.ignored++
+        continue
+      }
+      await collectItems(rootReal, abs, rel, rules, items, counters)
+      continue
+    }
+
+    if (!isFile) continue
+    if (isIgnored(rel, false, rules)) {
+      counters.ignored++
+      continue
+    }
+
+    let st: ReturnType<typeof statSync>
+    try {
+      st = statSync(abs)
+    } catch {
+      continue
+    }
+    const mtimeMs = Math.trunc(st.mtimeMs)
+    const size = Number(st.size)
+
+    if (isArchivePath(rel)) {
+      let collected
+      try {
+        collected = await collectArchiveEntries(abs, rel)
+      } catch (err: any) {
+        items.push({
+          relPath: rel,
+          physicalPath: abs,
+          isArchiveInner: false,
+          archiveParent: '',
+          fileExt: extOf(rel),
+          mtimeMs,
+          size,
+          forcedStatus: 'skipped',
+          forcedReason: `压缩包解析失败：${String(err?.message ?? err)}`,
+        })
+        continue
+      }
+      if (collected.skippedReasons.length > 0) {
+        for (const reason of collected.skippedReasons) pushProgressError(`${rel}: ${reason}`)
+      }
+      if (collected.encrypted) {
+        items.push({
+          relPath: rel,
+          physicalPath: abs,
+          isArchiveInner: false,
+          archiveParent: '',
+          fileExt: extOf(rel),
+          mtimeMs,
+          size,
+          forcedStatus: 'encrypted_skipped',
+          forcedReason: '加密压缩包，已跳过',
+        })
+      } else if (collected.files.length === 0 && collected.skippedReasons.length > 0) {
+        items.push({
+          relPath: rel,
+          physicalPath: abs,
+          isArchiveInner: false,
+          archiveParent: '',
+          fileExt: extOf(rel),
+          mtimeMs,
+          size,
+          forcedStatus: 'skipped',
+          forcedReason: collected.skippedReasons[0],
+        })
+        continue
+      }
+      for (const file of collected.files) {
+        items.push({
+          relPath: file.virtualPath,
+          physicalPath: null,
+          isArchiveInner: true,
+          archiveParent: rel,
+          fileExt: extOf(file.innerPath),
+          mtimeMs,
+          size: file.size,
+          extract: file.extract,
+        })
+      }
+      continue
+    }
+
+    items.push({
+      relPath: rel,
+      physicalPath: abs,
+      isArchiveInner: false,
+      archiveParent: '',
+      fileExt: extOf(rel),
+      mtimeMs,
+      size,
+    })
+  }
+}
+
+// ==================== indexed_files / kb_documents 写入辅助 ====================
+
+function upsertIndexedFile(
+  db: Database.Database,
+  input: {
+    space_id: number
+    rel_path: string
+    archive_parent: string
+    file_ext: string
+    mtime_ms: number
+    file_size: number
+    content_hash: string
+    ocr_pages_used: number
+    status: 'indexed' | 'skipped' | 'encrypted_skipped' | 'ocr_capped' | 'error'
+    error_msg: string
+    updated_at: number
+  },
+): number {
+  db.prepare(
+    `INSERT INTO indexed_files
+       (space_id, rel_path, archive_parent, file_ext, mtime_ms, file_size, content_hash, ocr_pages_used, status, error_msg, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(space_id, rel_path) DO UPDATE SET
+       archive_parent = excluded.archive_parent,
+       file_ext = excluded.file_ext,
+       mtime_ms = excluded.mtime_ms,
+       file_size = excluded.file_size,
+       content_hash = excluded.content_hash,
+       ocr_pages_used = excluded.ocr_pages_used,
+       status = excluded.status,
+       error_msg = excluded.error_msg,
+       updated_at = excluded.updated_at`,
+  ).run(
+    input.space_id,
+    input.rel_path,
+    input.archive_parent,
+    input.file_ext,
+    input.mtime_ms,
+    input.file_size,
+    input.content_hash,
+    input.ocr_pages_used,
+    input.status,
+    input.error_msg,
+    input.updated_at,
+  )
+  const row = db
+    .prepare(`SELECT id FROM indexed_files WHERE space_id = ? AND rel_path = ?`)
+    .get(input.space_id, input.rel_path) as { id: number } | undefined
+  return row ? Number(row.id) : 0
+}
+
+function deleteKbDocsForFile(
+  db: Database.Database,
+  indexedFileId: number | null,
+  spaceId: number,
+  sourcePath: string,
+): void {
+  const rows = db
+    .prepare(
+      `SELECT id FROM kb_documents
+       WHERE (? IS NOT NULL AND indexed_file_id = ?) OR (space_id = ? AND source_path = ?)`,
+    )
+    .all(indexedFileId, indexedFileId, spaceId, sourcePath) as Array<{ id: number }>
+  const seen = new Set<number>()
+  for (const row of rows) {
+    const docId = Number(row.id)
+    if (seen.has(docId)) continue
+    seen.add(docId)
+    deleteDocument(db, docId)
+  }
+}
+
+// ==================== 单空间扫描 ====================
+
+const EMPTY_RESULT: ScanSpaceResult = { processed: 0, indexed: 0, skipped: 0, encrypted: 0, capped: 0, errors: 0 }
+
+export async function scanSpace(
+  db: Database.Database,
+  spaceId: number,
+  opts: ScanOptions = {},
+): Promise<ScanSpaceResult> {
+  const space = db.prepare(`SELECT * FROM mount_spaces WHERE id = ?`).get(spaceId) as MountSpaceRow | undefined
+  if (!space) throw new Error(`挂载空间不存在：${spaceId}`)
+  if (Number(space.enabled) !== 1) return { ...EMPTY_RESULT }
+  const hostPath = String(space.host_mount_path ?? '').trim()
+  if (!hostPath) return { ...EMPTY_RESULT }
+
+  progressState.scanning = true
+  progressState.spaceId = Number(space.id)
+  progressState.spaceName = space.name
+  progressState.processed = 0
+  progressState.total = 0
+  progressState.startedAt = opts.nowMs ?? Date.now()
+  progressState.errors = []
+
+  const result: ScanSpaceResult = { ...EMPTY_RESULT }
+  const nowMs = opts.nowMs ?? Date.now()
+
+  try {
+    let rootReal: string
+    try {
+      rootReal = realpathSync(hostPath)
+    } catch (err: any) {
+      pushProgressError(`挂载目录不可访问：${hostPath}（${String(err?.message ?? err)}）`)
+      result.errors++
+      db.prepare(`UPDATE mount_spaces SET last_scan_at = ? WHERE id = ?`).run(nowMs, spaceId)
+      progressState.lastScanAt = nowMs
+      return result
+    }
+
+    const rules = loadIgnoreRules(rootReal)
+    const items: ScanItem[] = []
+    const counters: CollectCounters = { ignored: 0 }
+    await collectItems(rootReal, rootReal, '', rules, items, counters)
+    result.skipped += counters.ignored
+
+    progressState.total = items.length
+
+    const existingRows = db
+      .prepare(`SELECT * FROM indexed_files WHERE space_id = ?`)
+      .all(spaceId) as IndexedFileRow[]
+    const existingByPath = new Map<string, IndexedFileRow>()
+    for (const row of existingRows) existingByPath.set(row.rel_path, row)
+    const seenPaths = new Set<string>()
+
+    const mode = space.ingest_mode
+    const baseAllowCloudOcr = opts.parserOptions?.allowCloudOcr ?? Number(space.allow_cloud_ocr) === 1
+
+    for (const item of items) {
+      progressState.processed++
+      result.processed++
+      if (seenPaths.has(item.relPath)) continue
+      seenPaths.add(item.relPath)
+
+      const existing = existingByPath.get(item.relPath)
+      if (
+        existing &&
+        !item.forcedStatus &&
+        Number(existing.mtime_ms) === item.mtimeMs &&
+        Number(existing.file_size) === item.size
+      ) {
+        // 未变更：0 读取跳过
+        result.skipped++
+        continue
+      }
+
+      try {
+        // 强制跳过项（加密包 / 无法列举的压缩包）
+        if (item.forcedStatus) {
+          const id = upsertIndexedFile(db, {
+            space_id: spaceId,
+            rel_path: item.relPath,
+            archive_parent: item.archiveParent,
+            file_ext: item.fileExt,
+            mtime_ms: item.mtimeMs,
+            file_size: item.size,
+            content_hash: '',
+            ocr_pages_used: 0,
+            status: item.forcedStatus,
+            error_msg: item.forcedReason ?? '',
+            updated_at: nowMs,
+          })
+          if (item.forcedStatus === 'encrypted_skipped') result.encrypted++
+          else result.skipped++
+          deleteKbDocsForFile(db, id > 0 ? id : null, spaceId, item.relPath)
+          continue
+        }
+
+        const parseOpts: ParseOptions = {
+          ...(opts.parserOptions ?? {}),
+          db,
+          relPath: item.relPath,
+          mtimeDate: formatLocalDate(item.mtimeMs),
+          title: titleOf(item.relPath),
+          fileExt: item.fileExt,
+          allowCloudOcr: baseAllowCloudOcr,
+          nowMs,
+        }
+
+        let parseResult: ParseResult
+        try {
+          if (item.isArchiveInner && typeof item.extract === 'function') {
+            const buffer = await item.extract()
+            parseResult = await parseSemaphore.run(() => parseBufferToMarkdown(buffer, parseOpts))
+          } else if (item.physicalPath) {
+            parseResult = await parseSemaphore.run(() => parseFileToMarkdown(item.physicalPath as string, parseOpts))
+          } else {
+            parseResult = {
+              contentHash: '',
+              markdown: '',
+              ocrPagesUsed: 0,
+              pagesNeedingOcr: [],
+              fromCache: false,
+              status: 'error',
+              chunks: [],
+              errorMsg: '文件源缺失',
+            }
+          }
+        } catch (err: any) {
+          parseResult = {
+            contentHash: '',
+            markdown: '',
+            ocrPagesUsed: 0,
+            pagesNeedingOcr: [],
+            fromCache: false,
+            status: 'error',
+            chunks: [],
+            errorMsg: String(err?.message ?? err),
+          }
+        }
+
+        const status =
+          parseResult.status === 'error'
+            ? 'error'
+            : parseResult.status === 'ocr_capped'
+              ? 'ocr_capped'
+              : 'indexed'
+
+        const indexedFileId = upsertIndexedFile(db, {
+          space_id: spaceId,
+          rel_path: item.relPath,
+          archive_parent: item.archiveParent,
+          file_ext: item.fileExt,
+          mtime_ms: item.mtimeMs,
+          file_size: item.size,
+          content_hash: parseResult.contentHash,
+          ocr_pages_used: parseResult.ocrPagesUsed,
+          status,
+          error_msg: parseResult.errorMsg ?? '',
+          updated_at: nowMs,
+        })
+
+        if (status === 'error') {
+          result.errors++
+          if (parseResult.errorMsg) pushProgressError(`${item.relPath}: ${parseResult.errorMsg}`)
+          deleteKbDocsForFile(db, indexedFileId > 0 ? indexedFileId : null, spaceId, item.relPath)
+          continue
+        }
+        if (status === 'ocr_capped') result.capped++
+
+        const mtimeDate = formatLocalDate(item.mtimeMs)
+        const docTitle = titleOf(item.relPath)
+        const chunksForDb = mapChunksForDb(parseResult.chunks)
+
+        // 知识库写入：kb_only / both
+        if (mode === 'kb_only' || mode === 'both') {
+          const existingDoc = db
+            .prepare(
+              `SELECT id FROM kb_documents
+               WHERE indexed_file_id = ? OR (space_id = ? AND source_path = ?)
+               ORDER BY id ASC LIMIT 1`,
+            )
+            .get(indexedFileId, spaceId, item.relPath) as { id: number } | undefined
+          const docInput = {
+            space_id: spaceId,
+            indexed_file_id: indexedFileId > 0 ? indexedFileId : null,
+            title: docTitle,
+            category: '通用',
+            source_path: item.relPath,
+            file_mtime_date: mtimeDate,
+            content_md: parseResult.markdown,
+            content_hash: parseResult.contentHash,
+            created_by: 'system',
+            enabled: 1,
+            chunks: chunksForDb,
+          }
+          if (existingDoc) {
+            updateDocumentWithChunks(db, Number(existingDoc.id), docInput)
+          } else {
+            insertDocumentWithChunks(db, docInput)
+          }
+        } else {
+          // ledger_inbox 模式不写知识库；若此前是 kb 模式留下的文档则清理
+          deleteKbDocsForFile(db, indexedFileId > 0 ? indexedFileId : null, spaceId, item.relPath)
+        }
+
+        // 台账收件箱回调：ledger_inbox / both
+        let skippedByLedger = false
+        if ((mode === 'ledger_inbox' || mode === 'both') && typeof opts.onLedgerCandidate === 'function') {
+          const cbResult = await opts.onLedgerCandidate({
+            spaceId: Number(space.id),
+            spaceName: space.name,
+            relPath: item.relPath,
+            virtualPath: item.relPath,
+            sourceRef: item.relPath,
+            markdown: parseResult.markdown,
+            contentHash: parseResult.contentHash,
+            fileHash: parseResult.contentHash,
+            mtimeMs: item.mtimeMs,
+            fileExt: item.fileExt,
+            ingestMode: mode,
+          })
+          if (cbResult && cbResult.skipped) skippedByLedger = true
+        }
+
+        if (skippedByLedger) result.skipped++
+        else result.indexed++
+      } catch (err: any) {
+        result.errors++
+        pushProgressError(`${item.relPath}: ${String(err?.message ?? err)}`)
+        try {
+          upsertIndexedFile(db, {
+            space_id: spaceId,
+            rel_path: item.relPath,
+            archive_parent: item.archiveParent,
+            file_ext: item.fileExt,
+            mtime_ms: item.mtimeMs,
+            file_size: item.size,
+            content_hash: '',
+            ocr_pages_used: 0,
+            status: 'error',
+            error_msg: String(err?.message ?? err),
+            updated_at: nowMs,
+          })
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+
+    // 清理已消失文件：删除 kb 文档（含 FTS）与索引行
+    for (const row of existingRows) {
+      if (seenPaths.has(row.rel_path)) continue
+      deleteKbDocsForFile(db, Number(row.id), spaceId, row.rel_path)
+      db.prepare(`DELETE FROM indexed_files WHERE id = ?`).run(Number(row.id))
+    }
+
+    db.prepare(`UPDATE mount_spaces SET last_scan_at = ? WHERE id = ?`).run(nowMs, spaceId)
+    progressState.lastScanAt = nowMs
+    return result
+  } finally {
+    progressState.scanning = false
+  }
+}
+
+export async function scanAllSpaces(db: Database.Database, opts: ScanOptions = {}): Promise<ScanAllSpacesResult[]> {
+  const spaces = db
+    .prepare(`SELECT id, name FROM mount_spaces WHERE enabled = 1 ORDER BY id ASC`)
+    .all() as Array<{ id: number; name: string }>
+  const results: ScanAllSpacesResult[] = []
+  for (const space of spaces) {
+    try {
+      const res = await scanSpace(db, Number(space.id), opts)
+      results.push({ ...res, spaceId: Number(space.id), spaceName: space.name })
+    } catch (err: any) {
+      pushProgressError(`空间 ${space.name} 扫描失败：${String(err?.message ?? err)}`)
+      results.push({ ...EMPTY_RESULT, errors: 1, spaceId: Number(space.id), spaceName: space.name })
+    }
+  }
+  return results
+}
+
+// ==================== 定时增量扫描循环 ====================
+
+function readScanIntervalMin(db: Database.Database): number {
+  try {
+    const row = db.prepare(`SELECT scan_interval_min FROM app_settings WHERE id = 1`).get() as
+      | { scan_interval_min?: number }
+      | undefined
+    const v = Number(row?.scan_interval_min)
+    if (Number.isFinite(v) && v > 0) return v
+  } catch {
+    /* ignore */
+  }
+  return 3
+}
+
+export function startScanLoop(db: Database.Database, opts: ScanLoopOptions = {}): () => void {
+  const intervalMin =
+    opts.intervalMin !== undefined && Number.isFinite(Number(opts.intervalMin)) && Number(opts.intervalMin) > 0
+      ? Number(opts.intervalMin)
+      : readScanIntervalMin(db)
+  const intervalMs = Math.max(1, intervalMin) * 60_000
+  let stopped = false
+  let running = false
+
+  const tick = async (): Promise<void> => {
+    if (stopped || running) return
+    running = true
+    try {
+      await scanAllSpaces(db, {
+        parserOptions: opts.parserOptions,
+        onLedgerCandidate: opts.onLedgerCandidate,
+      })
+    } catch (err: any) {
+      pushProgressError(`定时扫描失败：${String(err?.message ?? err)}`)
+    } finally {
+      running = false
+    }
+  }
+
+  const timer = setInterval(() => {
+    void tick()
+  }, intervalMs)
+  if (typeof timer.unref === 'function') timer.unref()
+  // 启动时先做一次增量扫描
+  void tick()
+
+  return () => {
+    stopped = true
+    clearInterval(timer)
+  }
+}

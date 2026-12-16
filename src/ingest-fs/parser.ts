@@ -1,0 +1,710 @@
+import { execFile } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
+import { existsSync, mkdirSync, unlinkSync, writeFileSync } from 'node:fs'
+import { readFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { basename, delimiter, join } from 'node:path'
+import { promisify } from 'node:util'
+import type Database from 'better-sqlite3'
+import { toMarkdown, toMarkdownBytes, formatFromExtension } from '@firecrawl/anydoc'
+import { classifyPdf, extractPagesMarkdown, processPdf } from '@firecrawl/pdf-inspector'
+import { sha256Buffer, sha256File } from '../perf/stream-blob.js'
+import { chunkMarkdown } from '../kb/chunker.js'
+import { float32ToBase64, toFloat32Normalized } from '../kb/vector.js'
+
+const execFileAsync = promisify(execFile)
+
+// ==================== 对外类型（跨 agent 契约） ====================
+
+export interface CachedChunk {
+  chunk_index: number
+  heading_path: string
+  page_hint: string
+  content: string
+  context_text: string
+  segmented_text: string
+  embedding: string | null
+  embed_dim: number
+}
+
+export interface ParseOptions {
+  db?: Database.Database
+  relPath?: string
+  mtimeDate?: string
+  title?: string
+  fileExt?: string
+  allowCloudOcr?: boolean
+  embed?: (texts: string[]) => Promise<number[][]>
+  embedModel?: string
+  vision?: (input: { imageBase64: string; mimeType: string; prompt: string }) => Promise<string>
+  renderPdfPage?: (filePath: string | null, pageNo: number) => Promise<Buffer | null>
+  maxOcrPagesPerFile?: number
+  dailyOcrBudget?: number
+  today?: string
+  nowMs?: number
+  maxImageBytes?: number
+}
+
+export interface ParseResult {
+  contentHash: string
+  markdown: string
+  ocrPagesUsed: number
+  pagesNeedingOcr: number[]
+  fromCache: boolean
+  status: 'indexed' | 'ocr_capped' | 'error'
+  chunks: CachedChunk[]
+  errorMsg?: string
+}
+
+// ==================== 常量 ====================
+
+const TEXT_EXTS = new Set([
+  'txt', 'md', 'markdown', 'json', 'csv', 'tsv', 'log', 'xml', 'yaml', 'yml',
+  'html', 'htm', 'css', 'js', 'ts', 'sql', 'ini', 'conf', 'toml',
+])
+const OFFICE_EXTS = new Set(['doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'rtf', 'odt', 'ods', 'odp'])
+const PDF_EXTS = new Set(['pdf'])
+const IMAGE_EXTS = new Set(['jpg', 'jpeg', 'png', 'webp'])
+
+const MAX_IMAGE_BYTES_DEFAULT = 6 * 1024 * 1024
+const DEFAULT_MAX_OCR_PAGES_PER_FILE = 20
+const DEFAULT_DAILY_OCR_BUDGET = 200
+
+const VISION_PDF_PAGE_PROMPT =
+  '请识别这一页图片中的全部文字，按原有阅读顺序输出为 Markdown（保留标题层级，表格输出为 Markdown 表格），不要添加任何解释或额外说明。'
+const VISION_IMAGE_PROMPT =
+  '请识别图片中的全部文字与结构化信息并输出为 Markdown；若包含合同、发票、付款、报价等业务信息，请完整保留关键字段、金额与日期。不要添加多余解释。'
+
+// ==================== 小工具 ====================
+
+function localDateString(input: number | Date = Date.now()): string {
+  const d = input instanceof Date ? input : new Date(input)
+  const y = d.getFullYear()
+  const m = String(d.getMonth() + 1).padStart(2, '0')
+  const day = String(d.getDate()).padStart(2, '0')
+  return `${y}-${m}-${day}`
+}
+
+function tmpRootDir(): string {
+  return join(tmpdir(), 'teamvault')
+}
+
+function ensureTmpRoot(): string {
+  const dir = tmpRootDir()
+  mkdirSync(dir, { recursive: true })
+  return dir
+}
+
+function safeUnlink(filePath: string): void {
+  try {
+    unlinkSync(filePath)
+  } catch {
+    /* ignore */
+  }
+}
+
+function findInPath(names: string[], envVar?: string): string | null {
+  if (envVar) {
+    const envValue = process.env[envVar]
+    if (envValue && existsSync(envValue)) return envValue
+  }
+  const dirs = (process.env.PATH ?? '').split(delimiter).filter(Boolean)
+  for (const dir of dirs) {
+    for (const name of names) {
+      const candidate = join(dir, name)
+      if (existsSync(candidate)) return candidate
+    }
+  }
+  return null
+}
+
+export function findPdftoppmBinary(): string | null {
+  const names = process.platform === 'win32' ? ['pdftoppm.exe', 'pdftoppm'] : ['pdftoppm']
+  return findInPath(names, 'PDFTOPPM_BIN')
+}
+
+function normalizeExt(ext: string | undefined | null): string {
+  return String(ext ?? '').toLowerCase().replace(/^\./, '').trim()
+}
+
+function extFromPath(p: string): string {
+  const clean = String(p ?? '').replace(/\\/g, '/')
+  const base = clean.split('/').pop() ?? ''
+  const idx = base.lastIndexOf('.')
+  if (idx <= 0) return ''
+  return base.slice(idx + 1).toLowerCase()
+}
+
+function basenameNoExt(p: string): string {
+  const clean = String(p ?? '').replace(/\\/g, '/')
+  const base = clean.split('/').pop() ?? ''
+  const idx = base.lastIndexOf('.')
+  return idx > 0 ? base.slice(0, idx) : base
+}
+
+function looksBinary(buf: Buffer): boolean {
+  const len = Math.min(buf.length, 4096)
+  for (let i = 0; i < len; i++) {
+    if (buf[i] === 0) return true
+  }
+  return false
+}
+
+function stripBom(text: string): string {
+  return text.charCodeAt(0) === 0xfeff ? text.slice(1) : text
+}
+
+function normalizePageNumbers(input: unknown): number[] {
+  if (!Array.isArray(input)) return []
+  const set = new Set<number>()
+  for (const raw of input) {
+    const n = Number(raw)
+    if (Number.isInteger(n) && n >= 1) set.add(n)
+  }
+  return [...set].sort((a, b) => a - b)
+}
+
+// ==================== parse_cache ====================
+
+interface ParseCacheRow {
+  content_hash: string
+  parsed_md: string
+  ocr_pages: number
+  chunks_json: string
+  embed_model: string
+  updated_at: number
+}
+
+function readCacheRow(db: Database.Database, contentHash: string, opts: ParseOptions): ParseCacheRow | null {
+  const row = db.prepare(`SELECT * FROM parse_cache WHERE content_hash = ?`).get(contentHash) as
+    | ParseCacheRow
+    | undefined
+  if (!row) return null
+  if (typeof row.parsed_md !== 'string') return null
+  if (opts.embed) {
+    // 调用方需要向量：缓存必须为同一 embedding 模型且已有切片
+    if (opts.embedModel && row.embed_model !== opts.embedModel) return null
+    const chunks = parseCachedChunks(row.chunks_json)
+    if (chunks.length === 0) return null
+  }
+  return row
+}
+
+function parseCachedChunks(chunksJson: string): CachedChunk[] {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(chunksJson || '[]')
+  } catch {
+    return []
+  }
+  if (!Array.isArray(parsed)) return []
+  const out: CachedChunk[] = []
+  for (let i = 0; i < parsed.length; i++) {
+    const raw = parsed[i] as Partial<CachedChunk> | null
+    if (!raw || typeof raw !== 'object') continue
+    out.push({
+      chunk_index: Number.isFinite(Number(raw.chunk_index)) ? Number(raw.chunk_index) : i,
+      heading_path: String(raw.heading_path ?? ''),
+      page_hint: String(raw.page_hint ?? ''),
+      content: String(raw.content ?? ''),
+      context_text: String(raw.context_text ?? ''),
+      segmented_text: String(raw.segmented_text ?? ''),
+      embedding: typeof raw.embedding === 'string' && raw.embedding.length > 0 ? raw.embedding : null,
+      embed_dim: Number(raw.embed_dim) || 0,
+    })
+  }
+  return out
+}
+
+function writeParseCache(
+  db: Database.Database,
+  contentHash: string,
+  markdown: string,
+  ocrPages: number,
+  chunks: CachedChunk[],
+  embedModel: string,
+  nowMs: number,
+): void {
+  db.prepare(
+    `INSERT OR REPLACE INTO parse_cache (content_hash, parsed_md, ocr_pages, chunks_json, embed_model, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?)`,
+  ).run(contentHash, markdown, ocrPages, JSON.stringify(chunks), embedModel, nowMs)
+}
+
+// ==================== OCR 预算设置 ====================
+
+interface OcrSettings {
+  maxPerFile: number
+  dailyBudget: number
+  usedToday: number
+  today: string
+  nowMs: number
+}
+
+function loadOcrSettings(opts: ParseOptions): OcrSettings {
+  const nowMs = opts.nowMs ?? Date.now()
+  const today = opts.today ?? localDateString(nowMs)
+  let maxPerFile = DEFAULT_MAX_OCR_PAGES_PER_FILE
+  let dailyBudget = DEFAULT_DAILY_OCR_BUDGET
+  let usedToday = 0
+
+  if (opts.db) {
+    try {
+      const row = opts.db.prepare(`SELECT * FROM app_settings WHERE id = 1`).get() as
+        | {
+            max_ocr_pages_per_file?: number
+            daily_ocr_page_budget?: number
+            ocr_pages_today?: number
+            ocr_budget_date?: string
+          }
+        | undefined
+      if (row) {
+        if (Number.isFinite(Number(row.max_ocr_pages_per_file))) maxPerFile = Number(row.max_ocr_pages_per_file)
+        if (Number.isFinite(Number(row.daily_ocr_page_budget))) dailyBudget = Number(row.daily_ocr_page_budget)
+        if (row.ocr_budget_date === today) usedToday = Math.max(0, Number(row.ocr_pages_today) || 0)
+      }
+    } catch {
+      /* 无 app_settings 表时退回默认值 */
+    }
+  }
+  if (opts.maxOcrPagesPerFile !== undefined && Number.isFinite(Number(opts.maxOcrPagesPerFile))) {
+    maxPerFile = Math.max(0, Number(opts.maxOcrPagesPerFile))
+  }
+  if (opts.dailyOcrBudget !== undefined && Number.isFinite(Number(opts.dailyOcrBudget))) {
+    dailyBudget = Math.max(0, Number(opts.dailyOcrBudget))
+  }
+  return { maxPerFile, dailyBudget, usedToday, today, nowMs }
+}
+
+function persistOcrUsage(opts: ParseOptions, today: string, usedToday: number, nowMs: number): void {
+  if (!opts.db) return
+  try {
+    opts.db
+      .prepare(
+        `INSERT INTO app_settings (id, ocr_pages_today, ocr_budget_date, updated_at)
+         VALUES (1, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           ocr_pages_today = excluded.ocr_pages_today,
+           ocr_budget_date = excluded.ocr_budget_date,
+           updated_at = excluded.updated_at`,
+      )
+      .run(usedToday, today, nowMs)
+  } catch {
+    /* 写回失败（如缺表）不阻断解析 */
+  }
+}
+
+// ==================== 来源抽象 ====================
+
+type ParseSource = { kind: 'file'; filePath: string } | { kind: 'buffer'; buffer: Buffer }
+
+async function readSourceBuffer(source: ParseSource): Promise<Buffer> {
+  if (source.kind === 'buffer') return source.buffer
+  return readFile(source.filePath)
+}
+
+async function readSourceText(source: ParseSource): Promise<string> {
+  const buf = await readSourceBuffer(source)
+  return stripBom(buf.toString('utf8'))
+}
+
+function resolveExt(source: ParseSource, opts: ParseOptions): string {
+  if (opts.fileExt) return normalizeExt(opts.fileExt)
+  if (opts.relPath) return extFromPath(opts.relPath)
+  if (source.kind === 'file') return extFromPath(source.filePath)
+  return ''
+}
+
+function defaultRelPath(source: ParseSource, opts: ParseOptions): string {
+  if (opts.relPath) return opts.relPath
+  if (source.kind === 'file') return basename(source.filePath.replace(/\\/g, '/'))
+  return 'upload'
+}
+
+function defaultTitle(source: ParseSource, opts: ParseOptions): string {
+  if (opts.title) return opts.title
+  const rel = defaultRelPath(source, opts)
+  const inner = rel.includes('::') ? rel.slice(rel.lastIndexOf('::') + 2) : rel
+  return basenameNoExt(inner) || '未命名文档'
+}
+
+// ==================== 文件类型解析 ====================
+
+interface ParsedContent {
+  markdown: string
+  ocrPagesUsed: number
+  pagesNeedingOcr: number[]
+  status: 'indexed' | 'ocr_capped'
+}
+
+interface UsageCounter {
+  ocrPagesUsed: number
+}
+
+async function parseOfficeSource(source: ParseSource, ext: string): Promise<ParsedContent> {
+  try {
+    let md: string
+    if (source.kind === 'file') {
+      md = await toMarkdown(source.filePath)
+    } else {
+      const format = ext ? formatFromExtension(ext) : null
+      md = await toMarkdownBytes(source.buffer, format ?? null)
+    }
+    return { markdown: md ?? '', ocrPagesUsed: 0, pagesNeedingOcr: [], status: 'indexed' }
+  } catch (err: any) {
+    throw new Error(`文档解析失败（${ext || '未知格式'}）：${String(err?.message ?? err)}`)
+  }
+}
+
+async function parseImageSource(
+  source: ParseSource,
+  ext: string,
+  opts: ParseOptions,
+): Promise<ParsedContent> {
+  const buffer = await readSourceBuffer(source)
+  const maxImageBytes = opts.maxImageBytes ?? MAX_IMAGE_BYTES_DEFAULT
+  if (buffer.length > maxImageBytes) {
+    throw new Error(`图片超过大小上限（${maxImageBytes} 字节）`)
+  }
+  if (typeof opts.vision !== 'function') {
+    throw new Error('未配置视觉模型，无法识别图片')
+  }
+  const mimeType = ext === 'png' ? 'image/png' : ext === 'webp' ? 'image/webp' : 'image/jpeg'
+  const text = await opts.vision({
+    imageBase64: buffer.toString('base64'),
+    mimeType,
+    prompt: VISION_IMAGE_PROMPT,
+  })
+  return {
+    markdown: String(text ?? '').trim(),
+    ocrPagesUsed: 0,
+    pagesNeedingOcr: [],
+    status: 'indexed',
+  }
+}
+
+async function renderPdfPageWithPdftoppm(pdfPath: string, pageNo: number): Promise<Buffer | null> {
+  const bin = findPdftoppmBinary()
+  if (!bin) return null
+  const root = ensureTmpRoot()
+  const prefix = join(root, `tv-pg-${randomUUID()}`)
+  const singleOut = `${prefix}.png`
+  const numberedOut = `${prefix}-${pageNo}.png`
+  try {
+    await execFileAsync(
+      bin,
+      ['-png', '-r', '150', '-f', String(pageNo), '-l', String(pageNo), '-singlefile', pdfPath, prefix],
+      { timeout: 30000, maxBuffer: 4 * 1024 * 1024, windowsHide: true },
+    )
+    const actual = existsSync(singleOut) ? singleOut : existsSync(numberedOut) ? numberedOut : null
+    if (!actual) return null
+    return await readFile(actual)
+  } catch {
+    return null
+  } finally {
+    safeUnlink(singleOut)
+    safeUnlink(numberedOut)
+  }
+}
+
+interface PdfPageMarkdown {
+  page: number
+  markdown: string
+  needsOcr: boolean
+}
+
+function assemblePdfMarkdownWithOcr(
+  pageMarkdowns: PdfPageMarkdown[] | null,
+  fallbackMd: string,
+  ocrTexts: Map<number, string>,
+): string {
+  if (pageMarkdowns && pageMarkdowns.length > 0) {
+    const parts: string[] = []
+    for (const page of pageMarkdowns) {
+      const pageNo = page.page + 1
+      const ocrText = ocrTexts.get(pageNo)
+      const text = ocrText !== undefined ? ocrText : page.markdown
+      if (text && text.trim()) parts.push(text.trim())
+    }
+    const joined = parts.join('\n\n').trim()
+    if (joined) return joined
+  }
+  // 页级信息不可用时：整篇 markdown + 追加 OCR 文本
+  const additions = [...ocrTexts.entries()]
+    .sort((a, b) => a[0] - b[0])
+    .map(([pageNo, text]) => `\n\n## 第 ${pageNo} 页（OCR）\n\n${text}`)
+    .join('')
+  return `${fallbackMd}${additions}`.trim()
+}
+
+async function parsePdfSource(
+  source: ParseSource,
+  opts: ParseOptions,
+  usage: UsageCounter,
+): Promise<ParsedContent> {
+  const buffer = await readSourceBuffer(source)
+  let markdown = ''
+  let pageMarkdowns: PdfPageMarkdown[] | null = null
+  let pagesNeedingOcr: number[] = []
+  try {
+    const result = processPdf(buffer)
+    markdown = String(result.markdown ?? '')
+  } catch (err: any) {
+    const message = String(err?.message ?? err)
+    if (err?.code === 'encrypted' || /encrypt|password/i.test(message)) {
+      throw new Error(`PDF 已加密，无法解析：${message}`)
+    }
+    throw new Error(`PDF 解析失败：${message}`)
+  }
+
+  // 逐页缺字检测：extractPagesMarkdown 给出准确的逐页 needsOcr 与 1-indexed 页号
+  try {
+    const pageResult = extractPagesMarkdown(buffer)
+    const pages = pageResult?.pages ?? []
+    pageMarkdowns = pages.map((p) => ({
+      page: Number(p.page),
+      markdown: String(p.markdown ?? ''),
+      needsOcr: Boolean(p.needsOcr),
+    }))
+    pagesNeedingOcr = normalizePageNumbers(pageResult?.pagesNeedingOcr)
+    if (pagesNeedingOcr.length === 0) {
+      pagesNeedingOcr = normalizePageNumbers(
+        pageMarkdowns.filter((p) => p.needsOcr).map((p) => p.page + 1),
+      )
+    }
+  } catch {
+    try {
+      const cls = classifyPdf(buffer)
+      // classifyPdf 返回 0-indexed，统一转 1-indexed
+      pagesNeedingOcr = normalizePageNumbers((cls?.pagesNeedingOcr ?? []).map((n) => Number(n) + 1))
+    } catch {
+      pagesNeedingOcr = []
+    }
+  }
+
+  if (pagesNeedingOcr.length === 0) {
+    return { markdown, ocrPagesUsed: 0, pagesNeedingOcr: [], status: 'indexed' }
+  }
+
+  const ocrTexts = new Map<number, string>()
+  let used = 0
+  let usedToday = 0
+  let today = localDateString(opts.nowMs ?? Date.now())
+  const canOcr = opts.allowCloudOcr === true && typeof opts.vision === 'function'
+  if (canOcr) {
+    const settings = loadOcrSettings(opts)
+    today = settings.today
+    usedToday = settings.usedToday
+    const remainingBudget = Math.max(0, settings.dailyBudget - usedToday)
+    const cap = Math.max(0, Math.min(settings.maxPerFile, remainingBudget, pagesNeedingOcr.length))
+    const targets = pagesNeedingOcr.slice(0, cap)
+    const usingCustomRender = typeof opts.renderPdfPage === 'function'
+    const sourceFilePath = source.kind === 'file' ? source.filePath : null
+
+    let tmpPdf: string | null = null
+    let pdfPathForRender = sourceFilePath
+    let renderAvailable = true
+    if (!usingCustomRender) {
+      if (targets.length === 0 || !findPdftoppmBinary()) {
+        renderAvailable = false
+      } else if (!pdfPathForRender) {
+        tmpPdf = join(ensureTmpRoot(), `tv-src-${randomUUID()}.pdf`)
+        writeFileSync(tmpPdf, buffer)
+        pdfPathForRender = tmpPdf
+      }
+    }
+
+    try {
+      if (renderAvailable) {
+        for (const pageNo of targets) {
+          if (usedToday >= settings.dailyBudget || used >= settings.maxPerFile) break
+          let image: Buffer | null = null
+          try {
+            image = usingCustomRender
+              ? await opts.renderPdfPage!(sourceFilePath, pageNo)
+              : await renderPdfPageWithPdftoppm(pdfPathForRender as string, pageNo)
+          } catch {
+            image = null
+          }
+          if (!image || image.length === 0) break // 渲染不可用：优雅停止，剩余页标 ocr_capped
+          let text: string
+          try {
+            text = await opts.vision!({
+              imageBase64: image.toString('base64'),
+              mimeType: 'image/png',
+              prompt: VISION_PDF_PAGE_PROMPT,
+            })
+          } catch {
+            break // 视觉模型失败：停止后续页，优雅降级
+          }
+          ocrTexts.set(pageNo, String(text ?? '').trim())
+          used++
+          usedToday++
+          usage.ocrPagesUsed = used
+          persistOcrUsage(opts, today, usedToday, settings.nowMs)
+        }
+      }
+    } finally {
+      if (tmpPdf) safeUnlink(tmpPdf)
+    }
+  }
+
+  if (ocrTexts.size > 0) {
+    markdown = assemblePdfMarkdownWithOcr(pageMarkdowns, markdown, ocrTexts)
+  }
+  usage.ocrPagesUsed = used
+  const allDone = pagesNeedingOcr.every((p) => ocrTexts.has(p))
+  const status: ParsedContent['status'] = allDone ? 'indexed' : 'ocr_capped'
+  return { markdown, ocrPagesUsed: used, pagesNeedingOcr, status }
+}
+
+async function parseSource(
+  source: ParseSource,
+  ext: string,
+  opts: ParseOptions,
+  usage: UsageCounter,
+): Promise<ParsedContent> {
+  if (TEXT_EXTS.has(ext)) {
+    return { markdown: await readSourceText(source), ocrPagesUsed: 0, pagesNeedingOcr: [], status: 'indexed' }
+  }
+  if (PDF_EXTS.has(ext)) return parsePdfSource(source, opts, usage)
+  if (IMAGE_EXTS.has(ext)) return parseImageSource(source, ext, opts)
+  if (OFFICE_EXTS.has(ext)) return parseOfficeSource(source, ext)
+
+  // 未知后缀：文本启发式判断，二进制则交给 anydoc 按内容识别
+  const buffer = await readSourceBuffer(source)
+  if (!looksBinary(buffer)) {
+    return {
+      markdown: stripBom(buffer.toString('utf8')),
+      ocrPagesUsed: 0,
+      pagesNeedingOcr: [],
+      status: 'indexed',
+    }
+  }
+  return parseOfficeSource(source, ext)
+}
+
+// ==================== 主流程 ====================
+
+async function buildChunks(
+  drafts: ReturnType<typeof chunkMarkdown>,
+  opts: ParseOptions,
+): Promise<CachedChunk[]> {
+  const chunks: CachedChunk[] = drafts.map((d, i) => ({
+    chunk_index: Number.isFinite(Number(d.chunk_index)) ? Number(d.chunk_index) : i,
+    heading_path: String(d.heading_path ?? ''),
+    page_hint: String(d.page_hint ?? ''),
+    content: String(d.content ?? ''),
+    context_text: String(d.context_text ?? ''),
+    segmented_text: String(d.segmented_text ?? ''),
+    embedding: null,
+    embed_dim: 0,
+  }))
+
+  if (opts.embed && chunks.length > 0) {
+    const vectors = await opts.embed(chunks.map((c) => c.context_text))
+    if (!Array.isArray(vectors) || vectors.length !== chunks.length) {
+      throw new Error(`embedding 返回数量不匹配：期望 ${chunks.length}，实际 ${Array.isArray(vectors) ? vectors.length : 0}`)
+    }
+    for (let i = 0; i < chunks.length; i++) {
+      const normalized = toFloat32Normalized(vectors[i] as number[])
+      chunks[i].embedding = float32ToBase64(normalized)
+      chunks[i].embed_dim = normalized.length
+    }
+  }
+  return chunks
+}
+
+async function parseWithHash(
+  source: ParseSource,
+  contentHash: string,
+  opts: ParseOptions,
+): Promise<ParseResult> {
+  const db = opts.db
+  if (db) {
+    const row = readCacheRow(db, contentHash, opts)
+    if (row) {
+      return {
+        contentHash,
+        markdown: row.parsed_md,
+        ocrPagesUsed: Number(row.ocr_pages) || 0,
+        pagesNeedingOcr: [],
+        fromCache: true,
+        status: 'indexed',
+        chunks: parseCachedChunks(row.chunks_json),
+      }
+    }
+  }
+
+  const usage: UsageCounter = { ocrPagesUsed: 0 }
+  try {
+    const ext = resolveExt(source, opts)
+    const parsed = await parseSource(source, ext, opts, usage)
+    const nowMs = opts.nowMs ?? Date.now()
+
+    const drafts = chunkMarkdown({
+      title: defaultTitle(source, opts),
+      contentMd: parsed.markdown,
+      relPath: defaultRelPath(source, opts),
+      mtimeDate: opts.mtimeDate ?? '',
+    })
+    const chunks = await buildChunks(drafts, opts)
+
+    if (db && parsed.status === 'indexed') {
+      writeParseCache(
+        db,
+        contentHash,
+        parsed.markdown,
+        parsed.ocrPagesUsed,
+        chunks,
+        opts.embed ? (opts.embedModel ?? '') : '',
+        nowMs,
+      )
+    }
+
+    return {
+      contentHash,
+      markdown: parsed.markdown,
+      ocrPagesUsed: parsed.ocrPagesUsed,
+      pagesNeedingOcr: parsed.pagesNeedingOcr,
+      fromCache: false,
+      status: parsed.status,
+      chunks,
+    }
+  } catch (err: any) {
+    return {
+      contentHash,
+      markdown: '',
+      ocrPagesUsed: usage.ocrPagesUsed,
+      pagesNeedingOcr: [],
+      fromCache: false,
+      status: 'error',
+      chunks: [],
+      errorMsg: String(err?.message ?? err),
+    }
+  }
+}
+
+export async function parseFileToMarkdown(filePath: string, opts: ParseOptions = {}): Promise<ParseResult> {
+  let contentHash: string
+  try {
+    contentHash = await sha256File(filePath)
+  } catch (err: any) {
+    return {
+      contentHash: '',
+      markdown: '',
+      ocrPagesUsed: 0,
+      pagesNeedingOcr: [],
+      fromCache: false,
+      status: 'error',
+      chunks: [],
+      errorMsg: `读取文件失败：${String(err?.message ?? err)}`,
+    }
+  }
+  return parseWithHash({ kind: 'file', filePath }, contentHash, opts)
+}
+
+export async function parseBufferToMarkdown(buffer: Buffer, opts: ParseOptions = {}): Promise<ParseResult> {
+  const contentHash = sha256Buffer(buffer)
+  return parseWithHash({ kind: 'buffer', buffer }, contentHash, opts)
+}

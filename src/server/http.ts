@@ -1,0 +1,680 @@
+import { createReadStream } from 'node:fs'
+import { mkdir, stat } from 'node:fs/promises'
+import {
+  createServer,
+  type IncomingMessage,
+  type Server,
+  type ServerResponse,
+} from 'node:http'
+import { basename, extname, join } from 'node:path'
+import { pipeline } from 'node:stream/promises'
+import type Database from 'better-sqlite3'
+import {
+  hasFeature,
+  assertSafeArchiveEntryPath,
+  canAccessSpace,
+  PERMISSION_DENIED_ERROR,
+  resolveRealInsideRoot,
+} from '../auth/permissions.js'
+import {
+  SESSION_COOKIE_NAME,
+  getSessionUser,
+  getSessionViewAs,
+  parseCookies,
+  resolveEffectiveUser,
+  type SessionUserRow,
+  type ViewingAsInfo,
+} from '../auth/session.js'
+import { resolveBlobPath } from '../perf/stream-blob.js'
+import { extractEntryToBuffer } from '../ingest-fs/archive.js'
+import { registerAuthRoutes } from './routes/auth.js'
+import { registerChatRoutes } from './routes/chat.js'
+import { registerDraftsRoutes } from './routes/drafts.js'
+import { registerLedgerRoutes } from './routes/ledger.js'
+import { registerSpacesRoutes } from './routes/spaces.js'
+import { registerSystemRoutes } from './routes/system.js'
+
+export interface AppContext {
+  db: Database.Database
+  dataDir: string
+  secretKey?: Buffer | null
+  llm?: any
+  fetchImpl?: typeof fetch
+  nowMs?: () => number
+}
+
+export type RouteHandler = (ctx: ApiContext) => void | Promise<void>
+
+export interface Router {
+  add(method: string, path: string, handler: RouteHandler, opts?: { public?: boolean }): void
+}
+
+export interface ApiContext {
+  req: IncomingMessage
+  res: ServerResponse
+  db: Database.Database
+  dataDir: string
+  secretKey?: Buffer | null
+  llm?: any
+  fetchImpl?: typeof fetch
+  nowMs: () => number
+  params: Record<string, string>
+  query: URLSearchParams
+  /** 生效视角用户（预览视角下为被预览目标） */
+  user: SessionUserRow | null
+  /** 会话真实登录用户（预览视角下仍为管理员） */
+  realUser: SessionUserRow | null
+  viewingAs: ViewingAsInfo
+  viewingAsRaw: string
+  token: string
+  ok(data: unknown, status?: number, headers?: Record<string, string>): void
+  fail: (status: number, error: string) => never
+  readJson<T = Record<string, any>>(): Promise<T>
+  setCookie(cookie: string): void
+  requireUser(): SessionUserRow
+}
+
+interface RouteDef {
+  method: string
+  segments: string[]
+  staticScore: number
+  handler: RouteHandler
+  isPublic: boolean
+  order: number
+}
+
+class HttpFailure extends Error {
+  status: number
+  constructor(status: number, message: string) {
+    super(message)
+    this.name = 'HttpFailure'
+    this.status = status
+  }
+}
+
+function makeRouter(): Router & { routes: RouteDef[]; match: (method: string, pathname: string) => { route: RouteDef; params: Record<string, string> } | null } {
+  const routes: RouteDef[] = []
+  let order = 0
+
+  const add = (method: string, path: string, handler: RouteHandler, opts?: { public?: boolean }): void => {
+    const segments = path.split('/').filter((s) => s.length > 0)
+    const staticScore = segments.reduce((n, seg) => n + (seg.startsWith(':') ? 0 : 100), 0)
+    routes.push({
+      method: method.toUpperCase(),
+      segments,
+      staticScore,
+      handler,
+      isPublic: Boolean(opts?.public),
+      order: order++,
+    })
+  }
+
+  const match = (method: string, pathname: string): { route: RouteDef; params: Record<string, string> } | null => {
+    const upperMethod = method.toUpperCase()
+    const rawParts = pathname.split('/').filter((s) => s.length > 0)
+    const parts = rawParts.map((p) => {
+      try {
+        return decodeURIComponent(p)
+      } catch {
+        return p
+      }
+    })
+    const candidates: Array<{ route: RouteDef; params: Record<string, string> }> = []
+    for (const route of routes) {
+      if (route.method !== upperMethod && !(upperMethod === 'HEAD' && route.method === 'GET')) continue
+      if (route.segments.length !== parts.length) continue
+      const params: Record<string, string> = {}
+      let matched = true
+      for (let i = 0; i < route.segments.length; i++) {
+        const seg = route.segments[i]
+        if (seg.startsWith(':')) {
+          params[seg.slice(1)] = parts[i]
+        } else if (seg !== parts[i]) {
+          matched = false
+          break
+        }
+      }
+      if (matched) candidates.push({ route, params })
+    }
+    if (candidates.length === 0) return null
+    candidates.sort((a, b) => {
+      if (b.route.staticScore !== a.route.staticScore) return b.route.staticScore - a.route.staticScore
+      return a.route.order - b.route.order
+    })
+    return candidates[0]
+  }
+
+  return { add, routes, match }
+}
+
+const MAX_JSON_BODY_BYTES = 1024 * 1024
+
+function readJsonBody(req: IncomingMessage, maxBytes = MAX_JSON_BODY_BYTES): Promise<any> {
+  return new Promise((resolve, reject) => {
+    const method = (req.method ?? 'GET').toUpperCase()
+    if (method === 'GET' || method === 'HEAD' || method === 'DELETE') {
+      resolve({})
+      return
+    }
+    let settled = false
+    let total = 0
+    const chunks: Buffer[] = []
+    const cleanup = (): void => {
+      req.removeListener('data', onData)
+      req.removeListener('end', onEnd)
+      req.removeListener('error', onError)
+    }
+    const fail = (err: Error): void => {
+      if (settled) return
+      settled = true
+      cleanup()
+      try {
+        req.resume()
+      } catch {
+        /* ignore */
+      }
+      reject(err)
+    }
+    const onData = (chunk: Buffer | string): void => {
+      if (settled) return
+      const buf = typeof chunk === 'string' ? Buffer.from(chunk) : chunk
+      total += buf.length
+      if (total > maxBytes) {
+        fail(new HttpFailure(413, `请求体超过大小上限（${maxBytes} 字节）`))
+        return
+      }
+      chunks.push(buf)
+    }
+    const onEnd = (): void => {
+      if (settled) return
+      settled = true
+      cleanup()
+      const text = Buffer.concat(chunks, total).toString('utf8').trim()
+      if (!text) {
+        resolve({})
+        return
+      }
+      try {
+        resolve(JSON.parse(text))
+      } catch {
+        reject(new HttpFailure(400, '请求体不是合法的 JSON'))
+      }
+    }
+    const onError = (err: Error): void => fail(err)
+    req.on('data', onData)
+    req.on('end', onEnd)
+    req.on('error', onError)
+  })
+}
+
+function sendJson(
+  res: ServerResponse,
+  status: number,
+  payload: unknown,
+  headers?: Record<string, string>,
+): void {
+  if (res.writableEnded) return
+  const body = JSON.stringify(payload, (_key, value) => {
+    if (value && typeof value === 'object' && Buffer.isBuffer(value)) return undefined
+    return value
+  })
+  if (!res.headersSent) {
+    res.statusCode = status
+    res.setHeader('Content-Type', 'application/json; charset=utf-8')
+    res.setHeader('Cache-Control', 'no-store')
+    if (headers) {
+      for (const [k, v] of Object.entries(headers)) res.setHeader(k, v)
+    }
+  }
+  res.end(body)
+}
+
+const PLACEHOLDER_HTML = `<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>TeamVault 企业私有知识库与智能业务台账</title>
+<style>body{font-family:system-ui,-apple-system,"Microsoft YaHei",sans-serif;margin:0;background:#f5f7fa;color:#1f2937;display:flex;align-items:center;justify-content:center;min-height:100vh}main{background:#fff;border-radius:12px;padding:28px 32px;box-shadow:0 6px 24px rgba(15,23,42,.08);max-width:520px}h1{font-size:20px;margin:0 0 12px}p{line-height:1.7;margin:8px 0;color:#4b5563}code{background:#f3f4f6;padding:2px 6px;border-radius:4px}</style></head>
+<body><main><h1>TeamVault 服务已启动</h1><p>后端接口已就绪；前端界面将在 Phase 4 加载。</p><p>健康检查：<code>/api/health</code></p></main></body></html>`
+
+async function renderAppHtml(): Promise<string> {
+  try {
+    const specifier = ['..', 'ui', 'index.js'].join('/')
+    const mod: any = await import(specifier)
+    if (typeof mod?.renderAppHtml === 'function') {
+      const html = await mod.renderAppHtml()
+      if (typeof html === 'string' && html.length > 0) return html
+    }
+    if (typeof mod?.default === 'function') {
+      const html = await mod.default()
+      if (typeof html === 'string' && html.length > 0) return html
+    }
+  } catch {
+    /* Phase 4 前端尚未实现：回退占位页 */
+  }
+  return PLACEHOLDER_HTML
+}
+
+const MIME_BY_EXT: Record<string, string> = {
+  '.pdf': 'application/pdf',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+  '.txt': 'text/plain; charset=utf-8',
+  '.md': 'text/markdown; charset=utf-8',
+  '.csv': 'text/csv; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.html': 'text/html; charset=utf-8',
+  '.htm': 'text/html; charset=utf-8',
+  '.xml': 'application/xml; charset=utf-8',
+  '.doc': 'application/msword',
+  '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  '.xls': 'application/vnd.ms-excel',
+  '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  '.ppt': 'application/vnd.ms-powerpoint',
+  '.pptx': 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+  '.zip': 'application/zip',
+}
+
+function mimeOf(filename: string): string {
+  const ext = extname(filename).toLowerCase()
+  return MIME_BY_EXT[ext] ?? 'application/octet-stream'
+}
+
+function safeHeaderFilename(name: string): string {
+  const base = basename(String(name ?? '').replace(/\\/g, '/'))
+  const cleaned = base
+    .replace(/[\r\n\0]/g, '')
+    .replace(/["\\;]/g, '_')
+    .replace(/[^\x20-\x7E]/g, '_')
+    .trim()
+  return (cleaned || 'download.bin').slice(0, 150)
+}
+
+function contentDisposition(kind: 'inline' | 'attachment', filename: string): string {
+  const cleanOriginal = String(filename ?? '').replace(/[\r\n\0]/g, '').slice(0, 200) || 'download.bin'
+  const ascii = safeHeaderFilename(cleanOriginal)
+  const encoded = encodeURIComponent(cleanOriginal).replace(/['()*]/g, (c) =>
+    `%${c.charCodeAt(0).toString(16).toUpperCase()}`,
+  )
+  return `${kind}; filename="${ascii}"; filename*=UTF-8''${encoded}`
+}
+
+async function pathIsFile(p: string): Promise<boolean> {
+  try {
+    const info = await stat(p)
+    return info.isFile()
+  } catch {
+    return false
+  }
+}
+
+async function handleFilePreview(ctx: ApiContext): Promise<void> {
+  const user = ctx.requireUser()
+  const sourceRef = (ctx.query.get('source_ref') ?? ctx.query.get('ref') ?? '').trim()
+  if (!sourceRef) throw ctx.fail(400, '缺少 source_ref 参数')
+  const download = ctx.query.get('download') === '1' || ctx.query.get('download') === 'true'
+  const disposition: 'inline' | 'attachment' = download ? 'attachment' : 'inline'
+
+  if (sourceRef.startsWith('blob:')) {
+    const canRead = hasFeature(user, 'can_view_finance') || hasFeature(user, 'can_edit_ledger')
+    if (!canRead) throw ctx.fail(403, PERMISSION_DENIED_ERROR)
+    const hash = sourceRef.slice(5).trim()
+    let filePath: string
+    try {
+      filePath = resolveBlobPath(ctx.dataDir, hash)
+    } catch (err: any) {
+      throw ctx.fail(400, String(err?.message ?? '非法文件引用'))
+    }
+    if (!(await pathIsFile(filePath))) throw ctx.fail(404, '文件不存在或已清理')
+    const info = await stat(filePath)
+    const filename = `blob-${hash.slice(0, 8)}.bin`
+    ctx.res.statusCode = 200
+    ctx.res.setHeader('Content-Type', 'application/octet-stream')
+    ctx.res.setHeader('Content-Length', String(info.size))
+    ctx.res.setHeader('Content-Disposition', contentDisposition(disposition, filename))
+    ctx.res.setHeader('X-Content-Type-Options', 'nosniff')
+    try {
+      await pipeline(createReadStream(filePath), ctx.res)
+    } catch {
+      if (!ctx.res.writableEnded) ctx.res.end()
+    }
+    return
+  }
+
+  if (sourceRef.startsWith('nas:')) {
+    const rest = sourceRef.slice(4)
+    const sepIdx = rest.indexOf(':')
+    if (sepIdx <= 0) throw ctx.fail(400, '非法 NAS 文件引用')
+    const spaceIdRaw = rest.slice(0, sepIdx)
+    const relPath = rest.slice(sepIdx + 1)
+    if (!/^\d+$/.test(spaceIdRaw)) throw ctx.fail(400, '非法空间编号')
+    const spaceId = Number(spaceIdRaw)
+    if (!Number.isInteger(spaceId) || spaceId <= 0) throw ctx.fail(400, '非法空间编号')
+    if (!relPath) throw ctx.fail(400, '缺少文件相对路径')
+
+    if (!canAccessSpace(ctx.db, user, spaceId)) throw ctx.fail(403, PERMISSION_DENIED_ERROR)
+    const space = ctx.db.prepare(`SELECT * FROM mount_spaces WHERE id = ?`).get(spaceId) as
+      | { id: number; host_mount_path: string }
+      | undefined
+    if (!space) throw ctx.fail(404, '挂载空间不存在')
+    const rootDir = String(space.host_mount_path ?? '').trim()
+    if (!rootDir) throw ctx.fail(404, '该空间未配置挂载目录')
+
+    const archiveSplit = relPath.indexOf('::')
+    if (archiveSplit >= 0) {
+      const archiveRel = relPath.slice(0, archiveSplit)
+      const innerPath = relPath.slice(archiveSplit + 2)
+      let archivePath: string
+      try {
+        assertSafeArchiveEntryPath(innerPath)
+        archivePath = resolveRealInsideRoot(rootDir, archiveRel)
+      } catch {
+        throw ctx.fail(403, '路径非法或越权访问')
+      }
+      if (!(await pathIsFile(archivePath))) throw ctx.fail(404, '压缩包不存在')
+      let data: Buffer
+      try {
+        data = await extractEntryToBuffer(archivePath, innerPath, { maxEntryBytes: 20 * 1024 * 1024 })
+      } catch (err: any) {
+        const msg = String(err?.message ?? err)
+        if (/7Z_UNAVAILABLE/i.test(msg)) throw ctx.fail(400, '当前环境缺少解压工具，无法读取该压缩包内文件')
+        if (/encrypt|password/i.test(msg)) throw ctx.fail(400, '压缩包已加密，无法读取')
+        throw ctx.fail(400, `提取压缩包内文件失败：${msg}`)
+      }
+      const innerName = basename(innerPath.replace(/\\/g, '/')) || 'file.bin'
+      ctx.res.statusCode = 200
+      ctx.res.setHeader('Content-Type', mimeOf(innerName))
+      ctx.res.setHeader('Content-Length', String(data.length))
+      ctx.res.setHeader('Content-Disposition', contentDisposition(disposition, innerName))
+      ctx.res.setHeader('X-Content-Type-Options', 'nosniff')
+      ctx.res.end(data)
+      return
+    }
+
+    let physicalPath: string
+    try {
+      physicalPath = resolveRealInsideRoot(rootDir, relPath)
+    } catch {
+      throw ctx.fail(403, '路径非法或越权访问')
+    }
+    if (!(await pathIsFile(physicalPath))) throw ctx.fail(404, '文件不存在')
+    const info = await stat(physicalPath)
+    const filename = basename(relPath.replace(/\\/g, '/')) || 'file.bin'
+    ctx.res.statusCode = 200
+    ctx.res.setHeader('Content-Type', mimeOf(filename))
+    ctx.res.setHeader('Content-Length', String(info.size))
+    ctx.res.setHeader('Content-Disposition', contentDisposition(disposition, filename))
+    ctx.res.setHeader('X-Content-Type-Options', 'nosniff')
+    try {
+      await pipeline(createReadStream(physicalPath), ctx.res)
+    } catch {
+      if (!ctx.res.writableEnded) ctx.res.end()
+    }
+    return
+  }
+
+  throw ctx.fail(400, '不支持的 source_ref 格式')
+}
+
+function mapErrorMessage(err: any): { status: number; message: string } {
+  if (err instanceof HttpFailure || (err && typeof err.status === 'number')) {
+    const status = Number(err.status)
+    return {
+      status: status >= 400 && status <= 599 ? status : 400,
+      message: String(err.message || '请求失败'),
+    }
+  }
+  const raw = String(err?.message ?? err ?? '请求处理失败')
+  if (err?.code === 'PAYLOAD_TOO_LARGE' || /exceeds maxBytes|超过大小上限|超过大小/u.test(raw)) {
+    return { status: 413, message: raw }
+  }
+  if (/UNIQUE constraint failed/i.test(raw)) {
+    return { status: 400, message: '数据已存在（唯一字段冲突）' }
+  }
+  if (/FOREIGN KEY constraint failed/i.test(raw)) {
+    return { status: 400, message: '关联记录不存在' }
+  }
+  if (/CHECK constraint failed/i.test(raw)) {
+    return { status: 400, message: '字段取值不符合约束要求' }
+  }
+  if (/NOT NULL constraint failed/i.test(raw)) {
+    return { status: 400, message: '必填字段不能为空' }
+  }
+  const status = err?.statusCode === 413 ? 413 : 400
+  return { status, message: raw }
+}
+
+export function createApp(ctx: AppContext): { server: Server; handler: (req: IncomingMessage, res: ServerResponse) => void } {
+  const nowMs = typeof ctx.nowMs === 'function' ? ctx.nowMs : () => Date.now()
+  const fetchImpl = ctx.fetchImpl ?? globalThis.fetch
+  const appCtx: AppContext = {
+    db: ctx.db,
+    dataDir: ctx.dataDir,
+    secretKey: ctx.secretKey,
+    llm: ctx.llm,
+    fetchImpl,
+    nowMs,
+  }
+
+  const router = makeRouter()
+  router.add('GET', '/api/health', (c) => {
+    c.ok({ status: 'ok', name: 'TeamVault', time: c.nowMs() })
+  }, { public: true })
+  registerAuthRoutes(router, appCtx)
+  registerChatRoutes(router, appCtx)
+  registerDraftsRoutes(router, appCtx)
+  registerLedgerRoutes(router, appCtx)
+  registerSpacesRoutes(router, appCtx)
+  registerSystemRoutes(router, appCtx)
+  router.add('GET', '/api/files/preview', handleFilePreview)
+
+  const handleApiRequest = async (
+    req: IncomingMessage,
+    res: ServerResponse,
+    matched: { route: RouteDef; params: Record<string, string> },
+    realUser: SessionUserRow | null,
+    viewAsRaw: string,
+    token: string,
+    query: URLSearchParams,
+    method: string,
+    pathname: string,
+  ): Promise<void> => {
+    let bodyPromise: Promise<any> | null = null
+    const cookies: string[] = []
+    const resolved = resolveEffectiveUser(appCtx.db, realUser, viewAsRaw)
+    const user = resolved.user
+
+    const routeCtx: ApiContext = {
+      req,
+      res,
+      db: appCtx.db,
+      dataDir: appCtx.dataDir,
+      secretKey: appCtx.secretKey,
+      llm: appCtx.llm,
+      fetchImpl: appCtx.fetchImpl,
+      nowMs,
+      params: matched.params,
+      query,
+      user,
+      realUser,
+      viewingAs: resolved.viewingAs,
+      viewingAsRaw: resolved.viewAsRaw,
+      token,
+      ok(data: unknown, status = 200, headers?: Record<string, string>): void {
+        sendJson(res, status, { ok: true, data }, headers)
+      },
+      fail(status: number, error: string): never {
+        throw new HttpFailure(status, error)
+      },
+      readJson<T = Record<string, any>>(): Promise<T> {
+        if (!bodyPromise) bodyPromise = readJsonBody(req)
+        return bodyPromise as Promise<T>
+      },
+      setCookie(cookie: string): void {
+        cookies.push(cookie)
+        const existing = res.getHeader('Set-Cookie')
+        const list = Array.isArray(existing)
+          ? existing.map(String)
+          : typeof existing === 'string'
+            ? [existing]
+            : []
+        list.push(cookie)
+        res.setHeader('Set-Cookie', list)
+      },
+      requireUser(): SessionUserRow {
+        if (!routeCtx.user) throw new HttpFailure(401, '请先登录')
+        return routeCtx.user
+      },
+    }
+
+    try {
+      if (!matched.route.isPublic && !user) {
+        throw new HttpFailure(401, '请先登录')
+      }
+      // 预览视角只读护栏：非只读方法且非豁免接口一律拒绝，避免预览中误改业务数据
+      if (routeCtx.viewingAs.active && !matched.route.isPublic) {
+        const isReadMethod = method === 'GET' || method === 'HEAD' || method === 'OPTIONS'
+        const isExemptWrite =
+          method === 'POST' &&
+          (pathname === '/api/auth/view-as' || pathname === '/api/auth/logout')
+        if (!isReadMethod && !isExemptWrite) {
+          throw new HttpFailure(403, '当前为预览视角只读模式，请先恢复管理员视角')
+        }
+      }
+      await matched.route.handler(routeCtx)
+      if (!res.writableEnded && !res.headersSent) {
+        // 路由未显式返回响应时兜底
+        sendJson(res, 200, { ok: true, data: null })
+      }
+    } catch (err: any) {
+      if (res.headersSent) {
+        if (!res.writableEnded) {
+          try {
+            res.end()
+          } catch {
+            /* ignore */
+          }
+        }
+        return
+      }
+      const { status, message } = mapErrorMessage(err)
+      sendJson(res, status, { ok: false, error: message })
+    }
+  }
+
+  const handler = (req: IncomingMessage, res: ServerResponse): void => {
+    res.on('error', () => {
+      /* 客户端断开时安全忽略 */
+    })
+    void (async () => {
+      try {
+        const rawUrl = req.url ?? '/'
+        const url = new URL(rawUrl, 'http://localhost')
+        const pathname = url.pathname
+        const method = (req.method ?? 'GET').toUpperCase()
+
+        if (!pathname.startsWith('/api/')) {
+          if (method === 'GET' || method === 'HEAD') {
+            if (pathname === '/favicon.ico') {
+              res.statusCode = 204
+              res.end()
+              return
+            }
+            const html = await renderAppHtml()
+            if (!res.headersSent) {
+              res.statusCode = 200
+              res.setHeader('Content-Type', 'text/html; charset=utf-8')
+              res.setHeader('Cache-Control', 'no-store')
+            }
+            res.end(method === 'HEAD' ? undefined : html)
+            return
+          }
+          sendJson(res, 404, { ok: false, error: '接口不存在' })
+          return
+        }
+
+        const matched = router.match(method, pathname)
+        if (!matched) {
+          sendJson(res, 404, { ok: false, error: '接口不存在' })
+          return
+        }
+
+        const cookiesMap = parseCookies(req.headers.cookie)
+        const token = cookiesMap[SESSION_COOKIE_NAME] ?? ''
+        let realUser: SessionUserRow | null = null
+        let viewAsRaw = ''
+        if (token) {
+          try {
+            realUser = getSessionUser(appCtx.db, token)
+            if (realUser) viewAsRaw = getSessionViewAs(appCtx.db, token)
+          } catch {
+            realUser = null
+            viewAsRaw = ''
+          }
+        }
+        await handleApiRequest(
+          req,
+          res,
+          matched,
+          realUser,
+          viewAsRaw,
+          token,
+          url.searchParams,
+          method,
+          pathname,
+        )
+      } catch (err: any) {
+        if (!res.headersSent) {
+          sendJson(res, 500, { ok: false, error: '服务器内部错误' })
+        } else if (!res.writableEnded) {
+          try {
+            res.end()
+          } catch {
+            /* ignore */
+          }
+        }
+      }
+    })()
+  }
+
+  const server = createServer(handler)
+  return { server, handler }
+}
+
+export async function startServer(
+  ctx: AppContext,
+  port?: number,
+): Promise<{ server: Server; port: number; url: string }> {
+  const desiredPort =
+    port !== undefined && Number.isFinite(port)
+      ? Number(port)
+      : Number.isFinite(Number(process.env.PORT)) && Number(process.env.PORT) > 0
+        ? Number(process.env.PORT)
+        : 3800
+  const { server } = createApp(ctx)
+  await new Promise<void>((resolve, reject) => {
+    const onError = (err: Error): void => {
+      server.removeListener('listening', onListening)
+      reject(err)
+    }
+    const onListening = (): void => {
+      server.removeListener('error', onError)
+      resolve()
+    }
+    server.once('error', onError)
+    server.once('listening', onListening)
+    server.listen(desiredPort)
+  })
+  const addr = server.address()
+  const actualPort = typeof addr === 'object' && addr ? addr.port : desiredPort
+  return { server, port: actualPort, url: `http://localhost:${actualPort}` }
+}
+
+// 供测试或别处清理临时目录时复用的工具（避免递归删除）
+export async function ensureTempDir(dir: string): Promise<string> {
+  await mkdir(dir, { recursive: true })
+  return dir
+}
+
+export { join }

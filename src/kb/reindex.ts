@@ -1,0 +1,176 @@
+// 知识库向量索引重建：使用当前向量模型端点重算全部 kb_chunks 的归一化向量
+import { performance } from 'node:perf_hooks'
+import type Database from 'better-sqlite3'
+import { loadModelConfigs } from '../ai/llm-client.js'
+import { loadOrCreateSecretKey } from '../auth/crypto.js'
+import { clearHybridVectorCache } from './hybrid-search.js'
+import { float32ToBase64, toFloat32Normalized } from './vector.js'
+
+export type Db = Database.Database
+
+export interface ReindexKbOptions {
+  fetchImpl?: typeof fetch
+  secretKey?: Buffer | null
+  dataDir?: string
+  batchSize?: number
+  nowMs?: () => number
+}
+
+export interface ReindexKbResult {
+  totalChunks: number
+  updatedChunks: number
+  batches: number
+  dimension: number
+  model: string
+  ms: number
+}
+
+const DEFAULT_BATCH_SIZE = 16
+
+function resolveEmbeddingPayload(payload: any, expectedCount: number): number[][] {
+  const data = payload?.data
+  if (!Array.isArray(data)) throw new Error('向量模型返回格式异常：缺少 data 数组')
+  const ordered = data
+    .map((item: any, i: number) => ({
+      index: Number.isInteger(item?.index) ? Number(item.index) : i,
+      embedding: item?.embedding,
+    }))
+    .sort((a: any, b: any) => a.index - b.index)
+  if (ordered.length !== expectedCount) {
+    throw new Error(`向量模型返回数量不匹配：期望 ${expectedCount}，实际 ${ordered.length}`)
+  }
+  return ordered.map((item: any) => {
+    if (!Array.isArray(item.embedding)) {
+      throw new Error('向量模型返回格式异常：embedding 不是数组')
+    }
+    return item.embedding.map((v: any) => Number(v))
+  })
+}
+
+async function readJsonPayload(res: any): Promise<any> {
+  if (typeof res?.json === 'function') return await res.json()
+  if (typeof res?.text === 'function') {
+    const text = await res.text()
+    return JSON.parse(text)
+  }
+  return res
+}
+
+export async function reindexKnowledgeBase(
+  db: Db,
+  opts: ReindexKbOptions = {},
+): Promise<ReindexKbResult> {
+  const started = performance.now()
+  const fetchImpl: typeof fetch = opts.fetchImpl ?? globalThis.fetch
+
+  let secretKey = opts.secretKey ?? null
+  if (secretKey === null && opts.dataDir) {
+    try {
+      secretKey = loadOrCreateSecretKey(opts.dataDir)
+    } catch {
+      secretKey = null
+    }
+  }
+
+  const { embed } = loadModelConfigs(db, secretKey)
+  if (!embed.baseUrl || !embed.apiKey) {
+    throw new Error('向量模型未配置：请先在设置页填写接口地址与 API Key')
+  }
+
+  const rawBatch = Number(opts.batchSize)
+  const batchSize =
+    Number.isFinite(rawBatch) && rawBatch > 0 ? Math.floor(rawBatch) : DEFAULT_BATCH_SIZE
+  const nowFn = typeof opts.nowMs === 'function' ? opts.nowMs : () => Date.now()
+
+  const totalRow = db.prepare(`SELECT COUNT(*) AS c FROM kb_chunks`).get() as { c: number } | undefined
+  const totalChunks = Number(totalRow?.c ?? 0)
+
+  const selectBatch = db.prepare(
+    `SELECT id, context_text, content FROM kb_chunks WHERE id > ? ORDER BY id ASC LIMIT ?`,
+  )
+  const updateChunk = db.prepare(
+    `UPDATE kb_chunks SET embedding = ?, embed_dim = ?, updated_at = ? WHERE id = ?`,
+  )
+  const writeBatch = db.transaction(
+    (items: Array<{ id: number; blob: Buffer; dim: number; updatedAt: number }>) => {
+      for (const it of items) updateChunk.run(it.blob, it.dim, it.updatedAt, it.id)
+    },
+  )
+
+  let cursor = 0
+  let batches = 0
+  let updatedChunks = 0
+  let dimension = 0
+
+  while (true) {
+    const rows = selectBatch.all(cursor, batchSize) as Array<{
+      id: number
+      context_text?: string | null
+      content?: string | null
+    }>
+    if (rows.length === 0) break
+    cursor = Number(rows[rows.length - 1].id)
+
+    const texts = rows.map((row) => {
+      const context = typeof row.context_text === 'string' ? row.context_text : ''
+      if (context.trim()) return context
+      return typeof row.content === 'string' ? row.content : ''
+    })
+
+    let res: any
+    try {
+      res = await fetchImpl(`${embed.baseUrl}/embeddings`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${embed.apiKey}`,
+        },
+        body: JSON.stringify({ model: embed.model, input: texts }),
+      })
+    } catch {
+      throw new Error('向量模型请求失败，请检查接口地址与网络状态')
+    }
+
+    const statusNum = Number(res?.status)
+    const ok =
+      Boolean(res?.ok) || (Number.isFinite(statusNum) && statusNum >= 200 && statusNum < 400)
+    if (!ok) {
+      const statusLabel = Number.isFinite(statusNum) && statusNum > 0 ? `（HTTP ${statusNum}）` : ''
+      throw new Error(`向量模型请求失败${statusLabel}`)
+    }
+
+    let payload: any
+    try {
+      payload = await readJsonPayload(res)
+    } catch {
+      throw new Error('向量模型响应解析失败')
+    }
+    const vectors = resolveEmbeddingPayload(payload, texts.length)
+    const normalizedVectors = vectors.map((vec) => toFloat32Normalized(vec))
+    if (batches === 0) dimension = normalizedVectors[0]?.length ?? 0
+
+    const updatedAt = nowFn()
+    const writes: Array<{ id: number; blob: Buffer; dim: number; updatedAt: number }> = []
+    for (let i = 0; i < rows.length; i++) {
+      const normalized = normalizedVectors[i]
+      const b64 = float32ToBase64(normalized)
+      writes.push({
+        id: Number(rows[i].id),
+        blob: Buffer.from(b64, 'base64'),
+        dim: normalized.length,
+        updatedAt,
+      })
+    }
+    writeBatch(writes)
+    updatedChunks += rows.length
+    batches += 1
+  }
+
+  // 旧缓存向量来自旧模型：清空 chunks_json 防止新模型复用旧向量，保留 parsed_md 免重新解析
+  db.prepare(`UPDATE parse_cache SET embed_model = ?, chunks_json = '[]'`).run(embed.model)
+  clearHybridVectorCache()
+
+  const diff = performance.now() - started
+  const ms = Number.isFinite(diff) && diff >= 0 ? Math.round(diff * 1000) / 1000 : 0
+  return { totalChunks, updatedChunks, batches, dimension, model: embed.model, ms }
+}

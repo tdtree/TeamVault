@@ -1,0 +1,339 @@
+// TeamVault 台账域类型定义（与 WORK-ORDER §3 完整 DDL 一一对应）
+
+export type RecordType = 'contract' | 'invoice' | 'payment' | 'quote' | 'expiration' | 'kb_doc'
+export type DraftRecordType = RecordType
+export type DraftSourceOrigin = 'chat' | 'upload' | 'nas_auto'
+export type DraftStatus = 'pending' | 'confirmed' | 'discarded'
+export type IngestMode = 'kb_only' | 'ledger_inbox' | 'both'
+export type EntityType = 'customer' | 'internal_entity'
+export type InvoiceStatus = 'valid' | 'voided' | 'red_offset'
+export type ContractStatus = 'active' | 'completed' | 'terminated'
+export type MilestoneStatus = 'pending' | 'paid' | 'waived'
+export type ExpirationStatus = 'active' | 'renewed' | 'archived'
+export type WebhookType = 'none' | 'wecom' | 'feishu' | 'dingtalk' | 'custom'
+
+export interface UserRow {
+  id: number
+  username: string
+  display_name: string
+  password_hash: string
+  is_admin: number
+  can_view_finance: number
+  can_view_all_quotes: number
+  can_edit_ledger: number
+  can_manage_kb: number
+  active: number
+  must_change_pwd: number
+  created_at: number
+}
+
+export interface SessionRow {
+  token: string
+  user_id: number
+  expires_at: number
+  created_at: number
+  view_as_user_id: string
+}
+
+export interface MountSpaceRow {
+  id: number
+  code: string
+  name: string
+  host_mount_path: string
+  lan_path_prefix: string
+  ingest_mode: IngestMode
+  inbox_hints: string
+  allow_cloud_ocr: number
+  enabled: number
+  last_scan_at: number
+  created_at: number
+}
+
+export interface UserSpaceRow {
+  user_id: number
+  space_id: number
+}
+
+export interface ParseCacheRow {
+  content_hash: string
+  parsed_md: string
+  ocr_pages: number
+  chunks_json: string
+  embed_model: string
+  updated_at: number
+}
+
+export interface IndexedFileRow {
+  id: number
+  space_id: number
+  rel_path: string
+  archive_parent: string
+  file_ext: string
+  mtime_ms: number
+  file_size: number
+  content_hash: string
+  ocr_pages_used: number
+  status: 'indexed' | 'skipped' | 'encrypted_skipped' | 'ocr_capped' | 'error'
+  error_msg: string
+  updated_at: number
+}
+
+export interface KbDocumentRow {
+  id: number
+  space_id: number
+  indexed_file_id: number | null
+  title: string
+  category: string
+  source_path: string
+  file_mtime_date: string
+  content_md: string
+  content_hash: string
+  chunk_count: number
+  enabled: number
+  created_by: string
+  updated_at: number
+}
+
+export interface KbChunkRow {
+  id: number
+  doc_id: number
+  space_id: number
+  chunk_index: number
+  heading_path: string
+  page_hint: string
+  content: string
+  context_text: string
+  segmented_text: string
+  embedding: Buffer | null
+  embed_dim: number
+  updated_at: number
+}
+
+export interface EntityAliasRow {
+  id: number
+  canonical_name: string
+  alias_name: string
+  entity_type: EntityType
+  created_by: string
+  created_at: number
+}
+
+export interface QuoteRow {
+  id: number
+  customer_name: string
+  project_or_product: string
+  amount: number
+  tax_note: string
+  quoted_date: string
+  owner_name: string
+  source_ref: string
+  business_fp: string
+  note: string
+  created_by: string
+  created_at: number
+}
+
+export interface ExpirationRow {
+  id: number
+  target_name: string
+  category: string
+  expire_date: string
+  remind_days: number
+  owner_name: string
+  status: ExpirationStatus
+  last_reminded_date: string
+  source_ref: string
+  note: string
+  created_by: string
+  created_at: number
+}
+
+export type ExpirationWithDays = ExpirationRow & { days_left: number }
+
+export interface ContractRow {
+  id: number
+  contract_no: string | null
+  customer_name: string
+  project_name: string
+  signing_entity: string
+  total_amount: number
+  sign_date: string
+  status: ContractStatus
+  source_ref: string
+  file_hash: string
+  note: string
+  created_by: string
+  created_at: number
+}
+
+export interface ContractMilestoneRow {
+  id: number
+  contract_id: number
+  stage_name: string
+  planned_amount: number
+  due_date: string
+  trigger_condition: string
+  status: MilestoneStatus
+  last_reminded_date: string
+  note: string
+  created_at: number
+}
+
+export interface InvoiceRow {
+  id: number
+  contract_id: number | null
+  invoice_no: string | null
+  issuer_entity: string
+  buyer_name: string
+  amount: number
+  issue_date: string
+  status: InvoiceStatus
+  source_ref: string
+  file_hash: string
+  note: string
+  created_by: string
+  created_at: number
+}
+
+export interface PaymentRow {
+  id: number
+  contract_id: number | null
+  receiver_entity: string
+  payer_name: string
+  amount: number
+  pay_date: string
+  source_ref: string
+  file_hash: string
+  business_fp: string
+  note: string
+  created_by: string
+  created_at: number
+}
+
+// 视图 v_contract_progress 行（金额/账龄全部由 SQL 计算）
+export interface ContractProgressRow {
+  id: number
+  contract_no: string | null
+  customer_name: string
+  project_name: string
+  signing_entity: string
+  total_amount: number
+  sign_date: string
+  status: ContractStatus
+  source_ref: string
+  note: string
+  invoiced_amount: number
+  paid_amount: number
+  unpaid_amount: number
+  invoiced_unpaid: number
+  paid_percent: number
+  invoiced_percent: number
+  overdue_milestone_count: number
+  oldest_invoice_days: number
+}
+
+export interface PendingDraftRow {
+  id: number
+  source_origin: DraftSourceOrigin
+  space_id: number | null
+  source_ref: string
+  file_hash: string
+  business_fp: string
+  duplicate_warning: string
+  record_type: DraftRecordType
+  summary: string
+  fields_json: string
+  candidates_json: string
+  suggested_contract_id: number | null
+  confidence: number
+  status: DraftStatus
+  confirmed_record_id: number | null
+  created_by: string
+  created_at: number
+  resolved_at: number | null
+}
+
+// 解析后的草稿视图（保留原始行并附加解析对象）
+export interface DraftRow extends PendingDraftRow {
+  fields: Record<string, unknown>
+  candidates: unknown[]
+}
+
+export interface ChatSessionRow {
+  id: number
+  user_id: number
+  title: string
+  updated_at: number
+  created_at: number
+}
+
+export interface ChatMessageRow {
+  id: number
+  session_id: number
+  role: 'user' | 'assistant'
+  content: string
+  citations_json: string
+  cards_json: string
+  draft_id: number | null
+  created_at: number
+}
+
+export interface QaFeedbackRow {
+  id: number
+  message_id: number
+  username: string
+  question: string
+  rating: 'up' | 'down'
+  note: string
+  resolved: number
+  created_at: number
+}
+
+export interface AppSettingsRow {
+  id: number
+  base_url: string
+  api_key_enc: string
+  chat_model: string
+  vision_model: string
+  embed_model: string
+  chat_base_url: string
+  chat_api_key_enc: string
+  vision_same_as_chat: number
+  vision_base_url: string
+  vision_api_key_enc: string
+  embed_same_as_chat: number
+  embed_base_url: string
+  embed_api_key_enc: string
+  similarity_threshold: number
+  max_ocr_pages_per_file: number
+  daily_ocr_page_budget: number
+  ocr_pages_today: number
+  ocr_budget_date: string
+  ar_aging_alert_days: number
+  scan_interval_min: number
+  webhook_type: WebhookType
+  webhook_url_enc: string
+  remind_hour: number
+  updated_at: number
+}
+
+export interface AuditLogRow {
+  id: number
+  username: string
+  action: string
+  target_type: string
+  target_id: string
+  summary: string
+  snapshot_json: string
+  created_at: number
+}
+
+// 合同匹配候选（matcher.ts 输出）
+export interface ContractCandidate {
+  contract_id: number
+  score: number
+  reasons: string[]
+}
+
+// 草稿字段通用类型
+export type DraftFields = Record<string, unknown>

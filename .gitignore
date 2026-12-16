@@ -1,0 +1,22 @@
+# 依赖与构建产物
+node_modules/
+dist/
+coverage/
+
+# 运行数据与敏感信息（绝不提交）
+data/
+backups/
+.env
+.env.*
+!.env.example
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.key
+*.pem
+.secret.key
+
+# 本地临时与系统文件
+*.log
+.DS_Store
+Thumbs.db

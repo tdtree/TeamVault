@@ -1,0 +1,261 @@
+/**
+ * 视图 3：报价与到期（#/ledger）。
+ * 三个子标签：客户报价 / 人员与资质到期（三色预警 + 一键续期）/ 客户别名库（别名部分在 ledger-aliases.ts）。
+ */
+import { ledgerAliasesJs } from './ledger-aliases.js'
+import { ledgerInlineEditJs } from './ledger-inline-edit.js'
+
+const ledgerCoreJs = String.raw`
+(function(){
+var esc=TV.esc;
+function $(s,r){return (r||document).querySelector(s)}
+function $$(s,r){return Array.prototype.slice.call((r||document).querySelectorAll(s))}
+function money(v){var n=Number(v||0);if(!isFinite(n))n=0;var neg=n<0;n=Math.abs(n);var p=n.toFixed(2).split('.');p[0]=p[0].replace(/\B(?=(\d{3})+(?!\d))/g,',');return (neg?'-':'')+'¥'+p.join('.')}
+function me(){return (TV.state&&TV.state.me)||{}}
+function can(k){var m=me();var p=m.permissions||m;if(p&&p[k]!==undefined)return Boolean(p[k]);if(m[k]!==undefined)return Boolean(m[k]);if(m.user&&m.user[k]!==undefined)return Boolean(m.user[k]);return false}
+function today(){var d=new Date();return d.getFullYear()+'-'+((d.getMonth()+1)<10?'0':'')+(d.getMonth()+1)+'-'+(d.getDate()<10?'0':'')+d.getDate()}
+
+var lgState={tab:'quotes',quotes:[],exps:[],aliasList:[],aliasEditId:0,quoteEditId:0,expEditId:0};
+
+var LG_HTML='<div class="tv-tabs" id="lgTabs">'
+ +'<button type="button" class="tv-tab active" data-ltab="quotes">客户报价</button>'
+ +'<button type="button" class="tv-tab" data-ltab="exp">人员与资质到期</button>'
+ +'<button type="button" class="tv-tab" data-ltab="aliases">客户别名库</button></div>'
+ +'<div class="tv-card" data-lpanel="quotes" style="margin-top:10px">'
+ +'<div class="tv-row" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">'
+ +'<input class="tv-input" id="lgQuoteSearch" placeholder="搜索客户或项目，报价前先查历史" style="flex:1;min-width:180px">'
+ +'<button type="button" class="tv-btn tv-btn-primary" id="lgQuoteAdd">+ 新增报价</button></div>'
+ +'<div style="overflow-x:auto;margin-top:8px"><table class="tv-table"><thead><tr>'
+ +'<th>客户</th><th>项目 / 产品</th><th>金额</th><th>报价日期</th><th>负责人</th><th>税率说明</th><th>操作</th></tr></thead>'
+ +'<tbody id="lgQuoteBody"></tbody></table></div></div>'
+ +'<div class="tv-card" data-lpanel="exp" hidden style="margin-top:10px">'
+ +'<div class="tv-row" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">'
+ +'<span class="tv-muted">红色=已过期 · 琥珀=提醒期内 · 绿色=正常</span><span style="flex:1"></span>'
+ +'<button type="button" class="tv-btn tv-btn-primary" id="lgExpAdd">+ 新增到期提醒</button></div>'
+ +'<div id="lgExpList" class="tv-list" style="margin-top:8px"></div></div>'
+ +'<div class="tv-card" data-lpanel="aliases" hidden style="margin-top:10px">'
+ +'<div class="tv-row" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">'
+ +'<input class="tv-input" id="lgAliasSearch" placeholder="搜索简称或标准全称" style="flex:1;min-width:160px"></div>'
+ +'<div class="tv-row" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:8px">'
+ +'<input class="tv-input" id="lgAliasName" placeholder="客户简称（如 云帆贸易）">'
+ +'<input class="tv-input" id="lgAliasCanonical" placeholder="标准名称（如 上海云帆贸易有限公司）">'
+ +'<select class="tv-select" id="lgAliasType"><option value="customer">客户</option><option value="internal_entity">内部主体</option></select>'
+ +'<button type="button" class="tv-btn tv-btn-primary" id="lgAliasAdd">+ 添加别名</button></div>'
+ +'<div style="overflow-x:auto;margin-top:8px"><table class="tv-table"><thead><tr>'
+ +'<th>客户简称</th><th>标准名称</th><th>类型</th><th>添加人</th><th>操作</th></tr></thead>'
+ +'<tbody id="lgAliasBody"></tbody></table></div></div>';
+
+/* ---------- 子标签切换 ---------- */
+function lgSwitchTab(name){
+  lgState.tab=name||'quotes';
+  $$('#lgTabs .tv-tab').forEach(function(b){b.classList.toggle('active',b.getAttribute('data-ltab')===lgState.tab)});
+  $$('[data-lpanel]').forEach(function(p){
+    var on=p.getAttribute('data-lpanel')===lgState.tab;
+    if(on)p.removeAttribute('hidden');else p.setAttribute('hidden','hidden');
+  });
+  if(lgState.tab==='quotes')lgLoadQuotes();
+  else if(lgState.tab==='exp')lgLoadExps();
+  else lgLoadAliases();
+}
+
+/* ---------- 客户报价 ---------- */
+function lgQuoteRowHtml(q){
+  if(Number(lgState.quoteEditId)===Number(q.id))return lgQuoteEditRowHtml(q);
+  return '<tr><td>'+esc(q.customer_name||'')+'</td><td>'+esc(q.project_or_product||'')+'</td>'
+    +'<td>'+money(q.amount)+'</td><td>'+esc(q.quoted_date||'')+'</td>'
+    +'<td>'+esc(q.owner_name||'-')+'</td><td>'+esc(q.tax_note||'-')+'</td>'
+    +'<td><button type="button" class="tv-btn tv-btn-ghost" data-quote-edit="'+esc(q.id)+'">编辑</button></td></tr>';
+}
+function lgRenderQuotes(){
+  var body=$('#lgQuoteBody');if(!body)return;
+  var rows=lgState.quotes||[];
+  if(!rows.length){body.innerHTML='<tr><td colspan="7" class="tv-muted">还没有报价记录。点「+ 新增报价」或在首页用一句话记录报价。</td></tr>';return}
+  body.innerHTML=rows.map(lgQuoteRowHtml).join('');
+}
+async function lgLoadQuotes(){
+  var body=$('#lgQuoteBody');if(!body)return;
+  var s=$('#lgQuoteSearch')?String($('#lgQuoteSearch').value||'').trim():'';
+  try{
+    var rows=(await TV.api('GET','/api/quotes'+(s?('?search='+encodeURIComponent(s)):'')))||[];
+    lgState.quotes=rows;
+    lgRenderQuotes();
+  }catch(e){body.innerHTML='<tr><td colspan="7" class="tv-error">'+esc(e.message||'加载失败')+'</td></tr>'}
+}
+function lgQuoteModal(){
+  var q={};
+  var html='<div class="tv-grid" style="display:grid;gap:8px">'
+   +'<label class="tv-row"><span class="tv-muted">客户名称</span><input class="tv-input" data-k="customer_name" value="'+esc(q.customer_name||'')+'"></label>'
+   +'<label class="tv-row"><span class="tv-muted">项目 / 产品</span><input class="tv-input" data-k="project_or_product" value="'+esc(q.project_or_product||'')+'"></label>'
+   +'<label class="tv-row"><span class="tv-muted">报价金额</span><input class="tv-input" data-k="amount" value=""></label>'
+   +'<label class="tv-row"><span class="tv-muted">报价日期</span><input class="tv-input" data-k="quoted_date" type="date" value="'+today()+'"></label>'
+   +'<label class="tv-row"><span class="tv-muted">税率说明</span><input class="tv-input" data-k="tax_note" value="" placeholder="如 13% 专票"></label>'
+   +'<label class="tv-row"><span class="tv-muted">负责人</span><input class="tv-input" data-k="owner_name" value=""></label>'
+   +'<label class="tv-row"><span class="tv-muted">备注</span><input class="tv-input" data-k="note" value=""></label>'
+   +'</div><div class="tv-row" style="margin-top:10px"><button type="button" class="tv-btn tv-btn-primary" id="lgQuoteSave">保存报价</button></div>';
+  var content=TV.modal('新增报价',html);
+  if(!content)return;
+  var btn=content.querySelector('#lgQuoteSave');
+  if(!btn)return;
+  btn.onclick=function(){
+    var f=lgCollect(content);
+    if(!f.customer_name||!f.project_or_product||!f.amount){TV.toast('请填写客户、项目与金额','warn');return}
+    f.amount=Number(String(f.amount).replace(/[,，\s¥￥]/g,''));
+    if(!isFinite(f.amount)){TV.toast('报价金额请填写数字','warn');return}
+    btn.disabled=true;
+    TV.api('POST','/api/quotes',f).then(function(){TV.toast('报价已保存','ok');TV.closeModal();lgLoadQuotes()})
+      .catch(function(e){btn.disabled=false;TV.toast(e.message||'保存失败','err')});
+  };
+}
+
+/* ---------- 人员与资质到期 ---------- */
+function lgExpTone(x){
+  var st=x.status||'active';
+  if(st!=='active')return {cls:'',badge:'',text:st==='renewed'?'已续期':'已归档'};
+  var days=Number(x.days_left);
+  if(!isFinite(days))days=9999;
+  if(days<0)return {cls:'red',badge:'red',text:'已过期 '+Math.abs(days)+' 天'};
+  var remind=Math.max(7,Number(x.remind_days)||30);
+  if(days<=remind)return {cls:'amber',badge:'amber',text:'还剩 '+days+' 天'};
+  return {cls:'green',badge:'green',text:'还剩 '+days+' 天'};
+}
+function lgExpItemHtml(x){
+  if(Number(lgState.expEditId)===Number(x.id))return lgExpEditCardHtml(x);
+  var tone=lgExpTone(x);
+  var line=function(label,val){return '<span class="tv-muted">'+label+'：'+esc(val||'-')+'</span>'};
+  var html='<div class="tv-card tv-row" style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;border-left:4px solid '+(tone.cls==='red'?'#DC2626':(tone.cls==='amber'?'#D97706':(tone.cls==='green'?'#16A34A':'#CBD5E1')))+'">';
+  html+='<span class="tv-badge '+(tone.badge||'blue')+'">'+esc(x.category||'到期')+'</span>';
+  html+='<b>'+esc(x.target_name||'')+'</b>';
+  html+=line('到期日',x.expire_date)+line('负责人',x.owner_name);
+  if(x.status!=='active')html+='<span class="tv-badge">'+tone.text+'</span>';
+  else html+='<span class="tv-badge '+tone.badge+'">'+tone.text+'</span>';
+  if(x.last_reminded_date)html+=line('上次提醒',x.last_reminded_date);
+  html+='<span style="flex:1"></span>';
+  if((x.status||'active')==='active'){
+    html+='<button type="button" class="tv-btn tv-btn-primary" data-exp-renew="'+esc(x.id)+'">一键续期</button>';
+  }
+  html+='<button type="button" class="tv-btn tv-btn-ghost" data-exp-edit="'+esc(x.id)+'">编辑</button></div>';
+  return html;
+}
+function lgRenderExps(){
+  var box=$('#lgExpList');if(!box)return;
+  var rows=lgState.exps||[];
+  if(!rows.length){box.innerHTML='<p class="tv-muted">还没有到期提醒。点「+ 新增到期提醒」登记人员证书或资质到期日。</p>';return}
+  box.innerHTML=rows.map(lgExpItemHtml).join('');
+}
+async function lgLoadExps(){
+  var box=$('#lgExpList');if(!box)return;
+  try{
+    var rows=(await TV.api('GET','/api/expirations?include_expired=1&limit=300'))||[];
+    lgState.exps=rows;
+    lgRenderExps();
+  }catch(e){box.innerHTML='<p class="tv-error">加载失败：'+esc(e.message||'')+'</p>'}
+}
+function lgExpModal(){
+  var x={};
+  var html='<div class="tv-grid" style="display:grid;gap:8px">'
+   +'<label class="tv-row"><span class="tv-muted">人员 / 资质名称</span><input class="tv-input" data-k="target_name" value=""></label>'
+   +'<label class="tv-row"><span class="tv-muted">类别</span><input class="tv-input" data-k="category" value="人员证书"></label>'
+   +'<label class="tv-row"><span class="tv-muted">到期日期</span><input class="tv-input" data-k="expire_date" type="date" value="'+today()+'"></label>'
+   +'<label class="tv-row"><span class="tv-muted">提前提醒天数</span><input class="tv-input" data-k="remind_days" value="30"></label>'
+   +'<label class="tv-row"><span class="tv-muted">负责人</span><input class="tv-input" data-k="owner_name" value=""></label>'
+   +'<label class="tv-row"><span class="tv-muted">备注</span><input class="tv-input" data-k="note" value=""></label>'
+   +'</div><div class="tv-row" style="margin-top:10px"><button type="button" class="tv-btn tv-btn-primary" id="lgExpSave">保存</button></div>';
+  var content=TV.modal('新增到期提醒',html);
+  if(!content)return;
+  var btn=content.querySelector('#lgExpSave');
+  if(!btn)return;
+  btn.onclick=function(){
+    var f=lgCollect(content);
+    if(!f.target_name||!f.expire_date){TV.toast('请填写名称与到期日期','warn');return}
+    f.remind_days=Number(f.remind_days)||30;
+    btn.disabled=true;
+    TV.api('POST','/api/expirations',f).then(function(){TV.toast('到期提醒已保存','ok');TV.closeModal();lgLoadExps()})
+      .catch(function(e){btn.disabled=false;TV.toast(e.message||'保存失败','err')});
+  };
+}
+function lgRenewModal(x){
+  var html='<p class="tv-muted">为「'+esc(x.target_name||'')+'」填写新的到期日期，保存后会重新开始提醒。</p>'
+   +'<label class="tv-row"><span class="tv-muted">新到期日期</span><input class="tv-input" id="lgRenewDate" type="date" value="'+esc(x.expire_date||today())+'"></label>'
+   +'<div class="tv-row" style="margin-top:10px"><button type="button" class="tv-btn tv-btn-primary" id="lgRenewSave">确认续期</button></div>';
+  var content=TV.modal('一键续期',html);
+  if(!content)return;
+  var btn=content.querySelector('#lgRenewSave');
+  if(!btn)return;
+  btn.onclick=function(){
+    var inp=content.querySelector('#lgRenewDate');
+    var date=inp?String(inp.value||'').trim():'';
+    if(!date){TV.toast('请选择新的到期日期','warn');return}
+    btn.disabled=true;
+    TV.api('POST','/api/expirations/'+x.id+'/renew',{expire_date:date}).then(function(){
+      TV.toast('已续期','ok');TV.closeModal();lgLoadExps();
+    }).catch(function(e){btn.disabled=false;TV.toast(e.message||'续期失败','err')});
+  };
+}
+
+function lgCollect(el){
+  var out={};
+  $$('[data-k]',el).forEach(function(inp){out[inp.getAttribute('data-k')]=String(inp.value||'').trim()});
+  return out;
+}
+
+function lgRender(ro, presetTab){
+  ro.innerHTML=LG_HTML;
+  lgState.tab=presetTab||'quotes';
+  var tabs=$('#lgTabs');
+  if(tabs)tabs.onclick=function(ev){
+    var b=ev.target&&ev.target.closest?ev.target.closest('[data-ltab]'):null;
+    if(b)lgSwitchTab(b.getAttribute('data-ltab'));
+  };
+  var qs=$('#lgQuoteSearch');
+  if(qs){var t=null;qs.addEventListener('input',function(){clearTimeout(t);t=setTimeout(lgLoadQuotes,300)})}
+  var qa=$('#lgQuoteAdd');
+  if(qa)qa.onclick=function(){lgQuoteModal()};
+  var qb=$('#lgQuoteBody');
+  if(qb)qb.onclick=function(ev){
+    var t=ev.target;
+    var saveBtn=t&&t.closest?t.closest('[data-quote-save]'):null;
+    if(saveBtn){lgQuoteSaveRow(saveBtn);return}
+    var cancelBtn=t&&t.closest?t.closest('[data-quote-cancel]'):null;
+    if(cancelBtn){lgState.quoteEditId=0;lgRenderQuotes();return}
+    var editBtn=t&&t.closest?t.closest('[data-quote-edit]'):null;
+    if(!editBtn)return;
+    lgState.quoteEditId=Number(editBtn.getAttribute('data-quote-edit'));
+    lgRenderQuotes();
+  };
+  var ea=$('#lgExpAdd');
+  if(ea)ea.onclick=function(){lgExpModal()};
+  var el=$('#lgExpList');
+  if(el)el.onclick=function(ev){
+    var t=ev.target;
+    var expSave=t&&t.closest?t.closest('[data-exp-save]'):null;
+    if(expSave){lgExpSaveRow(expSave);return}
+    var expCancel=t&&t.closest?t.closest('[data-exp-cancel]'):null;
+    if(expCancel){lgState.expEditId=0;lgRenderExps();return}
+    var rn=t&&t.closest?t.closest('[data-exp-renew]'):null;
+    if(rn){
+      var rid=Number(rn.getAttribute('data-exp-renew'));
+      var row=lgState.exps.filter(function(x){return Number(x.id)===rid})[0];
+      if(row)lgRenewModal(row);
+      return;
+    }
+    var ed=t&&t.closest?t.closest('[data-exp-edit]'):null;
+    if(ed){
+      lgState.expEditId=Number(ed.getAttribute('data-exp-edit'));
+      lgRenderExps();
+    }
+  };
+  lgWireAliases();
+  lgSwitchTab(lgState.tab);
+}
+
+`
+
+const ledgerBootJs = String.raw`
+TV.registerView('ledger',{render:function(root){
+  var preset=TV.ledgerFocus||'quotes';
+  TV.ledgerFocus=null;
+  lgRender(root,preset);
+}});
+`
+
+export const ledgerViewJs = [ledgerCoreJs, ledgerInlineEditJs, ledgerAliasesJs, ledgerBootJs, '\n})();\n'].join('\n')

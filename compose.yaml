@@ -1,0 +1,37 @@
+services:
+  teamvault:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: teamvault:local
+    container_name: teamvault
+    restart: unless-stopped
+    ports:
+      - "3800:3800"
+    environment:
+      # 低内存红线：空闲 ≤ 60MB，解析峰值 ≤ 150MB
+      NODE_OPTIONS: "--max-old-space-size=192 --dns-result-order=ipv4first"
+      TZ: "Asia/Shanghai"
+      DATA_DIR: "/app/data"
+      PORT: "3800"
+      # 首次启动时创建的管理员账号（仅在数据库中不存在该用户时生效）
+      INIT_ADMIN_USER: "${INIT_ADMIN_USER:-admin}"
+      INIT_ADMIN_PASS: "${INIT_ADMIN_PASS:-admin123456}"
+      HELP_MD_PATH: "/app/docs/HELP.md"
+      # 配置加密主密钥（可选）；留空则首次启动自动生成 data/.secret.key
+      APP_SECRET: "${APP_SECRET:-}"
+    volumes:
+      # 主数据目录：SQLite 库、blobs、backups、.secret.key 全部落在这里，务必持久化
+      - ./data:/app/data
+      # ===== NAS 只读挂载示例（按实际宿主机路径修改，容器内一律 :ro 只读） =====
+      # 同步扫描的共享目录必须在「资料与知识库 → NAS 挂载空间」中按容器内路径登记，
+      # 例如 host_mount_path 填 /mnt/nas/public 等；不登记则不会被索引。
+      # - /volume1/公司公共资料:/mnt/nas/public:ro
+      # - /volume1/项目资料:/mnt/nas/projects:ro
+      # - /volume1/财务票据:/mnt/nas/finance:ro
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch(`http://127.0.0.1:3800/api/health`).then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s

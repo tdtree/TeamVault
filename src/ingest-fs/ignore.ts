@@ -1,0 +1,167 @@
+import { existsSync, readFileSync } from 'node:fs'
+import { join } from 'node:path'
+
+// .vaultignore 规则模型（gitignore 语义子集：注释 / 空行 / ! 反选 / 结尾 / 仅目录 / 前导 / 锚定 / * 与 **）
+export interface IgnoreRule {
+  raw: string
+  pattern: string
+  negated: boolean
+  dirOnly: boolean
+  anchored: boolean
+  regex: RegExp
+}
+
+export interface IgnoreRules {
+  rootDir: string
+  sourcePath: string
+  rules: IgnoreRule[]
+}
+
+export const IGNORE_FILE_NAME = '.vaultignore'
+
+// 默认忽略：Office 临时锁文件 / 系统垃圾文件 / 依赖与版本库目录 / 规则文件自身
+export const DEFAULT_IGNORE_PATTERNS = [
+  '~$*',
+  '.DS_Store',
+  'Thumbs.db',
+  'node_modules/',
+  '.git/',
+  '.vaultignore',
+]
+
+function globToRegexSource(glob: string): string {
+  let out = ''
+  for (let i = 0; i < glob.length; i++) {
+    const ch = glob[i]
+    if (ch === '*') {
+      if (glob[i + 1] === '*') {
+        i++
+        if (glob[i + 1] === '/') {
+          i++
+          out += '(?:.*/)?'
+        } else {
+          out += '.*'
+        }
+      } else {
+        out += '[^/]*'
+      }
+    } else if (ch === '?') {
+      out += '[^/]'
+    } else if (ch === '[') {
+      const end = glob.indexOf(']', i + 1)
+      if (end > i + 1) {
+        let cls = glob.slice(i + 1, end)
+        if (cls.startsWith('!')) cls = '^' + cls.slice(1)
+        out += '[' + cls.replace(/\\/g, '\\\\') + ']'
+        i = end
+      } else {
+        out += '\\['
+      }
+    } else if ('\\^$.|+(){}'.includes(ch)) {
+      out += '\\' + ch
+    } else {
+      out += ch
+    }
+  }
+  return out
+}
+
+function parseIgnoreLine(rawLine: string): IgnoreRule | null {
+  let line = String(rawLine ?? '').replace(/\r$/, '')
+  if (line.trim() === '') return null
+  if (line.trimStart().startsWith('#')) return null
+  // 去掉未转义的尾随空白
+  line = line.replace(/\s+$/, '')
+  if (!line) return null
+
+  let negated = false
+  if (line.startsWith('!')) {
+    negated = true
+    line = line.slice(1)
+  } else if (line.startsWith('\\!') || line.startsWith('\\#')) {
+    line = line.slice(1)
+  }
+  if (!line) return null
+
+  let dirOnly = false
+  if (line.endsWith('/')) {
+    dirOnly = true
+    line = line.replace(/\/+$/, '')
+  }
+  let anchored = false
+  if (line.startsWith('/')) {
+    anchored = true
+    line = line.replace(/^\/+/, '')
+  }
+  if (!line) return null
+
+  const hasSlash = line.includes('/')
+  const src = globToRegexSource(line)
+  const regex = anchored || hasSlash ? new RegExp(`^${src}$`) : new RegExp(`(?:^|/)${src}$`)
+  return { raw: rawLine, pattern: line, negated, dirOnly, anchored, regex }
+}
+
+export function parseIgnoreRulesText(text: string): IgnoreRule[] {
+  const out: IgnoreRule[] = []
+  for (const line of String(text ?? '').split(/\r?\n/)) {
+    const rule = parseIgnoreLine(line)
+    if (rule) out.push(rule)
+  }
+  return out
+}
+
+function defaultRules(): IgnoreRule[] {
+  const out: IgnoreRule[] = []
+  for (const p of DEFAULT_IGNORE_PATTERNS) {
+    const rule = parseIgnoreLine(p)
+    if (rule) out.push(rule)
+  }
+  return out
+}
+
+export function loadIgnoreRules(rootDir: string): IgnoreRules {
+  const sourcePath = join(rootDir, IGNORE_FILE_NAME)
+  const userRules: IgnoreRule[] = []
+  if (existsSync(sourcePath)) {
+    try {
+      const text = readFileSync(sourcePath, 'utf8').replace(/^\uFEFF/, '')
+      userRules.push(...parseIgnoreRulesText(text))
+    } catch {
+      // 规则文件读不到时仅使用默认忽略，不阻断扫描
+    }
+  }
+  return {
+    rootDir,
+    sourcePath,
+    rules: [...defaultRules(), ...userRules],
+  }
+}
+
+function ruleMatches(rule: IgnoreRule, relPath: string, isDir: boolean): boolean {
+  if ((!rule.dirOnly || isDir) && rule.regex.test(relPath)) return true
+  // 祖先目录命中（目录被忽略时其下全部内容一并忽略；.git/config 这类任意层级由非锚定正则覆盖）
+  const parts = relPath.split('/')
+  for (let i = 1; i < parts.length; i++) {
+    const ancestor = parts.slice(0, i).join('/')
+    if (rule.regex.test(ancestor)) return true
+  }
+  return false
+}
+
+function normalizeRel(relPath: string): string {
+  return String(relPath ?? '')
+    .replace(/\\/g, '/')
+    .replace(/^\.\//, '')
+    .replace(/^\/+/, '')
+    .replace(/\/+$/, '')
+}
+
+export function isIgnored(relPath: string, isDir: boolean, rules: IgnoreRules): boolean {
+  const norm = normalizeRel(relPath)
+  if (!norm) return false
+  let ignored = false
+  for (const rule of rules?.rules ?? []) {
+    if (ruleMatches(rule, norm, isDir)) ignored = !rule.negated
+  }
+  return ignored
+}
