@@ -14,6 +14,17 @@ export interface ModelConfigs {
   chat: ModelEndpointConfig
   vision: ModelEndpointConfig
   embed: ModelEndpointConfig
+  rerank: ModelEndpointConfig
+}
+
+// 检索精排（可选）运行时配置
+export interface RerankRuntimeConfig {
+  enabled: boolean
+  sameAsEmbed: boolean
+  baseUrl: string
+  apiKey: string
+  model: string
+  topN: number
 }
 
 export interface LlmConfig {
@@ -65,7 +76,16 @@ const DEFAULT_BASE_URL = 'https://api.siliconflow.cn/v1'
 const DEFAULT_CHAT_MODEL = 'Qwen/Qwen2.5-32B-Instruct'
 const DEFAULT_VISION_MODEL = 'Qwen/Qwen2.5-VL-72B-Instruct'
 const DEFAULT_EMBED_MODEL = 'BAAI/bge-m3'
-const DEFAULT_TIMEOUT_MS = 60_000
+const DEFAULT_RERANK_MODEL = 'BAAI/bge-reranker-v2-m3'
+const DEFAULT_RERANK_TOP_N = 6
+const RERANK_TOP_N_MIN = 1
+const RERANK_TOP_N_MAX = 50
+
+// 端点级超时（调用方显式传 timeoutMs 时仍作为统一覆盖）
+export const CHAT_TIMEOUT_MS = 60_000
+export const VISION_TIMEOUT_MS = 60_000
+export const EMBED_TIMEOUT_MS = 15_000
+export const RERANK_TIMEOUT_MS = 15_000
 
 // ==================== 配置读取 ====================
 
@@ -83,10 +103,34 @@ interface AppSettingsLite {
   embed_same_as_chat?: number | null
   embed_base_url?: string | null
   embed_api_key_enc?: string | null
+  rerank_enabled?: number | null
+  rerank_same_as_embed?: number | null
+  rerank_base_url?: string | null
+  rerank_api_key_enc?: string | null
+  rerank_model?: string | null
+  rerank_top_n?: number | null
 }
 
-function normalizeBaseUrl(raw: string): string {
+// 去首尾空白与末尾多余斜杠（保留协议与路径）
+export function normalizeBaseUrl(raw: string): string {
   return String(raw ?? '').trim().replace(/\/+$/, '')
+}
+
+/**
+ * 统一拼接模型接口完整 URL：
+ * chat/vision → /chat/completions，embed → /embeddings，rerank → /rerank。
+ * base 已以对应后缀结尾（忽略大小写）时不再重复拼接。
+ */
+export function buildModelUrl(baseUrl: string, kind: 'chat' | 'vision' | 'embed' | 'rerank'): string {
+  const base = normalizeBaseUrl(baseUrl)
+  const suffix =
+    kind === 'embed' ? '/embeddings' : kind === 'rerank' ? '/rerank' : '/chat/completions'
+  if (!base) return base
+  const lower = base.toLowerCase()
+  const suffixLower = suffix.toLowerCase()
+  // 同时兼容已带后缀（可能大小写不同/带尾斜杠）的输入
+  if (lower.endsWith(suffixLower)) return base
+  return `${base}${suffix}`
 }
 
 function decryptStoredSecret(enc: string | null | undefined, secretKey?: Buffer | null): string {
@@ -105,56 +149,105 @@ function decryptStoredSecret(enc: string | null | undefined, secretKey?: Buffer 
 }
 
 function flagIsOn(value: unknown, fallback: boolean): boolean {
-  if (value === undefined || value === null || value === '') return fallback
+  if (value === undefined || value === null) return fallback
   if (typeof value === 'boolean') return value
+  if (typeof value === 'string' && value.trim() === '') return fallback
   const n = Number(value)
   if (Number.isFinite(n)) return n === 1
   return fallback
 }
 
+function clampTopN(value: unknown): number {
+  if (value === undefined || value === null) return DEFAULT_RERANK_TOP_N
+  if (typeof value === 'string' && value.trim() === '') return DEFAULT_RERANK_TOP_N
+  const n = Number(value)
+  if (!Number.isFinite(n)) return DEFAULT_RERANK_TOP_N
+  const i = Math.floor(n)
+  return Math.min(RERANK_TOP_N_MAX, Math.max(RERANK_TOP_N_MIN, i))
+}
+
+function readSettingsRow(db: Db): AppSettingsLite {
+  try {
+    return (
+      (db.prepare(`SELECT * FROM app_settings WHERE id = 1`).get() as AppSettingsLite | undefined) ??
+      {}
+    )
+  } catch {
+    return {}
+  }
+}
+
 /**
- * 解析三模型独立配置：chat / vision / embed 各自可独立设置地址、密钥与模型。
+ * 解析三模型独立配置：chat / vision / embed（含可选 rerank）各自可独立设置地址、密钥与模型。
  * same_as_chat=1 时复用对话端点；未开启独立配置且字段为空时也不抛错（由调用方报未配置）。
  */
-export function loadModelConfigs(db: Db, secretKey?: Buffer | null): ModelConfigs {
-  let row: AppSettingsLite | undefined
-  try {
-    row = db.prepare(`SELECT * FROM app_settings WHERE id = 1`).get() as
-      | AppSettingsLite
-      | undefined
-  } catch {
-    row = undefined
-  }
-
-  const chatModel = String(row?.chat_model ?? '').trim() || DEFAULT_CHAT_MODEL
-  const visionModel = String(row?.vision_model ?? '').trim() || DEFAULT_VISION_MODEL
-  const embedModel = String(row?.embed_model ?? '').trim() || DEFAULT_EMBED_MODEL
+function buildModelConfigs(row: AppSettingsLite, secretKey?: Buffer | null): ModelConfigs {
+  const chatModel = String(row.chat_model ?? '').trim() || DEFAULT_CHAT_MODEL
+  const visionModel = String(row.vision_model ?? '').trim() || DEFAULT_VISION_MODEL
+  const embedModel = String(row.embed_model ?? '').trim() || DEFAULT_EMBED_MODEL
+  const rerankModel = String(row.rerank_model ?? '').trim() || DEFAULT_RERANK_MODEL
 
   const chatBaseUrl = normalizeBaseUrl(
-    String(row?.chat_base_url ?? '').trim() ||
-      String(row?.base_url ?? '').trim() ||
+    String(row.chat_base_url ?? '').trim() ||
+      String(row.base_url ?? '').trim() ||
       DEFAULT_BASE_URL,
   )
   const chatEnc =
-    String(row?.chat_api_key_enc ?? '').trim() || String(row?.api_key_enc ?? '').trim()
+    String(row.chat_api_key_enc ?? '').trim() || String(row.api_key_enc ?? '').trim()
   const chatApiKey = decryptStoredSecret(chatEnc, secretKey)
   const chat: ModelEndpointConfig = { baseUrl: chatBaseUrl, apiKey: chatApiKey, model: chatModel }
 
-  const visionSame = flagIsOn(row?.vision_same_as_chat, true)
-  const visionRawBase = normalizeBaseUrl(String(row?.vision_base_url ?? '').trim())
-  const visionRawKey = decryptStoredSecret(row?.vision_api_key_enc, secretKey)
+  const visionSame = flagIsOn(row.vision_same_as_chat, true)
+  const visionRawBase = normalizeBaseUrl(String(row.vision_base_url ?? '').trim())
+  const visionRawKey = decryptStoredSecret(row.vision_api_key_enc, secretKey)
   const vision: ModelEndpointConfig = visionSame
     ? { baseUrl: chat.baseUrl, apiKey: chat.apiKey, model: visionModel }
     : { baseUrl: visionRawBase, apiKey: visionRawKey, model: visionModel }
 
-  const embedSame = flagIsOn(row?.embed_same_as_chat, true)
-  const embedRawBase = normalizeBaseUrl(String(row?.embed_base_url ?? '').trim())
-  const embedRawKey = decryptStoredSecret(row?.embed_api_key_enc, secretKey)
+  const embedSame = flagIsOn(row.embed_same_as_chat, true)
+  const embedRawBase = normalizeBaseUrl(String(row.embed_base_url ?? '').trim())
+  const embedRawKey = decryptStoredSecret(row.embed_api_key_enc, secretKey)
   const embed: ModelEndpointConfig = embedSame
     ? { baseUrl: chat.baseUrl, apiKey: chat.apiKey, model: embedModel }
     : { baseUrl: embedRawBase, apiKey: embedRawKey, model: embedModel }
 
-  return { chat, vision, embed }
+  // 精排默认共用向量端点（embed 若共用对话则间接复用对话）
+  const rerankSame = flagIsOn(row.rerank_same_as_embed, true)
+  const rerankRawBase = normalizeBaseUrl(String(row.rerank_base_url ?? '').trim())
+  const rerankRawKey = decryptStoredSecret(row.rerank_api_key_enc, secretKey)
+  const rerank: ModelEndpointConfig = rerankSame
+    ? { baseUrl: embed.baseUrl, apiKey: embed.apiKey, model: rerankModel }
+    : { baseUrl: rerankRawBase, apiKey: rerankRawKey, model: rerankModel }
+
+  return { chat, vision, embed, rerank }
+}
+
+function buildRerankRuntime(
+  row: AppSettingsLite,
+  configs: ModelConfigs,
+): RerankRuntimeConfig {
+  return {
+    enabled: flagIsOn(row.rerank_enabled, false),
+    sameAsEmbed: flagIsOn(row.rerank_same_as_embed, true),
+    baseUrl: configs.rerank.baseUrl,
+    apiKey: configs.rerank.apiKey,
+    model: configs.rerank.model,
+    topN: clampTopN(row.rerank_top_n),
+  }
+}
+
+export function loadModelConfigs(db: Db, secretKey?: Buffer | null): ModelConfigs {
+  return buildModelConfigs(readSettingsRow(db), secretKey)
+}
+
+/**
+ * 检索精排（可选）运行时配置：默认关闭；sameAsEmbed 默认 true 复用向量端点，
+ * 否则使用独立 rerank_base_url / rerank_api_key_enc。
+ */
+export function loadRerankConfig(db: Db, secretKey?: Buffer | null): RerankRuntimeConfig {
+  const row = readSettingsRow(db)
+  const configs = buildModelConfigs(row, secretKey)
+  return buildRerankRuntime(row, configs)
 }
 
 /**
@@ -243,16 +336,28 @@ type AnyMessage = { role: string; content: string | ImageMessagePart[] }
 
 export function createLlmClient(config: LlmConfig, opts: CreateLlmClientOptions = {}): LlmClient {
   const fetchImpl: typeof fetch = opts.fetchImpl ?? globalThis.fetch.bind(globalThis)
-  const timeoutMs =
+  // 显式传入的正数 timeoutMs 作为统一覆盖；否则按端点类型使用默认超时
+  const overrideTimeoutMs =
     typeof opts.timeoutMs === 'number' && Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0
       ? opts.timeoutMs
-      : DEFAULT_TIMEOUT_MS
+      : null
+
+  type EndpointKind = 'chat' | 'vision' | 'embed' | 'rerank'
 
   interface ResolvedEndpoint {
     label: string
     baseUrl: string
     apiKey: string
     model: string
+    kind: EndpointKind
+  }
+
+  function timeoutFor(ep: ResolvedEndpoint): number {
+    if (overrideTimeoutMs !== null) return overrideTimeoutMs
+    if (ep.kind === 'embed') return EMBED_TIMEOUT_MS
+    if (ep.kind === 'rerank') return RERANK_TIMEOUT_MS
+    if (ep.kind === 'vision') return VISION_TIMEOUT_MS
+    return CHAT_TIMEOUT_MS
   }
 
   const chatEndpoint: ResolvedEndpoint = {
@@ -260,6 +365,7 @@ export function createLlmClient(config: LlmConfig, opts: CreateLlmClientOptions 
     baseUrl: normalizeBaseUrl(String(config?.baseUrl ?? '')),
     apiKey: String(config?.apiKey ?? '').trim(),
     model: String(config?.chatModel ?? '').trim() || DEFAULT_CHAT_MODEL,
+    kind: 'chat',
   }
   const visionBaseGiven =
     config?.visionBaseUrl !== undefined && config?.visionBaseUrl !== null
@@ -269,6 +375,7 @@ export function createLlmClient(config: LlmConfig, opts: CreateLlmClientOptions 
     baseUrl: visionBaseGiven ? normalizeBaseUrl(String(config?.visionBaseUrl ?? '')) : chatEndpoint.baseUrl,
     apiKey: visionKeyGiven ? String(config?.visionApiKey ?? '').trim() : chatEndpoint.apiKey,
     model: String(config?.visionModel ?? '').trim() || DEFAULT_VISION_MODEL,
+    kind: 'vision',
   }
   const embedBaseGiven = config?.embedBaseUrl !== undefined && config?.embedBaseUrl !== null
   const embedKeyGiven = config?.embedApiKey !== undefined && config?.embedApiKey !== null
@@ -277,6 +384,7 @@ export function createLlmClient(config: LlmConfig, opts: CreateLlmClientOptions 
     baseUrl: embedBaseGiven ? normalizeBaseUrl(String(config?.embedBaseUrl ?? '')) : chatEndpoint.baseUrl,
     apiKey: embedKeyGiven ? String(config?.embedApiKey ?? '').trim() : chatEndpoint.apiKey,
     model: String(config?.embedModel ?? '').trim() || DEFAULT_EMBED_MODEL,
+    kind: 'embed',
   }
 
   function requireConfigured(ep: ResolvedEndpoint): void {
@@ -290,11 +398,19 @@ export function createLlmClient(config: LlmConfig, opts: CreateLlmClientOptions 
     return h
   }
 
-  async function doFetch(ep: ResolvedEndpoint, path: string, body: unknown): Promise<Response> {
+  function scrubKey(msg: string, apiKey: string): string {
+    const key = String(apiKey ?? '').trim()
+    if (!key) return msg
+    return msg.split(key).join('***')
+  }
+
+  async function doFetch(ep: ResolvedEndpoint, body: unknown): Promise<Response> {
     requireConfigured(ep)
+    const timeoutMs = timeoutFor(ep)
     const t = buildTimeoutSignal(timeoutMs)
+    const url = buildModelUrl(ep.baseUrl, ep.kind)
     try {
-      return (await fetchImpl(`${ep.baseUrl}${path}`, {
+      return (await fetchImpl(url, {
         method: 'POST',
         headers: headersFor(ep),
         body: JSON.stringify(body),
@@ -302,7 +418,7 @@ export function createLlmClient(config: LlmConfig, opts: CreateLlmClientOptions 
       })) as Response
     } catch (err: any) {
       if (t.timedOut()) throw new Error(`${ep.label}请求超时（${timeoutMs}ms）`)
-      const msg = String(err?.message ?? err)
+      const msg = scrubKey(String(err?.message ?? err), ep.apiKey)
       throw new Error(`${ep.label}网络请求失败：${msg}`)
     } finally {
       t.cleanup()
@@ -333,7 +449,7 @@ export function createLlmClient(config: LlmConfig, opts: CreateLlmClientOptions 
     if (typeof options.maxTokens === 'number' && Number.isFinite(options.maxTokens)) {
       body.max_tokens = Math.max(1, Math.floor(options.maxTokens))
     }
-    const res = await doFetch(ep, '/chat/completions', body)
+    const res = await doFetch(ep, body)
     await assertOk(res, ep.label === '视觉模型' ? '视觉识别' : '对话')
     return res
   }
@@ -485,7 +601,7 @@ export function createLlmClient(config: LlmConfig, opts: CreateLlmClientOptions 
     const inputs = Array.isArray(texts) ? texts.map((t) => String(t ?? '')) : []
     if (inputs.length === 0) return []
     const body = { model: options?.model || embedEndpoint.model, input: inputs }
-    const res = await doFetch(embedEndpoint, '/embeddings', body)
+    const res = await doFetch(embedEndpoint, body)
     await assertOk(res, '向量化')
     let payload: any
     try {
@@ -519,8 +635,6 @@ export function createLlmClient(config: LlmConfig, opts: CreateLlmClientOptions 
   return { chat, chatStream, vision, embed, isConfigured }
 }
 
-// ==================== 宽松 JSON 解析 ====================
-
 function findBalancedEnd(text: string, start: number): number {
   const open = text[start]
   const close = open === '{' ? '}' : ']'
@@ -550,38 +664,111 @@ function findBalancedEnd(text: string, start: number): number {
   return -1
 }
 
+// 去掉字符串外的尾随逗号（对象/数组末尾多余逗号）
+function stripTrailingCommas(input: string): string {
+  let out = ''
+  let inString = false
+  let escaped = false
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i]
+    if (inString) {
+      out += ch
+      if (escaped) escaped = false
+      else if (ch === '\\') escaped = true
+      else if (ch === '"') inString = false
+      continue
+    }
+    if (ch === '"') {
+      inString = true
+      out += ch
+      continue
+    }
+    if (ch === ',') {
+      let j = i + 1
+      while (j < input.length && /\s/.test(input[j])) j++
+      const next = input[j]
+      if (next === '}' || next === ']') continue
+      out += ch
+      continue
+    }
+    out += ch
+  }
+  return out
+}
+
+// 去除行首注释（// 或 # 开头的整行）
+function stripLeadingComments(input: string): string {
+  return input.replace(/^[ \t]*(?:\/\/|#)[^\r\n]*/gm, '')
+}
+
+function tryParseCandidate(candidate: string): { ok: true; value: unknown } | { ok: false } {
+  try {
+    return { ok: true, value: JSON.parse(candidate) }
+  } catch {
+    /* 尝试去尾随逗号 */
+  }
+  const relaxed = stripTrailingCommas(candidate)
+  if (relaxed !== candidate) {
+    try {
+      return { ok: true, value: JSON.parse(relaxed) }
+    } catch {
+      /* ignore */
+    }
+  }
+  return { ok: false }
+}
+
+function scanBalancedJson(text: string): { ok: true; value: unknown } | { ok: false } {
+  for (let start = 0; start < text.length; start++) {
+    const ch = text[start]
+    if (ch !== '{' && ch !== '[') continue
+    const end = findBalancedEnd(text, start)
+    if (end < 0) continue
+    const candidate = text.slice(start, end + 1)
+    const parsed = tryParseCandidate(candidate)
+    if (parsed.ok) return parsed
+  }
+  return { ok: false }
+}
+
 /**
  * 从模型输出中剥离 Markdown 代码围栏与前后噪音，解析首个 JSON 对象/数组。
+ * 兼容：任意位置围栏（json / 无语言标签 / 多个围栏）、前后说明文字、
+ * 尾随逗号、行首注释；全部失败抛中文错误。
  */
 export function parseJsonLoose(raw: string): unknown {
   if (typeof raw !== 'string') throw new Error('模型输出不是文本')
   const text = raw.replace(/^\uFEFF/, '').trim()
   if (!text) throw new Error('模型输出为空，无法解析 JSON')
 
-  const cleaned = text
-    .replace(/```[a-zA-Z0-9_-]*/g, '')
-    .replace(/```/g, '')
-    .trim()
+  const unfenced = text.replace(/```[a-zA-Z0-9_+-]*/g, '').replace(/```/g, '')
+  const variants: string[] = []
+  const push = (value: string): void => {
+    const t = String(value ?? '').trim()
+    if (t && !variants.includes(t)) variants.push(t)
+  }
+  push(text)
+  push(unfenced)
+  // 逐个提取围栏代码块内容
+  const fenceRe = /```[a-zA-Z0-9_+-]*\s*([\s\S]*?)```/g
+  let match: RegExpExecArray | null
+  while ((match = fenceRe.exec(text)) !== null) push(match[1] ?? '')
+  // 去行首注释后的变体
+  push(stripLeadingComments(unfenced))
+  push(stripLeadingComments(text))
+  // 去尾随逗号后的变体
+  for (const v of variants.slice()) push(stripTrailingCommas(v))
 
-  // 1) 直接整体解析（覆盖纯 JSON 与仅含围栏的情况）
-  try {
-    return JSON.parse(cleaned)
-  } catch {
-    /* 继续尝试提取 */
+  // 1) 整体解析（含围栏剥离 / 去注释 / 去尾随逗号）
+  for (const v of variants) {
+    const parsed = tryParseCandidate(v)
+    if (parsed.ok) return parsed.value
   }
 
-  // 2) 扫描首个可平衡解析的 JSON 对象/数组
-  for (let start = 0; start < cleaned.length; start++) {
-    const ch = cleaned[start]
-    if (ch !== '{' && ch !== '[') continue
-    const end = findBalancedEnd(cleaned, start)
-    if (end < 0) continue
-    const candidate = cleaned.slice(start, end + 1)
-    try {
-      return JSON.parse(candidate)
-    } catch {
-      /* 继续向后找下一个起始符号 */
-    }
+  // 2) 扫描首个平衡 JSON 对象/数组（跳过字符串内括号与转义）
+  for (const v of variants) {
+    const scanned = scanBalancedJson(v)
+    if (scanned.ok) return scanned.value
   }
 
   throw new Error('无法从模型输出中解析出 JSON')

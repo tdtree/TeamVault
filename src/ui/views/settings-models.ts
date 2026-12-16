@@ -1,8 +1,12 @@
 /**
- * 设置视图附二：对话模型 / 视觉识字模型 / 向量检索模型三组独立配置、三路连通测试与索引重建。
- * 导出的 JS 片段被 settings.ts 拼进同一个闭包，直接复用其中的辅助函数与 stState。
+ * 设置视图附二：对话模型 / 视觉识字模型 / 向量检索模型三组独立配置与索引重建。
+ * 检索精排模型（可选）配置块在 settings-rerank.ts，连通诊断卡片在 settings-model-diag.ts，
+ * 三个片段拼进同一个闭包，共享 $、esc、stState 等辅助。
  */
-export const settingsModelsJs = String.raw`
+import { settingsRerankJs } from './settings-rerank.js'
+import { settingsModelDiagJs } from './settings-model-diag.js'
+
+const settingsModelsCoreJs = String.raw`
 var AI_PRESETS={
   siliconflow:{base_url:'https:'+'//api.siliconflow.cn/v1',chat_model:'Qwen/Qwen2.5-32B-Instruct',vision_model:'Qwen/Qwen2.5-VL-72B-Instruct',embed_model:'BAAI/bge-m3'},
   bailian:{base_url:'https:'+'//dashscope.aliyuncs.com/compatible-mode/v1',chat_model:'qwen-plus',vision_model:'qwen-vl-max',embed_model:'text-embed'+'ding-v3'},
@@ -24,50 +28,64 @@ function stSyncSame(){
   stShowEl($('#stEmbedConn'),!es);stShowEl($('#stEmbedSameHint'),es);
   var vh=$('#stVisionKeyHint');if(vh&&vs)vh.textContent='';
 }
+/* 读取密钥输入框：掩码文本（含 ***）绝不当作密钥提交，留空表示不修改 */
+function stReadKey(id){
+  var el=$('#'+id);
+  var v=el?String(el.value||'').trim():'';
+  if(!v)return '';
+  if(/\*{3,}/.test(v))return '';
+  return v;
+}
+/* 宽输入框行：标签在上、输入框独占整行（等宽字体，长地址一眼看全） */
+function stModelRowHtml(label,id,placeholder,type,hintHtml){
+  var t=type?' type="'+type+'"':'';
+  var ac=type==='password'?' autocomplete="off"':'';
+  return '<label class="tv-model-row"><span class="tv-muted">'+label+'</span>'
+    +'<input class="tv-input tv-model-input-wide" id="'+id+'"'+t+ac+' placeholder="'+placeholder+'">'
+    +(hintHtml||'')+'</label>';
+}
 
 function stAiCardHtml(){
-  var grid='display:grid;gap:8px;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));margin-top:8px';
   var sub='margin-top:8px;padding:10px';
   var html='<b>智能服务与识字预算</b>'
    +'<p class="tv-muted">对话、视觉识字、向量检索三组模型可分别配置接口地址与密钥；密钥加密保存且不回显。三组模型都就绪后可一键测通，扫描页识字按每日页数预算熔断。</p>'
    +'<div class="tv-card" style="'+sub+'"><b>对话模型</b>'
-   +'<div class="tv-grid" style="'+grid+'">'
-   +'<label class="tv-row"><span class="tv-muted">服务商预设</span><select class="tv-select" id="stChatPreset">'
+   +'<div class="tv-model-fields">'
+   +'<label class="tv-model-row"><span class="tv-muted">服务商预设</span><select class="tv-select tv-model-select" id="stChatPreset">'
    +'<option value="">请选择预设（可自动填充）</option><option value="siliconflow">硅基流动</option><option value="bailian">阿里云百炼</option><option value="deepseek">DeepSeek</option><option value="custom">自定义</option></select></label>'
-   +'<label class="tv-row"><span class="tv-muted">接口地址</span><input class="tv-input" id="stChatBaseUrl" placeholder="接口地址"></label>'
-   +'<label class="tv-row"><span class="tv-muted">模型名称</span><input class="tv-input" id="stChatModel" placeholder="例如 qwen-plus"></label>'
-   +'<label class="tv-row"><span class="tv-muted">API Key（留空表示不修改）</span><input class="tv-input" id="stChatKey" type="password" autocomplete="off"><span class="tv-muted" id="stChatKeyHint"></span></label>'
+   +'</div>'
+   +'<div class="tv-model-fields">'
+   +stModelRowHtml('接口地址','stChatBaseUrl','接口地址')
+   +stModelRowHtml('模型名称','stChatModel','例如 qwen-plus')
+   +stModelRowHtml('API Key（留空表示不修改）','stChatKey','','password','<span class="tv-muted" id="stChatKeyHint"></span>')
    +'</div></div>'
    +'<div class="tv-card" style="'+sub+'"><b>视觉识字模型</b>'
    +'<label class="tv-row" style="margin-top:6px"><input type="checkbox" id="stVisionSame"> <span>与对话模型共用地址与密钥</span></label>'
    +'<div class="tv-muted" id="stVisionSameHint" hidden>当前复用对话模型的接口地址与 API Key</div>'
-   +'<div class="tv-grid" id="stVisionConn" style="'+grid+'">'
-   +'<label class="tv-row"><span class="tv-muted">接口地址</span><input class="tv-input" id="stVisionBaseUrl" placeholder="接口地址"></label>'
-   +'<label class="tv-row"><span class="tv-muted">API Key（留空表示不修改）</span><input class="tv-input" id="stVisionKey" type="password" autocomplete="off"><span class="tv-muted" id="stVisionKeyHint"></span></label>'
+   +'<div class="tv-model-fields" id="stVisionConn">'
+   +stModelRowHtml('接口地址','stVisionBaseUrl','接口地址')
+   +stModelRowHtml('API Key（留空表示不修改）','stVisionKey','','password','<span class="tv-muted" id="stVisionKeyHint"></span>')
    +'</div>'
-   +'<div class="tv-grid" style="'+grid+'">'
-   +'<label class="tv-row"><span class="tv-muted">模型名称</span><input class="tv-input" id="stVisionModel" placeholder="识字用的视觉模型"></label>'
-   +'</div></div>'
+   +'<div class="tv-model-fields">'+stModelRowHtml('模型名称','stVisionModel','识字用的视觉模型')+'</div></div>'
    +'<div class="tv-card" style="'+sub+'"><b>向量检索模型</b>'
    +'<label class="tv-row" style="margin-top:6px"><input type="checkbox" id="stEmbedSame"> <span>与对话模型共用地址与密钥</span></label>'
    +'<div class="tv-muted" id="stEmbedSameHint" hidden>当前复用对话模型的接口地址与 API Key</div>'
-   +'<div class="tv-grid" id="stEmbedConn" style="'+grid+'">'
-   +'<label class="tv-row"><span class="tv-muted">接口地址</span><input class="tv-input" id="stEmbedBaseUrl" placeholder="接口地址"></label>'
-   +'<label class="tv-row"><span class="tv-muted">API Key（留空表示不修改）</span><input class="tv-input" id="stEmbedKey" type="password" autocomplete="off"><span class="tv-muted" id="stEmbedKeyHint"></span></label>'
+   +'<div class="tv-model-fields" id="stEmbedConn">'
+   +stModelRowHtml('接口地址','stEmbedBaseUrl','接口地址')
+   +stModelRowHtml('API Key（留空表示不修改）','stEmbedKey','','password','<span class="tv-muted" id="stEmbedKeyHint"></span>')
    +'</div>'
-   +'<div class="tv-grid" style="'+grid+'">'
-   +'<label class="tv-row"><span class="tv-muted">模型名称</span><input class="tv-input" id="stEmbedModel" placeholder="语义检索用的向量模型"></label>'
-   +'</div>'
+   +'<div class="tv-model-fields">'+stModelRowHtml('模型名称','stEmbedModel','语义检索用的向量模型')+'</div>'
    +'<div class="tv-row" style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px">'
    +'<button type="button" class="tv-btn tv-btn-ghost" id="stReindexBtn">重建知识库索引</button>'
    +'<span class="tv-muted" id="stReindexInfo">更换向量模型后需要重建索引，已有切片才会按新模型重新计算。</span></div>'
    +'</div>'
-   +'<div class="tv-grid" style="'+grid+'">'
-   +'<label class="tv-row"><span class="tv-muted">相似度阈值（0-1）</span><input class="tv-input" id="stSimilarity" type="number" step="0.01" min="0" max="1"></label>'
-   +'<label class="tv-row"><span class="tv-muted">单文件识字页数上限</span><input class="tv-input" id="stMaxPages" type="number" min="0"></label>'
-   +'<label class="tv-row"><span class="tv-muted">每日总页数预算</span><input class="tv-input" id="stDailyBudget" type="number" min="0"></label>'
-   +'<label class="tv-row"><span class="tv-muted">发票账龄预警天数</span><input class="tv-input" id="stAgingDays" type="number" min="0"></label>'
-   +'<label class="tv-row"><span class="tv-muted">资料夹自动同步间隔（分钟）</span><input class="tv-input" id="stScanMin" type="number" min="1"></label>'
+   +stRerankCardHtml()
+   +'<div class="tv-model-fields">'
+   +'<label class="tv-model-row"><span class="tv-muted">相似度阈值（0-1）</span><input class="tv-input" id="stSimilarity" type="number" step="0.01" min="0" max="1"></label>'
+   +'<label class="tv-model-row"><span class="tv-muted">单文件识字页数上限</span><input class="tv-input" id="stMaxPages" type="number" min="0"></label>'
+   +'<label class="tv-model-row"><span class="tv-muted">每日总页数预算</span><input class="tv-input" id="stDailyBudget" type="number" min="0"></label>'
+   +'<label class="tv-model-row"><span class="tv-muted">发票账龄预警天数</span><input class="tv-input" id="stAgingDays" type="number" min="0"></label>'
+   +'<label class="tv-model-row"><span class="tv-muted">资料夹自动同步间隔（分钟）</span><input class="tv-input" id="stScanMin" type="number" min="1"></label>'
    +'</div>'
    +'<div class="tv-muted" id="stBudgetInfo" style="margin-top:6px"></div>'
    +'<div class="tv-row" style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px">'
@@ -99,6 +117,7 @@ function stFillAiFields(s){
   set('stEmbedBaseUrl',s.embed_base_url||'');
   set('stEmbedModel',s.embed_model||'');
   stKeyField('stEmbedKey','stEmbedKeyHint',Boolean(s.embed_api_key_set),s.embed_api_key_masked||'');
+  if(typeof stFillRerankFields==='function')stFillRerankFields(s);
   set('stSimilarity',s[K_SIM]!=null?s[K_SIM]:'');
   set('stMaxPages',s[K_MAX_PAGES]!=null?s[K_MAX_PAGES]:'');
   set('stDailyBudget',s[K_BUDGET]!=null?s[K_BUDGET]:'');
@@ -110,42 +129,8 @@ function stFillAiFields(s){
 }
 
 /* ---------- 三路连通测试 ---------- */
-var ST_AI_FAMILIES=[['chat','对话模型'],['vision','视觉识字模型'],['embed','向量检索模型']];
-function stRenderTestResult(res){
-  res=res||{};
-  var html='';
-  ST_AI_FAMILIES.forEach(function(f){
-    var r=res[f[0]]||{};
-    var ok=Boolean(r.ok);
-    html+='<div class="tv-row" data-ai-test="'+f[0]+'" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:4px 0;border-bottom:1px solid #F1F5F9">';
-    html+='<b>'+f[1]+'</b>';
-    html+='<span class="tv-badge '+(ok?'green':'red')+'">'+(ok?'连通成功':'连通失败')+'</span>';
-    if(r.model)html+='<span class="tv-muted">模型：'+esc(r.model)+'</span>';
-    if(r.ms!=null)html+='<span class="tv-muted">耗时 '+esc(r.ms)+' 毫秒</span>';
-    if(r.dimension!=null)html+='<span class="tv-muted">向量维度 '+esc(r.dimension)+'</span>';
-    if(r.status)html+='<span class="tv-muted">状态码 '+esc(r.status)+'</span>';
-    if(!ok&&r.error)html+='<span class="tv-error">'+esc(String(r.error).slice(0,140))+'</span>';
-    html+='</div>';
-  });
-  var box=$('#stTestResult');
-  if(box)box.innerHTML=html;
-  var allOk=Boolean(res.chat&&res.chat.ok&&res.vision&&res.vision.ok&&res.embed&&res.embed.ok);
-  TV.toast(allOk?'三路连通测试全部通过':'三路连通测试有未通过的模型',allOk?'ok':'warn');
-}
-async function stRunTestAll(btn){
-  var oldLabel=btn?btn.textContent:'三路连通测试';
-  if(btn){btn.disabled=true;btn.textContent='正在测试三路连通…'}
-  var box=$('#stTestResult');
-  if(box)box.innerHTML='<span class="tv-muted">正在逐个测试三组模型，请稍候…</span>';
-  try{
-    var res=await TV.api('POST','/api/settings/test-ai',{});
-    stRenderTestResult(res);
-  }catch(e){
-    var msg=(e&&e.message)||'请检查配置后重试';
-    if(box)box.innerHTML='<span class="tv-error">三路连通测试未通过：'+esc(msg)+'</span>';
-    TV.toast('三路连通测试未通过：'+msg,'err');
-  }
-  if(btn){btn.disabled=false;btn.textContent=oldLabel||'三路连通测试'}
+function stRunTestAll(btn){
+  stRunTestTargets(['chat','vision','embed'],btn,'stTestResult','三路连通测试','正在测试三路连通…');
 }
 
 /* ---------- 重建知识库索引 ---------- */
@@ -171,19 +156,22 @@ async function stRunReindex(){
   if(btn){btn.disabled=false;btn.textContent='重建知识库索引'}
 }
 
-/* ---------- 保存三组模型配置 ---------- */
+/* ---------- 保存四组模型配置 ---------- */
 async function stSaveAi(){
   var btn=$('#stSaveAi');if(!btn)return;
   var val=function(id){var el=$('#'+id);return el?String(el.value||'').trim():''};
   var prev=stState.settings||{};
-  var chatBase=val('stChatBaseUrl'),chatModel=val('stChatModel'),chatKey=val('stChatKey');
-  var visionSame=stSameOn('stVisionSame'),visionBase=val('stVisionBaseUrl'),visionModel=val('stVisionModel'),visionKey=val('stVisionKey');
-  var embedSame=stSameOn('stEmbedSame'),embedBase=val('stEmbedBaseUrl'),embedModel=val('stEmbedModel'),embedKey=val('stEmbedKey');
+  var chatBase=val('stChatBaseUrl'),chatModel=val('stChatModel'),chatKey=stReadKey('stChatKey');
+  var visionSame=stSameOn('stVisionSame'),visionBase=val('stVisionBaseUrl'),visionModel=val('stVisionModel'),visionKey=stReadKey('stVisionKey');
+  var embedSame=stSameOn('stEmbedSame'),embedBase=val('stEmbedBaseUrl'),embedModel=val('stEmbedModel'),embedKey=stReadKey('stEmbedKey');
   if(!chatBase||!chatModel||!visionModel||!embedModel){
     TV.toast('请填写对话模型的接口地址与三组模型名称','warn');return;
   }
   if(!visionSame&&!visionBase){TV.toast('请填写视觉识字模型的接口地址','warn');return}
   if(!embedSame&&!embedBase){TV.toast('请填写向量检索模型的接口地址','warn');return}
+  var rr=stCollectRerankPayload();
+  if(rr.enabled&&!rr.same&&!rr.base){TV.toast('请填写检索精排模型的接口地址','warn');return}
+  if(rr.enabled&&!rr.model){TV.toast('请填写检索精排模型的模型名称','warn');return}
   var payload={};
   payload.chat_base_url=chatBase;
   payload.chat_model=chatModel;
@@ -199,6 +187,8 @@ async function stSaveAi(){
   payload[K_BUDGET]=Number(val('stDailyBudget'));
   payload[K_AGING]=Number(val('stAgingDays'));
   payload[K_SCAN]=Number(val('stScanMin')||3);
+  Object.keys(rr.payload).forEach(function(k){payload[k]=rr.payload[k]});
+  if(rr.key)payload.rerank_api_key=rr.key;
   /* 判断本次是否改动了向量检索模型：共用模式下对话地址/密钥变化同样影响向量模型 */
   var sameToggled=embedSame!==Boolean(prev.embed_same_as_chat);
   var embedModelChanged=embedModel!==String(prev.embed_model||'');
@@ -236,8 +226,11 @@ function stWireAi(){
   var vSame=$('#stVisionSame');if(vSame)vSame.onchange=stSyncSame;
   var eSame=$('#stEmbedSame');if(eSame)eSame.onchange=stSyncSame;
   stSyncSame();
+  if(typeof stWireRerank==='function')stWireRerank();
   var saveAi=$('#stSaveAi');if(saveAi)saveAi.onclick=function(){stSaveAi()};
   var tAll=$('#stTestAi');if(tAll)tAll.onclick=function(){stRunTestAll(tAll)};
   var reindex=$('#stReindexBtn');if(reindex)reindex.onclick=function(){stRunReindex()};
 }
 `
+
+export const settingsModelsJs = [settingsModelsCoreJs, settingsRerankJs, settingsModelDiagJs].join('\n')

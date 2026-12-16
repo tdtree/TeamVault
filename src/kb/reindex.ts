@@ -1,7 +1,7 @@
 // 知识库向量索引重建：使用当前向量模型端点重算全部 kb_chunks 的归一化向量
 import { performance } from 'node:perf_hooks'
 import type Database from 'better-sqlite3'
-import { loadModelConfigs } from '../ai/llm-client.js'
+import { buildModelUrl, loadModelConfigs } from '../ai/llm-client.js'
 import { loadOrCreateSecretKey } from '../auth/crypto.js'
 import { clearHybridVectorCache } from './hybrid-search.js'
 import { float32ToBase64, toFloat32Normalized } from './vector.js'
@@ -119,7 +119,7 @@ export async function reindexKnowledgeBase(
 
     let res: any
     try {
-      res = await fetchImpl(`${embed.baseUrl}/embeddings`, {
+      res = await fetchImpl(buildModelUrl(embed.baseUrl, 'embed'), {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',

@@ -23,7 +23,7 @@ import type {
   PaymentRow,
   QuoteRow,
 } from '../ledger/types.js'
-import { hybridSearch } from '../kb/hybrid-search.js'
+import { hybridSearchAsync } from '../kb/hybrid-search.js'
 import { buildRouterMessages, buildSummaryMessages } from './prompts.js'
 import { createLlmClient, loadLlmConfig, parseJsonLoose, type LlmClient } from './llm-client.js'
 import { extractLedgerFromText, ingestFileBuffer, type IngestOptions } from './ingest.js'
@@ -351,11 +351,17 @@ function expirationCitation(row: ExpirationWithDays, index: number): Citation {
 
 // ==================== 白名单工具执行 ====================
 
+export interface ExecuteToolOptions {
+  fetchImpl?: typeof fetch
+  secretKey?: Buffer | null
+}
+
 export async function executeTool(
   db: Db,
   user: AuthUser,
   name: string,
   args: Record<string, any>,
+  opts?: ExecuteToolOptions,
 ): Promise<ToolResult> {
   const toolName = typeof name === 'string' ? name.trim() : ''
   const safeArgs: Record<string, any> =
@@ -543,7 +549,15 @@ export async function executeTool(
             ? (rawVec as number[])
             : undefined
         const limit = argInt(safeArgs, ['limit'], 1, 20) ?? 6
-        const hits = hybridSearch(db, { query, allowedSpaceIds, limit, queryVector })
+        // 异步混合检索：已开启「检索精排模型」时先精排，失败/超时自动回退原排序
+        const hits = await hybridSearchAsync(db, {
+          query,
+          allowedSpaceIds,
+          limit,
+          queryVector,
+          fetchImpl: opts?.fetchImpl,
+          secretKey: opts?.secretKey ?? null,
+        })
         const citations: Citation[] = hits.map((hit, i) => ({
           index: i + 1,
           type: 'kb',
@@ -818,6 +832,9 @@ export async function handleChatSend(input: ChatSendInput): Promise<ChatSendResu
     emit('status', { step, text })
   }
 
+  // 第一时间同步推送首个 SSE 事件（在任何会话查询 / 文件解析 / 模型调用之前）
+  emitStatus('routing', '正在理解您的问题...')
+
   const now = Date.now()
   const today =
     typeof input.today === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(input.today.trim())
@@ -897,8 +914,6 @@ export async function handleChatSend(input: ChatSendInput): Promise<ChatSendResu
   }
 
   // ---------- 路由开始 ----------
-  emitStatus('routing', '正在理解您的问题...')
-
   // 空消息且无文件
   if (!userContent) {
     emit('meta', { sessionId, citations: [], cards: [] })
@@ -959,7 +974,8 @@ export async function handleChatSend(input: ChatSendInput): Promise<ChatSendResu
   if (llmReady) {
     try {
       const messages = buildRouterMessages({ question: userContent, history, today })
-      const raw = await llm.chat(messages, { temperature: 0 })
+      // 路由决策步限制输出长度，适配慢响应网关（约 2s 延迟）并加速返回
+      const raw = await llm.chat(messages, { temperature: 0, maxTokens: 256 })
       const parsed: any = parseJsonLoose(raw)
       if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
         routerUsed = true
@@ -1075,7 +1091,10 @@ export async function handleChatSend(input: ChatSendInput): Promise<ChatSendResu
     emitStatus('querying_ledger', '正在查询合同与收款台账...')
   }
 
-  const toolResult = await executeTool(db, user, toolName, execArgs)
+  const toolResult = await executeTool(db, user, toolName, execArgs, {
+    fetchImpl: input.fetchImpl,
+    secretKey: input.secretKey ?? null,
+  })
 
   if (!toolResult.ok) {
     const errorReply = toolResult.error || '查询失败，请稍后重试。'

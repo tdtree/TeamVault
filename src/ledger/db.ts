@@ -328,6 +328,12 @@ CREATE TABLE IF NOT EXISTS app_settings (
   embed_same_as_chat INTEGER NOT NULL DEFAULT 1,
   embed_base_url TEXT NOT NULL DEFAULT '',
   embed_api_key_enc TEXT NOT NULL DEFAULT '',
+  rerank_enabled INTEGER NOT NULL DEFAULT 0,
+  rerank_same_as_embed INTEGER NOT NULL DEFAULT 1,
+  rerank_base_url TEXT NOT NULL DEFAULT '',
+  rerank_api_key_enc TEXT NOT NULL DEFAULT '',
+  rerank_model TEXT NOT NULL DEFAULT 'BAAI/bge-reranker-v2-m3',
+  rerank_top_n INTEGER NOT NULL DEFAULT 6,
   similarity_threshold REAL NOT NULL DEFAULT 0.52,
   max_ocr_pages_per_file INTEGER NOT NULL DEFAULT 20,
   daily_ocr_page_budget INTEGER NOT NULL DEFAULT 200,
@@ -364,6 +370,12 @@ const APP_SETTINGS_MIGRATE_COLUMNS: Array<[string, string]> = [
   ['embed_same_as_chat', `INTEGER NOT NULL DEFAULT 1`],
   ['embed_base_url', `TEXT NOT NULL DEFAULT ''`],
   ['embed_api_key_enc', `TEXT NOT NULL DEFAULT ''`],
+  ['rerank_enabled', `INTEGER NOT NULL DEFAULT 0`],
+  ['rerank_same_as_embed', `INTEGER NOT NULL DEFAULT 1`],
+  ['rerank_base_url', `TEXT NOT NULL DEFAULT ''`],
+  ['rerank_api_key_enc', `TEXT NOT NULL DEFAULT ''`],
+  ['rerank_model', `TEXT NOT NULL DEFAULT 'BAAI/bge-reranker-v2-m3'`],
+  ['rerank_top_n', `INTEGER NOT NULL DEFAULT 6`],
 ]
 
 const SESSIONS_MIGRATE_COLUMNS: Array<[string, string]> = [
@@ -416,13 +428,17 @@ export function seedDefaults(db: Db, now: number = Date.now()): void {
     `INSERT OR IGNORE INTO app_settings (
        id, base_url, api_key_enc, chat_model, vision_model, embed_model,
        chat_base_url, chat_api_key_enc, vision_same_as_chat, vision_base_url, vision_api_key_enc,
-       embed_same_as_chat, embed_base_url, embed_api_key_enc, similarity_threshold,
+       embed_same_as_chat, embed_base_url, embed_api_key_enc,
+       rerank_enabled, rerank_same_as_embed, rerank_base_url, rerank_api_key_enc,
+       rerank_model, rerank_top_n, similarity_threshold,
        max_ocr_pages_per_file, daily_ocr_page_budget, ar_aging_alert_days, scan_interval_min,
        webhook_type, webhook_url_enc, remind_hour, updated_at
      ) VALUES (
        1, 'https://api.siliconflow.cn/v1', '', 'Qwen/Qwen2.5-32B-Instruct', 'Qwen/Qwen2.5-VL-72B-Instruct', 'BAAI/bge-m3',
        'https://api.siliconflow.cn/v1', '', 1, '', '',
-       1, '', '', 0.52,
+       1, '', '',
+       0, 1, '', '',
+       'BAAI/bge-reranker-v2-m3', 6, 0.52,
        20, 200, 60, 3, 'none', '', 9, ?
      )`,
   ).run(now)

@@ -1,8 +1,10 @@
-// 混合检索：空间前置过滤 + FTS5/向量 RRF 融合 + 相邻切片 ±1 窗口扩展
+// 混合检索：空间前置过滤 + FTS5/向量 RRF 融合 + 相邻切片 ±1 窗口扩展 + 可选检索精排
 import type Database from 'better-sqlite3'
 import { endianness } from 'node:os'
+import { loadRerankConfig } from '../ai/llm-client.js'
 import { LruCache } from '../perf/lru-cache.js'
 import { cachedStatement, searchFts } from './db.js'
+import { callRerank } from './rerank.js'
 import { dotProduct, toFloat32Normalized } from './vector.js'
 
 export type Db = Database.Database
@@ -17,6 +19,12 @@ export interface HybridSearchOptions {
   expandWindow?: boolean
   maxExpandedChars?: number
   queryVector?: number[] | Float32Array
+}
+
+export interface HybridSearchAsyncOptions extends HybridSearchOptions {
+  fetchImpl?: typeof fetch
+  secretKey?: Buffer | null
+  rerankTimeoutMs?: number
 }
 
 export interface HybridHit {
@@ -42,6 +50,10 @@ const DEFAULT_RRF_K = 60
 const DEFAULT_MAX_EXPANDED_CHARS = 1400
 const VECTOR_CACHE_TTL_MS = 15 * 60 * 1000
 const IS_LITTLE_ENDIAN = endianness() === 'LE'
+// 精排候选池与默认参数
+const RERANK_POOL_SIZE = 20
+const RERANK_DEFAULT_TOP_N = 6
+const RERANK_DEFAULT_TIMEOUT_MS = 6000
 
 interface CachedVector {
   chunk_id: number
@@ -68,6 +80,20 @@ interface NeighborRow {
   chunk_index: number
   heading_path: string
   content: string
+}
+
+interface CandidateCore {
+  row: ChunkMetaRow
+  ftsRank: number | null
+  vecRank: number | null
+  rrfScore: number
+}
+
+interface SelectedHit {
+  row: ChunkMetaRow
+  score: number
+  ftsRank: number | null
+  vecRank: number | null
 }
 
 // 15 分钟闲置淘汰的向量缓存（key 带写操作版本号，任何写入后自动失效重载）
@@ -168,22 +194,20 @@ function vectorRecall(
   return scored.slice(0, limit)
 }
 
-export function hybridSearch(db: Db, opts: HybridSearchOptions): HybridHit[] {
-  const spaceIds = normalizeSpaceIds(opts?.allowedSpaceIds)
-  if (spaceIds.length === 0) return []
-
+/**
+ * 召回 + RRF 融合并取元信息（不做窗口扩展），按 RRF 分数降序返回候选池。
+ * 同步与异步检索共用该逻辑，保证关闭精排时两者结果完全一致。
+ */
+function collectCandidates(
+  db: Db,
+  opts: HybridSearchOptions,
+  spaceIds: number[],
+  poolLimit: number,
+): CandidateCore[] {
   const query = (opts?.query ?? '').trim()
-  const limit = clampInt(opts?.limit, DEFAULT_LIMIT, 1, 100)
   const ftsLimit = clampInt(opts?.ftsLimit, DEFAULT_FTS_LIMIT, 1, 200)
   const vectorLimit = clampInt(opts?.vectorLimit, DEFAULT_VECTOR_LIMIT, 1, 200)
   const rrfK = clampInt(opts?.rrfK, DEFAULT_RRF_K, 1, 10000)
-  const expandWindow = opts?.expandWindow !== false
-  const maxExpandedChars = clampInt(
-    opts?.maxExpandedChars,
-    DEFAULT_MAX_EXPANDED_CHARS,
-    1,
-    100000,
-  )
 
   // 1) FTS5 召回（SQL 内已前置 space_id IN 过滤）
   const ftsHits = query ? searchFts(db, query, spaceIds, ftsLimit) : []
@@ -238,7 +262,7 @@ export function hybridSearch(db: Db, opts: HybridSearchOptions): HybridHit[] {
       if (diff !== 0) return diff
       return a - b
     })
-    .slice(0, limit)
+    .slice(0, poolLimit)
   if (rankedIds.length === 0) return []
 
   // 4) 批量取命中块 + 文档元信息（再次带空间过滤兜底）
@@ -252,12 +276,31 @@ export function hybridSearch(db: Db, opts: HybridSearchOptions): HybridHit[] {
   const metaById = new Map<number, ChunkMetaRow>()
   for (const row of metaRows) metaById.set(Number(row.chunk_id), row)
 
-  const hitRows: ChunkMetaRow[] = []
+  const cores: CandidateCore[] = []
   for (const id of rankedIds) {
     const row = metaById.get(id)
-    if (row) hitRows.push(row)
+    if (!row) continue
+    const chunkId = Number(row.chunk_id)
+    cores.push({
+      row,
+      ftsRank: ftsRank.get(chunkId) ?? null,
+      vecRank: vecRank.get(chunkId) ?? null,
+      rrfScore: rrfScore.get(chunkId) ?? 0,
+    })
   }
-  if (hitRows.length === 0) return []
+  return cores
+}
+
+/** 对已选中的命中块批量做相邻 ±1 切片窗口扩展，并组装成 HybridHit */
+function buildHits(
+  db: Db,
+  selected: SelectedHit[],
+  spaceIds: number[],
+  expandWindow: boolean,
+  maxExpandedChars: number,
+): HybridHit[] {
+  if (selected.length === 0) return []
+  const hitRows = selected.map((s) => s.row)
 
   // 5) 相邻块一次性批量查询（仅同文档 chunk_index ± 1）
   const neighborMap = new Map<string, NeighborRow>()
@@ -289,7 +332,8 @@ export function hybridSearch(db: Db, opts: HybridSearchOptions): HybridHit[] {
 
   // 6) 组装结果（含窗口扩展上下文，超长截断末尾）
   const hits: HybridHit[] = []
-  for (const row of hitRows) {
+  for (let i = 0; i < selected.length; i++) {
+    const { row, score, ftsRank, vecRank } = selected[i]
     const chunkId = Number(row.chunk_id)
     const docId = Number(row.doc_id)
     const chunkIndex = Number(row.chunk_index)
@@ -347,10 +391,142 @@ export function hybridSearch(db: Db, opts: HybridSearchOptions): HybridHit[] {
       file_mtime_date: row.file_mtime_date ?? '',
       content,
       expanded_context: expandedContext,
-      score: rrfScore.get(chunkId) ?? 0,
-      ftsRank: ftsRank.get(chunkId) ?? null,
-      vecRank: vecRank.get(chunkId) ?? null,
+      score,
+      ftsRank,
+      vecRank,
     })
   }
   return hits
+}
+
+export function hybridSearch(db: Db, opts: HybridSearchOptions): HybridHit[] {
+  const spaceIds = normalizeSpaceIds(opts?.allowedSpaceIds)
+  if (spaceIds.length === 0) return []
+
+  const limit = clampInt(opts?.limit, DEFAULT_LIMIT, 1, 100)
+  const expandWindow = opts?.expandWindow !== false
+  const maxExpandedChars = clampInt(
+    opts?.maxExpandedChars,
+    DEFAULT_MAX_EXPANDED_CHARS,
+    1,
+    100000,
+  )
+
+  const cores = collectCandidates(db, opts, spaceIds, limit)
+  if (cores.length === 0) return []
+
+  const selected: SelectedHit[] = cores.map((c) => ({
+    row: c.row,
+    score: c.rrfScore,
+    ftsRank: c.ftsRank,
+    vecRank: c.vecRank,
+  }))
+  return buildHits(db, selected, spaceIds, expandWindow, maxExpandedChars)
+}
+
+/**
+ * 异步混合检索：在同步 RRF 基础上，如已开启「检索精排模型」，对 Top-20 候选调用 /rerank 重排；
+ * 精排未开启 / 未配置 / 报错 / 超时一律静默回退 RRF 排序，绝不中断对话。
+ */
+export async function hybridSearchAsync(
+  db: Db,
+  opts: HybridSearchAsyncOptions,
+): Promise<HybridHit[]> {
+  const spaceIds = normalizeSpaceIds(opts?.allowedSpaceIds)
+  if (spaceIds.length === 0) return []
+  const query = (opts?.query ?? '').trim()
+  if (!query) return []
+
+  const limit = clampInt(opts?.limit, DEFAULT_LIMIT, 1, 100)
+  const expandWindow = opts?.expandWindow !== false
+  const maxExpandedChars = clampInt(
+    opts?.maxExpandedChars,
+    DEFAULT_MAX_EXPANDED_CHARS,
+    1,
+    100000,
+  )
+
+  // 先生成 Top-20 候选池（暂不做窗口扩展）
+  const cores = collectCandidates(db, opts, spaceIds, Math.max(limit, RERANK_POOL_SIZE))
+  if (cores.length === 0) return []
+
+  // 默认（未开启精排或精排失败）走 RRF Top-N
+  let selected: SelectedHit[] = cores.slice(0, limit).map((c) => ({
+    row: c.row,
+    score: c.rrfScore,
+    ftsRank: c.ftsRank,
+    vecRank: c.vecRank,
+  }))
+
+  let rerankConfig: ReturnType<typeof loadRerankConfig> | null = null
+  try {
+    rerankConfig = loadRerankConfig(db, opts.secretKey ?? null)
+  } catch {
+    rerankConfig = null
+  }
+
+  if (rerankConfig && rerankConfig.enabled === true) {
+    const baseUrl = String(rerankConfig.baseUrl ?? '').trim()
+    const apiKey = String(rerankConfig.apiKey ?? '').trim()
+    const model = String(rerankConfig.model ?? '').trim()
+    const pool = cores.slice(0, RERANK_POOL_SIZE)
+    if (baseUrl && apiKey && pool.length > 0) {
+      const configuredTopN = clampInt(
+        rerankConfig.topN,
+        RERANK_DEFAULT_TOP_N,
+        1,
+        RERANK_POOL_SIZE,
+      )
+      const explicitLimit =
+        typeof opts?.limit === 'number' && Number.isFinite(opts.limit) && opts.limit > 0
+      let finalTopN = Math.max(1, Math.min(pool.length, configuredTopN))
+      if (explicitLimit && limit <= configuredTopN) finalTopN = Math.max(1, Math.min(finalTopN, limit))
+
+      try {
+        const results = await callRerank({
+          baseUrl,
+          apiKey,
+          model,
+          query,
+          documents: pool.map((c) => c.row.content ?? ''),
+          topN: finalTopN,
+          timeoutMs: opts.rerankTimeoutMs ?? RERANK_DEFAULT_TIMEOUT_MS,
+          fetchImpl: opts.fetchImpl,
+        })
+        if (results && results.length > 0) {
+          const used = new Set<number>()
+          const picked: SelectedHit[] = []
+          for (const r of results) {
+            if (picked.length >= finalTopN) break
+            if (used.has(r.index)) continue
+            const cand = pool[r.index]
+            if (!cand) continue
+            used.add(r.index)
+            // 精排命中的 score 设为精排分数，保留原 RRF 的 ftsRank/vecRank
+            picked.push({
+              row: cand.row,
+              score: r.score,
+              ftsRank: cand.ftsRank,
+              vecRank: cand.vecRank,
+            })
+          }
+          if (picked.length > 0) {
+            selected = picked
+          } else {
+            console.warn('[rerank] 精排失败，回退 RRF 排序：无有效命中')
+          }
+        } else {
+          console.warn('[rerank] 精排失败，回退 RRF 排序：响应无可用结果')
+        }
+      } catch (err: any) {
+        const raw = String(err?.message ?? err)
+        // 日志严禁包含 API Key
+        const safe = (apiKey ? raw.split(apiKey).join('***') : raw).slice(0, 200)
+        console.warn(`[rerank] 精排失败，回退 RRF 排序：${safe}`)
+      }
+    }
+  }
+
+  // 对最终选中的 Top-N 做 ±1 相邻切片窗口扩展
+  return buildHits(db, selected, spaceIds, expandWindow, maxExpandedChars)
 }

@@ -76,6 +76,20 @@ export const componentsCss = String.raw`
 .tv-help-admin{border:1px solid #FCD34D;background:#FFFBEB;border-radius:10px;padding:8px 12px;margin:10px 0}
 .tv-help-admin-tag{display:inline-block;font-size:12px;font-weight:600;color:#92400E;background:#FEF3C7;border-radius:999px;padding:1px 8px;margin-bottom:4px}
 .tv-help-error{padding:4px 0}
+/* 模型配置宽输入框（接口地址 / 模型名称 / API Key 独占整行或宽两列） */
+.tv-model-fields{display:grid;gap:10px;grid-template-columns:repeat(auto-fit,minmax(360px,1fr));margin-top:8px;overflow-x:auto}
+.tv-model-row{display:flex;flex-direction:column;gap:4px;min-width:0;font-size:13px}
+.tv-model-row>span{font-size:12px}
+.tv-model-input-wide,.tv-model-wide{width:100%;min-width:360px;box-sizing:border-box;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12.5px}
+.tv-model-select{width:100%;min-width:200px;box-sizing:border-box}
+.tv-model-row .tv-input{width:100%;box-sizing:border-box}
+/* 连通诊断卡片（三路测试与精排测试共用） */
+.tv-diag-card{border:1px solid var(--border);border-radius:10px;padding:8px 10px;background:var(--card)}
+.tv-diag-head{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:6px}
+.tv-diag-items{display:flex;flex-direction:column;gap:4px}
+.tv-diag-item{display:flex;gap:6px;flex-wrap:wrap;font-size:12px;line-height:1.55}
+.tv-diag-key{flex:0 0 64px;white-space:nowrap}
+.tv-diag-mono{font-family:monospace;word-break:break-all;white-space:pre-wrap;min-width:0}
 /* 登录表单 */
 .tv-login-title{font-size:18px;font-weight:700;margin:0 0 4px}
 .tv-login-sub{color:var(--muted);font-size:13px;margin:0 0 16px}
@@ -93,6 +107,9 @@ export const componentsCss = String.raw`
   .tv-msg{max-width:100%}
   .tv-modal{margin:4vh auto 0}
   .tv-draft-fields{grid-template-columns:1fr}
+  .tv-model-fields{grid-template-columns:1fr;overflow-x:auto}
+  .tv-model-input-wide,.tv-model-wide{min-width:360px}
+  .tv-diag-key{flex:0 0 56px}
   .tv-help-btn-label{display:none}
   #tv-help-btn{padding:5px 9px}
   .tv-help-drawer{width:100vw;max-width:100vw}

@@ -16,6 +16,7 @@ import {
 import { PERMISSION_DENIED_ERROR } from '../../auth/permissions.js'
 import type { SessionUserRow } from '../../auth/session.js'
 import { reindexKnowledgeBase } from '../../kb/reindex.js'
+import { buildModelUrl } from '../../ai/llm-client.js'
 import { writeAuditLog } from '../../ledger/db.js'
 import { listBackups } from '../../ops/backup.js'
 import type { AppSettingsRow, AuditLogRow, QaFeedbackRow } from '../../ledger/types.js'
@@ -26,7 +27,19 @@ const DEFAULT_BASE_URL = 'https://api.siliconflow.cn/v1'
 const DEFAULT_CHAT_MODEL = 'Qwen/Qwen2.5-32B-Instruct'
 const DEFAULT_VISION_MODEL = 'Qwen/Qwen2.5-VL-72B-Instruct'
 const DEFAULT_EMBED_MODEL = 'BAAI/bge-m3'
-const AI_TEST_TARGETS = ['chat', 'vision', 'embed'] as const
+const DEFAULT_RERANK_MODEL = 'BAAI/bge-reranker-v2-m3'
+const DEFAULT_RERANK_TOP_N = 6
+const RERANK_TOP_N_MIN = 1
+const RERANK_TOP_N_MAX = 50
+const AI_TEST_TARGETS: ProbeTarget[] = ['chat', 'vision', 'embed']
+const AI_TEST_ALL_TARGETS: ProbeTarget[] = ['chat', 'vision', 'embed', 'rerank']
+const PROBE_TIMEOUTS: Record<ProbeTarget, number> = {
+  chat: 60_000,
+  vision: 60_000,
+  embed: 15_000,
+  rerank: 15_000,
+}
+const PROBE_DETAIL_MAX = 240
 // 1x1 透明 PNG，用于视觉模型连通性探测
 const TINY_PNG_BASE64 =
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=='
@@ -122,21 +135,75 @@ function parseBoolFlag(value: unknown, label: string): number {
   throw new Error(`${label}必须为布尔值`)
 }
 
+type ProbeTarget = 'chat' | 'vision' | 'embed' | 'rerank'
+type ProbeKeySource = 'request' | 'stored' | 'shared_chat' | 'shared_embed' | 'missing'
+
 interface ProbeEndpoint {
   baseUrl: string
   apiKey: string
   model: string
+  keySource: ProbeKeySource
+  topN?: number
 }
 
 interface ResolvedEndpoints {
   chat: ProbeEndpoint
   vision: ProbeEndpoint
   embed: ProbeEndpoint
+  rerank: ProbeEndpoint
 }
 
 interface RawEndpointSet extends ResolvedEndpoints {
   visionSame: boolean
   embedSame: boolean
+  rerankSame: boolean
+  rerankEnabled: boolean
+}
+
+function flagOrDefaultOn(value: unknown): boolean {
+  if (value === undefined || value === null) return true
+  if (typeof value === 'boolean') return value
+  if (typeof value === 'string' && value.trim() === '') return true
+  const n = Number(value)
+  return Number.isFinite(n) ? n === 1 : true
+}
+
+function flagOrDefaultOff(value: unknown): boolean {
+  if (value === undefined || value === null) return false
+  if (typeof value === 'boolean') return value
+  if (typeof value === 'string' && value.trim() === '') return false
+  const n = Number(value)
+  return Number.isFinite(n) ? n === 1 : false
+}
+
+function clampRerankTopN(value: unknown): number {
+  if (value === undefined || value === null) return DEFAULT_RERANK_TOP_N
+  if (typeof value === 'string' && value.trim() === '') return DEFAULT_RERANK_TOP_N
+  const n = Number(value)
+  if (!Number.isFinite(n)) return DEFAULT_RERANK_TOP_N
+  return Math.min(RERANK_TOP_N_MAX, Math.max(RERANK_TOP_N_MIN, Math.floor(n)))
+}
+
+function savedKeySource(plain: string): ProbeKeySource {
+  return plain ? 'stored' : 'missing'
+}
+
+/**
+ * 识别脱敏占位符输入：空串按「未提供」返回 false；
+ * 连续 3 个及以上星号 / 全星号 / 等于已保存密钥的脱敏输出 → true（视为不修改）。
+ */
+export function looksMaskedSecretInput(raw: unknown, savedPlain?: string | null): boolean {
+  if (typeof raw !== 'string') return false
+  const text = raw.trim()
+  if (!text) return false
+  if (/\*{3,}/.test(text)) return true
+  if (/^\*+$/.test(text)) return true
+  const saved = String(savedPlain ?? '').trim()
+  if (saved) {
+    const masked = maskSecret(saved)
+    if (masked && text === masked) return true
+  }
+  return false
 }
 
 function readRawEndpoints(ctx: ApiContext, row: any): RawEndpointSet {
@@ -151,29 +218,52 @@ function readRawEndpoints(ctx: ApiContext, row: any): RawEndpointSet {
   const chatModel = asText(row?.chat_model) || DEFAULT_CHAT_MODEL
   const visionModel = asText(row?.vision_model) || DEFAULT_VISION_MODEL
   const embedModel = asText(row?.embed_model) || DEFAULT_EMBED_MODEL
-  const visionSame =
-    row?.vision_same_as_chat === undefined || row?.vision_same_as_chat === null
-      ? true
-      : Number(row.vision_same_as_chat) === 1
-  const embedSame =
-    row?.embed_same_as_chat === undefined || row?.embed_same_as_chat === null
-      ? true
-      : Number(row.embed_same_as_chat) === 1
+  const rerankModel = asText(row?.rerank_model) || DEFAULT_RERANK_MODEL
+  const visionKey = decryptStoredSecret(row?.vision_api_key_enc, key) ?? ''
+  const embedKey = decryptStoredSecret(row?.embed_api_key_enc, key) ?? ''
+  const rerankKey = decryptStoredSecret(row?.rerank_api_key_enc, key) ?? ''
+  const visionSame = flagOrDefaultOn(row?.vision_same_as_chat)
+  const embedSame = flagOrDefaultOn(row?.embed_same_as_chat)
+  const rerankSame = flagOrDefaultOn(row?.rerank_same_as_embed)
+  const rerankEnabled = flagOrDefaultOff(row?.rerank_enabled)
   return {
-    chat: { baseUrl: chatBase, apiKey: chatKey, model: chatModel },
+    chat: { baseUrl: chatBase, apiKey: chatKey, model: chatModel, keySource: savedKeySource(chatKey) },
     vision: {
       baseUrl: normalizeBaseUrlText(row?.vision_base_url),
-      apiKey: decryptStoredSecret(row?.vision_api_key_enc, key) ?? '',
+      apiKey: visionKey,
       model: visionModel,
+      keySource: savedKeySource(visionKey),
     },
     embed: {
       baseUrl: normalizeBaseUrlText(row?.embed_base_url),
-      apiKey: decryptStoredSecret(row?.embed_api_key_enc, key) ?? '',
+      apiKey: embedKey,
       model: embedModel,
+      keySource: savedKeySource(embedKey),
+    },
+    rerank: {
+      baseUrl: normalizeBaseUrlText(row?.rerank_base_url),
+      apiKey: rerankKey,
+      model: rerankModel,
+      keySource: savedKeySource(rerankKey),
+      topN: clampRerankTopN(row?.rerank_top_n),
     },
     visionSame,
     embedSame,
+    rerankSame,
+    rerankEnabled,
   }
+}
+
+function sharedChatKeySource(chat: ProbeEndpoint): ProbeKeySource {
+  if (!chat.apiKey) return 'missing'
+  if (chat.keySource === 'request') return 'request'
+  return 'shared_chat'
+}
+
+function sharedEmbedKeySource(embed: ProbeEndpoint): ProbeKeySource {
+  if (!embed.apiKey) return 'missing'
+  if (embed.keySource === 'request') return 'request'
+  return 'shared_embed'
 }
 
 function resolveProbeEndpoints(ctx: ApiContext, row: any, body: any): ResolvedEndpoints {
@@ -187,16 +277,36 @@ function resolveProbeEndpoints(ctx: ApiContext, row: any, body: any): ResolvedEn
     }
     return ''
   }
+  // 请求体密钥覆盖：空串或脱敏占位符一律忽略，回落已保存解密密钥
+  const overrideSecret = (
+    keys: string[],
+    savedPlain: string,
+  ): { value: string; fromRequest: boolean } => {
+    for (const k of keys) {
+      if (!hasOwn(b, k)) continue
+      const raw = b[k]
+      if (typeof raw !== 'string') continue
+      const text = raw.trim()
+      if (!text) continue
+      if (looksMaskedSecretInput(text, savedPlain)) continue
+      return { value: text, fromRequest: true }
+    }
+    return { value: savedPlain, fromRequest: false }
+  }
 
   const chatBaseOv = normalizeBaseUrlText(
     overrideText(['chat_base_url', 'chatBaseUrl', 'base_url', 'baseUrl']),
   )
   const chatModelOv = overrideText(['chat_model', 'chatModel'])
-  const chatKeyOv = overrideText(['chat_api_key', 'chatApiKey', 'api_key', 'apiKey'])
+  const chatKey = overrideSecret(
+    ['chat_api_key', 'chatApiKey', 'api_key', 'apiKey'],
+    saved.chat.apiKey,
+  )
   const chat: ProbeEndpoint = {
     baseUrl: chatBaseOv || saved.chat.baseUrl,
-    apiKey: chatKeyOv || saved.chat.apiKey,
+    apiKey: chatKey.value,
     model: chatModelOv || saved.chat.model,
+    keySource: chatKey.fromRequest ? 'request' : savedKeySource(chatKey.value),
   }
 
   const visionSameHit = ['vision_same_as_chat', 'visionSameAsChat'].find((k) => hasOwn(b, k))
@@ -208,13 +318,19 @@ function resolveProbeEndpoints(ctx: ApiContext, row: any, body: any): ResolvedEn
   const visionBaseOv = normalizeBaseUrlText(
     overrideText(['vision_base_url', 'visionBaseUrl']),
   )
-  const visionKeyOv = overrideText(['vision_api_key', 'visionApiKey'])
+  const visionKey = overrideSecret(['vision_api_key', 'visionApiKey'], saved.vision.apiKey)
   const vision: ProbeEndpoint = visionSame
-    ? { baseUrl: chat.baseUrl, apiKey: chat.apiKey, model: visionModel }
+    ? {
+        baseUrl: chat.baseUrl,
+        apiKey: chat.apiKey,
+        model: visionModel,
+        keySource: sharedChatKeySource(chat),
+      }
     : {
         baseUrl: visionBaseOv || saved.vision.baseUrl,
-        apiKey: visionKeyOv || saved.vision.apiKey,
+        apiKey: visionKey.value,
         model: visionModel,
+        keySource: visionKey.fromRequest ? 'request' : savedKeySource(visionKey.value),
       }
 
   const embedSameHit = ['embed_same_as_chat', 'embedSameAsChat'].find((k) => hasOwn(b, k))
@@ -224,16 +340,54 @@ function resolveProbeEndpoints(ctx: ApiContext, row: any, body: any): ResolvedEn
       : saved.embedSame
   const embedModel = overrideText(['embed_model', 'embedModel']) || saved.embed.model
   const embedBaseOv = normalizeBaseUrlText(overrideText(['embed_base_url', 'embedBaseUrl']))
-  const embedKeyOv = overrideText(['embed_api_key', 'embedApiKey'])
+  const embedKey = overrideSecret(['embed_api_key', 'embedApiKey'], saved.embed.apiKey)
+  // 取消共用后仅使用 embed_base_url / embed_api_key，严禁回退对话地址或密钥
   const embed: ProbeEndpoint = embedSame
-    ? { baseUrl: chat.baseUrl, apiKey: chat.apiKey, model: embedModel }
+    ? {
+        baseUrl: chat.baseUrl,
+        apiKey: chat.apiKey,
+        model: embedModel,
+        keySource: sharedChatKeySource(chat),
+      }
     : {
         baseUrl: embedBaseOv || saved.embed.baseUrl,
-        apiKey: embedKeyOv || saved.embed.apiKey,
+        apiKey: embedKey.value,
         model: embedModel,
+        keySource: embedKey.fromRequest ? 'request' : savedKeySource(embedKey.value),
       }
 
-  return { chat, vision, embed }
+  const rerankSameHit = ['rerank_same_as_embed', 'rerankSameAsEmbed'].find((k) => hasOwn(b, k))
+  const rerankSame =
+    rerankSameHit !== undefined
+      ? parseBoolFlag(b[rerankSameHit], '精排模型是否共用向量配置') === 1
+      : saved.rerankSame
+  const rerankModel = overrideText(['rerank_model', 'rerankModel']) || saved.rerank.model
+  const rerankBaseOv = normalizeBaseUrlText(
+    overrideText(['rerank_base_url', 'rerankBaseUrl']),
+  )
+  const rerankKey = overrideSecret(['rerank_api_key', 'rerankApiKey'], saved.rerank.apiKey)
+  const rerankTopNOv = overrideText(['rerank_top_n', 'rerankTopN'])
+  const rerankTopN = rerankTopNOv
+    ? clampRerankTopN(rerankTopNOv)
+    : saved.rerank.topN ?? DEFAULT_RERANK_TOP_N
+  // 精排共用向量端点时复用向量（若向量共用对话则间接复用对话）；独立时绝不回退
+  const rerank: ProbeEndpoint = rerankSame
+    ? {
+        baseUrl: embed.baseUrl,
+        apiKey: embed.apiKey,
+        model: rerankModel,
+        keySource: sharedEmbedKeySource(embed),
+        topN: rerankTopN,
+      }
+    : {
+        baseUrl: rerankBaseOv || saved.rerank.baseUrl,
+        apiKey: rerankKey.value,
+        model: rerankModel,
+        keySource: rerankKey.fromRequest ? 'request' : savedKeySource(rerankKey.value),
+        topN: rerankTopN,
+      }
+
+  return { chat, vision, embed, rerank }
 }
 
 function serializeSettings(ctx: ApiContext, row: AppSettingsRow): Record<string, unknown> {
@@ -257,8 +411,10 @@ function serializeSettings(ctx: ApiContext, row: AppSettingsRow): Record<string,
       : Number(r.embed_same_as_chat) === 1
   const visionEnc = r.vision_api_key_enc
   const embedEnc = r.embed_api_key_enc
+  const rerankEnc = r.rerank_api_key_enc
   const visionSet = secretIsSet(visionEnc)
   const embedSet = secretIsSet(embedEnc)
+  const rerankSet = secretIsSet(rerankEnc)
   const webhookPlain = decryptStoredSecret(r.webhook_url_enc, key)
   const webhookSet = secretIsSet(r.webhook_url_enc)
   const webhookMasked = webhookSet
@@ -285,6 +441,14 @@ function serializeSettings(ctx: ApiContext, row: AppSettingsRow): Record<string,
     embed_api_key_set: embedSet,
     embed_api_key_masked: embedSet ? maskedSecret(embedEnc, key) : '',
     embed_model: asText(r.embed_model) || DEFAULT_EMBED_MODEL,
+    // 检索精排模型（可选）
+    rerank_enabled: flagOrDefaultOff(r.rerank_enabled),
+    rerank_same_as_embed: flagOrDefaultOn(r.rerank_same_as_embed),
+    rerank_base_url: normalizeBaseUrlText(r.rerank_base_url),
+    rerank_api_key_set: rerankSet,
+    rerank_api_key_masked: rerankSet ? maskedSecret(rerankEnc, key) : '',
+    rerank_model: asText(r.rerank_model) || DEFAULT_RERANK_MODEL,
+    rerank_top_n: clampRerankTopN(r.rerank_top_n),
     // 旧字段兼容
     api_key_set: chatSet,
     api_key_masked: chatMasked,
@@ -309,130 +473,252 @@ function elapsedMs(started: number): number {
   return Math.round(diff * 1000) / 1000
 }
 
-async function extractEmbedDimension(resp: any): Promise<number | null> {
+function clampText(text: string, maxLen: number): string {
+  const value = String(text ?? '')
+  return value.length > maxLen ? value.slice(0, maxLen) : value
+}
+
+// 抹除密钥 / Authorization 片段；默认保留链接，legacy 场景可传 hideUrls 一并隐藏
+function scrubSecrets(message: string, secrets: string[], hideUrls = false): string {
+  let out = String(message ?? '')
+  for (const s of secrets) {
+    if (s && s.length > 0) out = out.split(s).join('***')
+  }
+  out = out.replace(/Bearer\s+[^\s"']+/gi, 'Bearer ***')
+  if (hideUrls) out = out.replace(/https?:\/\/[^\s"']+/gi, '[链接已隐藏]')
+  return out
+}
+
+function safeJsonParse(text: string): any {
+  if (!text) return null
   try {
-    let payload: any
-    if (typeof resp?.json === 'function') payload = await resp.json()
-    else if (typeof resp?.text === 'function') {
-      const text = await resp.text()
-      if (text) payload = JSON.parse(text)
-    }
-    const first = Array.isArray(payload?.data) ? payload.data[0] : undefined
-    if (first && Array.isArray(first.embedding)) return first.embedding.length
+    return JSON.parse(text)
   } catch {
-    /* 维度解析失败返回 null */
+    return null
+  }
+}
+
+// 只读一次响应正文：优先 text()，仅当拿不到正文且存在 json() 时回退 json()
+async function readProbeBody(resp: any): Promise<{ text: string; payload: any }> {
+  let text = ''
+  let payload: any = null
+  if (typeof resp?.text === 'function') {
+    try {
+      const raw = await resp.text()
+      text = String(raw ?? '')
+      payload = safeJsonParse(text)
+    } catch {
+      /* 某些 mock 只提供 json() 或 text() 抛错 */
+    }
+  }
+  if (!text && typeof resp?.json === 'function') {
+    try {
+      const obj = await resp.json()
+      payload = obj
+      try {
+        text = JSON.stringify(obj) ?? ''
+      } catch {
+        text = ''
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+  return { text, payload }
+}
+
+// 解析向量维度：兼容 OpenAI data[0].embedding / output.embeddings / Base64 浮点数组
+function extractEmbedDim(payload: any): number | null {
+  if (!payload || typeof payload !== 'object') return null
+  const candidates: unknown[] = [
+    payload?.data?.[0]?.embedding,
+    payload?.data?.[0]?.embedding?.values,
+    payload?.data?.[0],
+    payload?.embeddings?.[0]?.embedding,
+    payload?.embeddings?.[0],
+    payload?.embedding?.values,
+    payload?.output?.embeddings?.[0]?.embedding,
+    payload?.output?.embeddings?.[0],
+    payload?.output?.data?.[0]?.embedding,
+    payload?.result?.data?.[0]?.embedding,
+  ]
+  for (const cand of candidates) {
+    if (Array.isArray(cand) && cand.length > 0) return cand.length
+    if (typeof cand === 'string' && cand.length >= 8 && /^[A-Za-z0-9+/=]+$/.test(cand)) {
+      const bytes = Buffer.from(cand, 'base64').byteLength
+      if (bytes > 0 && bytes % 4 === 0) return bytes / 4
+    }
   }
   return null
 }
 
 function collectProbeSecrets(endpoints: ResolvedEndpoints, row: any, body: any): string[] {
   const set = new Set<string>()
-  for (const ep of [endpoints.chat, endpoints.vision, endpoints.embed]) {
+  for (const ep of [endpoints.chat, endpoints.vision, endpoints.embed, endpoints.rerank]) {
     if (ep.apiKey) set.add(ep.apiKey)
   }
   if (body && typeof body === 'object') {
     for (const k of [
       'api_key', 'apiKey', 'chat_api_key', 'chatApiKey',
       'vision_api_key', 'visionApiKey', 'embed_api_key', 'embedApiKey',
+      'rerank_api_key', 'rerankApiKey',
     ]) {
       const v = body[k]
-      if (typeof v === 'string' && v.length > 0) set.add(v)
+      if (typeof v === 'string' && v.trim().length > 0) set.add(v.trim())
     }
   }
   for (const k of [
     'api_key_enc', 'chat_api_key_enc', 'vision_api_key_enc', 'embed_api_key_enc',
-    'webhook_url_enc',
+    'rerank_api_key_enc', 'webhook_url_enc',
   ]) {
     const v = row?.[k]
     if (typeof v === 'string' && v.length > 0) set.add(v)
   }
-  return Array.from(set)
+  return Array.from(set).filter((s) => s.length > 0)
+}
+
+function buildProbeRequest(
+  target: ProbeTarget,
+  endpoint: ProbeEndpoint,
+): { url: string; payload: Record<string, unknown> } {
+  const url = buildModelUrl(endpoint.baseUrl, target)
+  if (target === 'embed') {
+    // input 必须为字符串，且不附带 dimensions / encoding_format 等额外字段
+    return { url, payload: { model: endpoint.model, input: '测试连通' } }
+  }
+  if (target === 'rerank') {
+    return {
+      url,
+      payload: {
+        model: endpoint.model,
+        query: '测试连通',
+        documents: ['测试文档一', '测试文档二'],
+        top_n: endpoint.topN ?? 2,
+      },
+    }
+  }
+  if (target === 'vision') {
+    return {
+      url,
+      payload: {
+        model: endpoint.model,
+        messages: [
+          {
+            role: 'user',
+            content: [
+              { type: 'text', text: 'ping' },
+              { type: 'image_url', image_url: { url: `data:image/png;base64,${TINY_PNG_BASE64}` } },
+            ],
+          },
+        ],
+        max_tokens: 16,
+        stream: false,
+      },
+    }
+  }
+  return {
+    url,
+    payload: {
+      model: endpoint.model,
+      messages: [{ role: 'user', content: 'ping' }],
+      max_tokens: 16,
+      stream: false,
+    },
+  }
 }
 
 async function probeAiEndpoint(
-  target: 'chat' | 'vision' | 'embed',
+  target: ProbeTarget,
   endpoint: ProbeEndpoint,
   fetchImpl: typeof fetch,
   secrets: string[],
 ): Promise<Record<string, unknown>> {
   const started = performance.now()
-  const baseResult = (): Record<string, unknown> => ({
+  const isEmbed = target === 'embed'
+  const base: Record<string, unknown> = {
     ok: false,
-    ms: elapsedMs(started),
+    latencyMs: 0,
+    targetUrl: '',
+    httpStatus: null,
+    keySource: endpoint.keySource,
+    errorDetail: '',
     model: endpoint.model,
-    ...(target === 'embed' ? { dimension: null } : {}),
-  })
+    ms: 0,
+    ...(isEmbed ? { dimension: null, dim: null } : {}),
+  }
+  const finish = (patch: Record<string, unknown>): Record<string, unknown> => {
+    const ms = elapsedMs(started)
+    return { ...base, ...patch, ms, latencyMs: ms }
+  }
 
   if (!endpoint.baseUrl) {
-    return { ...baseResult(), error: '未配置接口地址' }
+    const error = '未配置接口地址'
+    return finish({ error, errorDetail: clampText(scrubSecrets(error, secrets), PROBE_DETAIL_MAX) })
   }
+  const targetUrl = buildModelUrl(endpoint.baseUrl, target)
   if (!endpoint.apiKey) {
-    return { ...baseResult(), error: '未配置 API Key' }
+    const error = '未配置 API Key'
+    return finish({
+      targetUrl,
+      error,
+      errorDetail: clampText(scrubSecrets(error, secrets), PROBE_DETAIL_MAX),
+    })
   }
 
+  const { url, payload } = buildProbeRequest(target, endpoint)
   const headers = {
     'Content-Type': 'application/json',
     Authorization: `Bearer ${endpoint.apiKey}`,
   }
-  let url: string
-  let payload: Record<string, unknown>
-  if (target === 'embed') {
-    url = `${endpoint.baseUrl}/embeddings`
-    payload = { model: endpoint.model, input: ['ping'] }
-  } else if (target === 'vision') {
-    url = `${endpoint.baseUrl}/chat/completions`
-    payload = {
-      model: endpoint.model,
-      messages: [
-        {
-          role: 'user',
-          content: [
-            { type: 'text', text: 'ping' },
-            { type: 'image_url', image_url: { url: `data:image/png;base64,${TINY_PNG_BASE64}` } },
-          ],
-        },
-      ],
-      max_tokens: 8,
-      stream: false,
-    }
-  } else {
-    url = `${endpoint.baseUrl}/chat/completions`
-    payload = {
-      model: endpoint.model,
-      messages: [{ role: 'user', content: 'ping' }],
-      max_tokens: 8,
-      stream: false,
-    }
-  }
+  const controller = new AbortController()
+  let timedOut = false
+  const timeoutMs = PROBE_TIMEOUTS[target] ?? 15_000
+  const timer = setTimeout(() => {
+    timedOut = true
+    controller.abort()
+  }, timeoutMs)
+  if (typeof (timer as any).unref === 'function') (timer as any).unref()
 
   try {
     const resp: any = await fetchImpl(url, {
       method: 'POST',
       headers,
       body: JSON.stringify(payload),
+      signal: controller.signal,
     })
     const statusNum = Number(resp?.status)
-    const hasStatus = Number.isFinite(statusNum) && statusNum > 0
-    const ok = Boolean(resp?.ok) || (hasStatus && statusNum >= 200 && statusNum < 400)
-    const result: Record<string, unknown> = {
+    const httpStatus = Number.isFinite(statusNum) && statusNum > 0 ? statusNum : null
+    const ok = Boolean(resp?.ok) || (httpStatus !== null && httpStatus >= 200 && httpStatus < 400)
+    const body = await readProbeBody(resp)
+    const failMessage = httpStatus !== null ? `接口返回异常（HTTP ${httpStatus}）` : '接口返回异常'
+    // 成功时不再回显响应正文，仅在失败时提供上游错误片段（截断 240 并脱敏）
+    const detailSource = ok ? '' : body.text ? body.text : failMessage
+    const patch: Record<string, unknown> = {
       ok,
-      ms: elapsedMs(started),
-      model: endpoint.model,
+      targetUrl: url,
+      httpStatus,
+      errorDetail: clampText(scrubSecrets(detailSource, secrets), PROBE_DETAIL_MAX),
+      ...(httpStatus !== null ? { status: httpStatus } : {}),
     }
-    if (hasStatus) result.status = statusNum
-    if (target === 'embed') {
-      result.dimension = ok ? await extractEmbedDimension(resp) : null
+    if (!ok) patch.error = clampText(scrubSecrets(failMessage, secrets), 200)
+    if (isEmbed) {
+      const dim = ok ? extractEmbedDim(body.payload) : null
+      patch.dimension = dim
+      patch.dim = dim
     }
-    if (!ok) {
-      result.error = hasStatus ? `接口返回异常（HTTP ${statusNum}）` : '接口返回异常'
-    }
-    return result
+    return finish(patch)
   } catch (err: any) {
-    const safe = scrubSecrets(String(err?.message ?? '网络异常'), secrets)
-    return {
-      ...baseResult(),
-      error: `连通测试失败：${safe || '网络异常或服务不可达'}`,
-    }
+    const rawMsg = timedOut ? `请求超时（${timeoutMs}ms）` : String(err?.message ?? '网络异常')
+    const safeMsg = clampText(scrubSecrets(rawMsg, secrets), 200)
+    const error = `连通测试失败：${safeMsg || '网络异常或服务不可达'}`
+    return finish({
+      targetUrl: url,
+      httpStatus: null,
+      error,
+      errorDetail: clampText(scrubSecrets(rawMsg, secrets), PROBE_DETAIL_MAX),
+    })
+  } finally {
+    clearTimeout(timer)
   }
 }
 
@@ -440,16 +726,6 @@ function parseNumberField(value: unknown, label: string): number {
   const n = typeof value === 'number' ? value : Number(asText(value))
   if (!Number.isFinite(n)) throw new Error(`${label}必须为有效数字`)
   return n
-}
-
-function scrubSecrets(message: string, secrets: string[]): string {
-  let out = message
-  for (const s of secrets) {
-    if (s && s.length > 0) out = out.split(s).join('***')
-  }
-  // 清理可能出现在异常信息里的 URL 查询串/地址
-  out = out.replace(/https?:\/\/[^\s"']+/gi, '[链接已隐藏]')
-  return out.slice(0, 200)
 }
 
 function localDateCompact(nowMs: number): string {
@@ -553,10 +829,19 @@ export function registerSystemRoutes(router: Router, _appCtx: AppContext): void 
       if (next.embed_same_as_chat === undefined || next.embed_same_as_chat === null) {
         next.embed_same_as_chat = 1
       }
+      if (next.rerank_enabled === undefined || next.rerank_enabled === null) {
+        next.rerank_enabled = 0
+      }
+      if (next.rerank_same_as_embed === undefined || next.rerank_same_as_embed === null) {
+        next.rerank_same_as_embed = 1
+      }
+      if (!asText(next.rerank_model)) next.rerank_model = DEFAULT_RERANK_MODEL
+      next.rerank_top_n = clampRerankTopN(next.rerank_top_n)
       next.chat_base_url = normalizeBaseUrlText(next.chat_base_url)
       next.base_url = normalizeBaseUrlText(next.base_url)
       next.vision_base_url = normalizeBaseUrlText(next.vision_base_url)
       next.embed_base_url = normalizeBaseUrlText(next.embed_base_url)
+      next.rerank_base_url = normalizeBaseUrlText(next.rerank_base_url)
 
       const changed: string[] = []
       const mark = (name: string): void => {
@@ -566,6 +851,7 @@ export function registerSystemRoutes(router: Router, _appCtx: AppContext): void 
       let chatApiKeyChanged = false
       let visionApiKeyChanged = false
       let embedApiKeyChanged = false
+      let rerankApiKeyChanged = false
       let webhookChanged = false
 
       // 接口地址（旧 base_url 与 chat_base_url 同步；视觉/向量可留空由共用校验兜底）
@@ -593,12 +879,17 @@ export function registerSystemRoutes(router: Router, _appCtx: AppContext): void 
         next.embed_base_url = normalizeBaseUrlText(body.embed_base_url ?? body.embedBaseUrl)
         mark('embed_base_url')
       }
+      if (hasOwn(body, 'rerank_base_url') || hasOwn(body, 'rerankBaseUrl')) {
+        next.rerank_base_url = normalizeBaseUrlText(body.rerank_base_url ?? body.rerankBaseUrl)
+        mark('rerank_base_url')
+      }
 
       // 模型名称
       const modelFields: Array<[string, string[], string]> = [
         ['chat_model', ['chat_model', 'chatModel'], '对话模型'],
         ['vision_model', ['vision_model', 'visionModel'], '视觉模型'],
         ['embed_model', ['embed_model', 'embedModel'], '向量模型'],
+        ['rerank_model', ['rerank_model', 'rerankModel'], '检索精排模型'],
       ]
       for (const [field, keys, label] of modelFields) {
         const hit = keys.find((k) => hasOwn(body, k))
@@ -630,8 +921,32 @@ export function registerSystemRoutes(router: Router, _appCtx: AppContext): void 
         )
         mark('embed_same_as_chat')
       }
+      const rerankEnabledHit = ['rerank_enabled', 'rerankEnabled'].find((k) => hasOwn(body, k))
+      if (rerankEnabledHit !== undefined) {
+        next.rerank_enabled = parseBoolFlag(body[rerankEnabledHit], '是否启用检索精排模型')
+        mark('rerank_enabled')
+      }
+      const rerankSameHit = ['rerank_same_as_embed', 'rerankSameAsEmbed'].find((k) =>
+        hasOwn(body, k),
+      )
+      if (rerankSameHit !== undefined) {
+        next.rerank_same_as_embed = parseBoolFlag(
+          body[rerankSameHit],
+          '精排模型是否共用向量配置',
+        )
+        mark('rerank_same_as_embed')
+      }
+      if (hasOwn(body, 'rerank_top_n') || hasOwn(body, 'rerankTopN')) {
+        const v = parseNumberField(body.rerank_top_n ?? body.rerankTopN, '精排返回条数')
+        if (!Number.isInteger(v)) throw new Error('精排返回条数必须为整数')
+        if (v < RERANK_TOP_N_MIN || v > RERANK_TOP_N_MAX) {
+          throw new Error(`精排返回条数应在 ${RERANK_TOP_N_MIN} 到 ${RERANK_TOP_N_MAX} 之间`)
+        }
+        next.rerank_top_n = v
+        mark('rerank_top_n')
+      }
 
-      // 密钥：仅非空字符串时加密写入；空或未提供保持原值
+      // 密钥：仅真实新值才加密写入；空或脱敏占位符保持原值
       const applySecret = (
         encField: string,
         legacyField: string | null,
@@ -644,6 +959,9 @@ export function registerSystemRoutes(router: Router, _appCtx: AppContext): void 
           if (typeof raw !== 'string') continue
           const plain = raw.trim()
           if (!plain) continue
+          // 脱敏占位符（sk-****xxxx / ****）视为「不修改」，避免覆盖真实密钥
+          const savedPlain = decryptStoredSecret(next[encField], key) ?? ''
+          if (looksMaskedSecretInput(plain, savedPlain)) continue
           const enc = encryptSecret(plain, key)
           next[encField] = enc
           if (legacyField) next[legacyField] = enc
@@ -686,6 +1004,16 @@ export function registerSystemRoutes(router: Router, _appCtx: AppContext): void 
         )
       ) {
         embedApiKeyChanged = true
+      }
+      if (
+        applySecret(
+          'rerank_api_key_enc',
+          null,
+          ['rerank_api_key', 'rerankApiKey'],
+          'rerank_api_key',
+        )
+      ) {
+        rerankApiKeyChanged = true
       }
 
       if (hasOwn(body, 'similarity_threshold') || hasOwn(body, 'similarityThreshold')) {
@@ -745,9 +1073,12 @@ export function registerSystemRoutes(router: Router, _appCtx: AppContext): void 
 
       const rawWebhook = body?.webhook_url ?? body?.webhookUrl
       if (typeof rawWebhook === 'string' && rawWebhook.trim().length > 0) {
-        next.webhook_url_enc = encryptSecret(rawWebhook.trim(), key)
-        webhookChanged = true
-        mark('webhook_url')
+        const savedWebhookPlain = decryptStoredSecret(next.webhook_url_enc, key) ?? ''
+        if (!looksMaskedSecretInput(rawWebhook, savedWebhookPlain)) {
+          next.webhook_url_enc = encryptSecret(rawWebhook.trim(), key)
+          webhookChanged = true
+          mark('webhook_url')
+        }
       }
 
       // 取消共用后必须已具备独立接口地址与密钥
@@ -767,6 +1098,14 @@ export function registerSystemRoutes(router: Router, _appCtx: AppContext): void 
           throw new Error('已取消共用，请填写向量模型接口地址与密钥')
         }
       }
+      if (Number(next.rerank_enabled) === 1 && Number(next.rerank_same_as_embed) !== 1) {
+        if (
+          !normalizeBaseUrlText(next.rerank_base_url) ||
+          !String(next.rerank_api_key_enc ?? '').trim()
+        ) {
+          throw new Error('已启用独立精排配置，请填写精排模型接口地址与密钥')
+        }
+      }
 
       // 同步旧列与最终端点
       next.chat_base_url =
@@ -784,6 +1123,8 @@ export function registerSystemRoutes(router: Router, _appCtx: AppContext): void 
              chat_base_url = ?, chat_api_key_enc = ?, vision_same_as_chat = ?,
              vision_base_url = ?, vision_api_key_enc = ?,
              embed_same_as_chat = ?, embed_base_url = ?, embed_api_key_enc = ?,
+             rerank_enabled = ?, rerank_same_as_embed = ?, rerank_base_url = ?,
+             rerank_api_key_enc = ?, rerank_model = ?, rerank_top_n = ?,
              similarity_threshold = ?, max_ocr_pages_per_file = ?, daily_ocr_page_budget = ?,
              ar_aging_alert_days = ?, scan_interval_min = ?, webhook_type = ?,
              webhook_url_enc = ?, remind_hour = ?, updated_at = ?
@@ -803,6 +1144,12 @@ export function registerSystemRoutes(router: Router, _appCtx: AppContext): void 
           Number(next.embed_same_as_chat) === 1 ? 1 : 0,
           next.embed_base_url,
           next.embed_api_key_enc,
+          Number(next.rerank_enabled) === 1 ? 1 : 0,
+          Number(next.rerank_same_as_embed) === 1 ? 1 : 0,
+          normalizeBaseUrlText(next.rerank_base_url),
+          String(next.rerank_api_key_enc ?? ''),
+          asText(next.rerank_model) || DEFAULT_RERANK_MODEL,
+          clampRerankTopN(next.rerank_top_n),
           next.similarity_threshold,
           next.max_ocr_pages_per_file,
           next.daily_ocr_page_budget,
@@ -828,6 +1175,7 @@ export function registerSystemRoutes(router: Router, _appCtx: AppContext): void 
             chat_api_key_changed: chatApiKeyChanged,
             vision_api_key_changed: visionApiKeyChanged,
             embed_api_key_changed: embedApiKeyChanged,
+            rerank_api_key_changed: rerankApiKeyChanged,
             webhook_url_changed: webhookChanged,
           },
         },
@@ -844,16 +1192,20 @@ export function registerSystemRoutes(router: Router, _appCtx: AppContext): void 
     requireAdmin(ctx)
     const body: any = (await ctx.readJson()) ?? {}
     const type = asText(body?.type) || 'chat'
-    if (!['chat', 'vision', 'embed', 'webhook'].includes(type)) {
-      throw ctx.fail(400, '测试类型仅支持 chat、vision、embed、webhook')
+    if (!['chat', 'vision', 'embed', 'rerank', 'webhook'].includes(type)) {
+      throw ctx.fail(400, '测试类型仅支持 chat、vision、embed、rerank、webhook')
     }
     const row = loadSettings(ctx)
     const key = secretKeyOf(ctx)
     const fetchImpl = ctx.fetchImpl ?? globalThis.fetch
     const endpoints = resolveProbeEndpoints(ctx, row, body)
-    const overrideKey =
+    const rawOverrideKey =
       typeof (body?.api_key ?? body?.apiKey) === 'string'
         ? String(body?.api_key ?? body?.apiKey).trim()
+        : ''
+    const overrideKey =
+      rawOverrideKey && !looksMaskedSecretInput(rawOverrideKey, endpoints.chat.apiKey)
+        ? rawOverrideKey
         : ''
     const secrets = collectProbeSecrets(endpoints, row, body)
     const saveWebhook = decryptStoredSecret(row.webhook_url_enc, key) ?? ''
@@ -897,7 +1249,14 @@ export function registerSystemRoutes(router: Router, _appCtx: AppContext): void 
         return
       }
 
-      const baseEndpoint = type === 'vision' ? endpoints.vision : type === 'embed' ? endpoints.embed : endpoints.chat
+      const baseEndpoint =
+        type === 'vision'
+          ? endpoints.vision
+          : type === 'embed'
+            ? endpoints.embed
+            : type === 'rerank'
+              ? endpoints.rerank
+              : endpoints.chat
       const endpoint =
         overrideKey && type !== 'chat'
           ? { ...baseEndpoint, apiKey: overrideKey }
@@ -918,10 +1277,18 @@ export function registerSystemRoutes(router: Router, _appCtx: AppContext): void 
       let url: string
       let payload: Record<string, unknown>
       if (type === 'embed') {
-        url = `${base}/embeddings`
+        url = buildModelUrl(base, 'embed')
         payload = { model: endpoint.model, input: 'ping' }
+      } else if (type === 'rerank') {
+        url = buildModelUrl(base, 'rerank')
+        payload = {
+          model: endpoint.model,
+          query: 'ping',
+          documents: ['ping'],
+          top_n: endpoint.topN ?? 2,
+        }
       } else {
-        url = `${base}/chat/completions`
+        url = buildModelUrl(base, 'chat')
         payload = {
           model: endpoint.model,
           messages: [{ role: 'user', content: 'ping' }],
@@ -936,7 +1303,14 @@ export function registerSystemRoutes(router: Router, _appCtx: AppContext): void 
       })
       const status = Number((resp as any)?.status ?? 0)
       const ok = Boolean((resp as any)?.ok) || (status >= 200 && status < 400)
-      const label = type === 'chat' ? '对话模型' : type === 'vision' ? '视觉模型' : '向量模型'
+      const label =
+        type === 'chat'
+          ? '对话模型'
+          : type === 'vision'
+            ? '视觉模型'
+            : type === 'rerank'
+              ? '检索精排模型'
+              : '向量模型'
       ctx.ok(
         makeResult(
           ok,
@@ -945,7 +1319,10 @@ export function registerSystemRoutes(router: Router, _appCtx: AppContext): void 
         ),
       )
     } catch (err: any) {
-      const safe = scrubSecrets(String(err?.message ?? '网络异常'), secrets)
+      const safe = clampText(
+        scrubSecrets(String(err?.message ?? '网络异常'), secrets, true),
+        200,
+      )
       ctx.ok(makeResult(false, `连通测试失败：${safe || '网络异常或服务不可达'}`))
     }
   })
@@ -954,22 +1331,26 @@ export function registerSystemRoutes(router: Router, _appCtx: AppContext): void 
     requireAdmin(ctx)
     const rawBody = await ctx.readJson()
     const body: any = rawBody && typeof rawBody === 'object' ? rawBody : {}
-    let targets: Array<'chat' | 'vision' | 'embed'>
+    const row = loadSettings(ctx)
+    const rerankEnabled = flagOrDefaultOff((row as any).rerank_enabled)
+    const defaultTargets: ProbeTarget[] = rerankEnabled
+      ? [...AI_TEST_TARGETS, 'rerank']
+      : [...AI_TEST_TARGETS]
+    let targets: ProbeTarget[]
     if (body.targets !== undefined) {
       if (!Array.isArray(body.targets)) throw ctx.fail(400, '测试目标格式不正确')
       const list = body.targets.map((t: unknown) => asText(t)).filter(Boolean)
       for (const t of list) {
-        if (!AI_TEST_TARGETS.includes(t as any)) {
-          throw ctx.fail(400, '测试目标仅支持 chat、vision、embed')
+        if (!AI_TEST_ALL_TARGETS.includes(t as ProbeTarget)) {
+          throw ctx.fail(400, '测试目标仅支持 chat、vision、embed、rerank')
         }
       }
-      const uniq = Array.from(new Set(list)) as Array<'chat' | 'vision' | 'embed'>
-      targets = uniq.length > 0 ? uniq : [...AI_TEST_TARGETS]
+      const uniq = Array.from(new Set(list)) as ProbeTarget[]
+      targets = uniq.length > 0 ? uniq : defaultTargets
     } else {
-      targets = [...AI_TEST_TARGETS]
+      targets = defaultTargets
     }
 
-    const row = loadSettings(ctx)
     let endpoints: ResolvedEndpoints
     try {
       endpoints = resolveProbeEndpoints(ctx, row, body)
@@ -980,9 +1361,7 @@ export function registerSystemRoutes(router: Router, _appCtx: AppContext): void 
     const secrets = collectProbeSecrets(endpoints, row, body)
     const data: Record<string, unknown> = {}
     for (const target of targets) {
-      const endpoint =
-        target === 'chat' ? endpoints.chat : target === 'vision' ? endpoints.vision : endpoints.embed
-      data[target] = await probeAiEndpoint(target, endpoint, fetchImpl, secrets)
+      data[target] = await probeAiEndpoint(target, endpoints[target], fetchImpl, secrets)
     }
     ctx.ok(data)
   })

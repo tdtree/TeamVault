@@ -304,6 +304,12 @@ export interface AppSettingsRow {
   embed_same_as_chat: number
   embed_base_url: string
   embed_api_key_enc: string
+  rerank_enabled: number
+  rerank_same_as_embed: number
+  rerank_base_url: string
+  rerank_api_key_enc: string
+  rerank_model: string
+  rerank_top_n: number
   similarity_threshold: number
   max_ocr_pages_per_file: number
   daily_ocr_page_budget: number

@@ -494,3 +494,127 @@ describe('ui-syntax · HTTP 服务集成', () => {
     }
   })
 })
+
+describe('ui-syntax · 模型宽输入 / 检索精排模型（可选）/ 连通诊断', () => {
+  const scripts = extractInlineScripts(HTML)
+  const allJs = scripts.join('\n')
+
+  it('宽输入样式存在：width:100%、min-width:360px、font-family 含 monospace，且模型输入框使用宽样式 class', () => {
+    expect(HTML).toMatch(/width:\s*100%/)
+    expect(HTML).toMatch(/min-width:\s*360px/)
+    expect(HTML).toMatch(/font-family\s*:[^;}]*monospace/i)
+    const wideRule = /\.tv-model-input-wide[^{]*\{([^}]*)\}/.exec(HTML)
+    expect(wideRule, '缺少模型宽输入样式规则').toBeTruthy()
+    const ruleBody = wideRule![1]
+    expect(ruleBody).toMatch(/width:\s*100%/)
+    expect(ruleBody).toMatch(/min-width:\s*360px/)
+    expect(ruleBody).toMatch(/font-family\s*:[^;]*monospace/i)
+
+    // chat / vision / embed 三组输入框统一走宽输入行模板
+    expect(settingsModelsJs).toContain('tv-input tv-model-input-wide')
+    expect(settingsModelsJs).toMatch(/function\s+stModelRowHtml\s*\(/)
+    for (const id of [
+      'stChatBaseUrl',
+      'stChatModel',
+      'stChatKey',
+      'stVisionBaseUrl',
+      'stVisionModel',
+      'stVisionKey',
+      'stEmbedBaseUrl',
+      'stEmbedModel',
+      'stEmbedKey',
+    ]) {
+      expect(
+        new RegExp(`stModelRowHtml\\([^\\n]*'${id}'`).test(settingsModelsJs),
+        `${id} 应使用宽输入行模板`,
+      ).toBe(true)
+    }
+    // 精排输入框（接口地址 / API Key / 模型名称）同样使用宽样式 class
+    for (const id of ['stRerankBaseUrl', 'stRerankModel', 'stRerankKey']) {
+      expect(
+        new RegExp(`class="tv-input tv-model-input-wide" id="${id}"`).test(settingsModelsJs),
+        `${id} 应使用 tv-model-input-wide`,
+      ).toBe(true)
+    }
+  })
+
+  it('精排界面文案、字段名与单独测试请求齐备，精排用语一律中文', () => {
+    for (const kw of [
+      '检索精排模型（可选）',
+      '测试精排连通',
+      '与向量检索模型共用地址与密钥',
+      '启用精排',
+      '精排结果数',
+    ]) {
+      expect(allJs, `缺少精排文案：${kw}`).toContain(kw)
+    }
+    for (const field of [
+      'rerank_enabled',
+      'rerank_same_as_embed',
+      'rerank_base_url',
+      'rerank_model',
+      'rerank_top_n',
+    ]) {
+      expect(allJs, `缺少精排字段：${field}`).toContain(field)
+    }
+    expect(allJs).toContain('/api/settings/test-ai')
+    expect(allJs).toMatch(/stRunTestTargets\(\s*\[\s*['"]rerank['"]\s*\]/)
+    expect(allJs).toContain('ST_TARGET_NAMES')
+    expect(allJs).toContain('检索精排模型')
+  })
+
+  it('连通诊断展示处理 latencyMs / targetUrl / httpStatus / keySource / errorDetail / dim 字段并带中文标签', () => {
+    for (const field of ['latencyMs', 'targetUrl', 'httpStatus', 'keySource', 'errorDetail', 'dim']) {
+      expect(allJs, `诊断渲染缺少字段处理：${field}`).toContain(field)
+    }
+    for (const label of [
+      '耗时',
+      '请求地址',
+      '响应状态',
+      '密钥来源',
+      '向量维度',
+      '错误详情',
+      '连通成功',
+      '连通失败',
+    ]) {
+      expect(allJs, `诊断卡片缺少中文标签：${label}`).toContain(label)
+    }
+    // 密钥来源用中文展示而非裸英文
+    for (const sourceLabel of ['已保存配置', '复用对话模型', '复用向量模型', '未配置']) {
+      expect(allJs, `缺少密钥来源中文文案：${sourceLabel}`).toContain(sourceLabel)
+    }
+  })
+
+  it('可见文本不出现禁用黑话（含裸 Rerank / Embedding / Vector / RRF / FTS5）', () => {
+    const visible = stripNonVisible(HTML)
+    const banned = [
+      'FTS5',
+      'Vector',
+      'RRF',
+      'Embedding',
+      'Rerank',
+      'kb_only',
+      'ledger_inbox',
+      'pages_needing_ocr',
+      'ocr_capped',
+      'invoiced_unpaid',
+      'RBAC',
+      'Pre-filtering',
+      'Blob',
+      'Archive Virtual Path',
+    ]
+    for (const term of banned) {
+      const re = new RegExp(`\\b${term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i')
+      expect(re.test(visible), `可见文本不应出现黑话：${term}`).toBe(false)
+    }
+    // 可见中文文案使用「检索精排模型（可选）」「精排」表述
+    expect(allJs).not.toMatch(/['"][^'"]*裸\s*Rerank[^'"]*['"]/i)
+    for (const [name, code] of [
+      ['views/settings-models.ts', settingsModelsJs],
+    ] as Array<[string, string]>) {
+      expect(() => new vm.Script(code), `${name} 语法错误`).not.toThrow()
+      expect(code, `${name} 不应含 import/export`).not.toMatch(/(^|[\n;])\s*(import|export)\s/m)
+      expect(code, `${name} 不应含外链`).not.toMatch(/https?:\/\//i)
+    }
+  })
+})
