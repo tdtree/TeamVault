@@ -3,9 +3,11 @@ import { decryptSecret, isEncryptedSecret } from '../auth/crypto.js'
 import type { Db } from '../ledger/db.js'
 import {
   loadModelConfigV2,
+  MAX_FALLBACK_MODELS,
   type RuntimeModelConfigV2,
   type RuntimeProviderEntry,
 } from './model-config.js'
+import { fetchWithOptionalProxy, maskUrlSecrets, resolveEffectiveProxy } from './proxy-fetch.js'
 
 // ==================== 对外类型（跨 agent 契约） ====================
 
@@ -102,10 +104,66 @@ export class LlmFallbackError extends Error {
 export interface CreateLlmClientOptions {
   fetchImpl?: typeof fetch
   timeoutMs?: number
+  totalTimeoutMs?: number
   now?: () => number
   db?: Db
   secretKey?: Buffer | null
   modelConfigV2?: RuntimeModelConfigV2
+}
+
+/** 展开主模型 + 最多 MAX_FALLBACK_MODELS 个去重 fallbackModels。 */
+export function expandProviderModels(provider: {
+  model?: string
+  fallbackModels?: string[]
+}): string[] {
+  const out: string[] = []
+  const push = (raw: unknown): void => {
+    const m = String(raw ?? '').trim()
+    if (!m || out.includes(m)) return
+    if (out.length >= MAX_FALLBACK_MODELS + 1) return
+    out.push(m)
+  }
+  push(provider?.model)
+  if (Array.isArray(provider?.fallbackModels)) {
+    for (const fm of provider.fallbackModels) {
+      if (out.length >= MAX_FALLBACK_MODELS + 1) break
+      push(fm)
+    }
+  }
+  return out
+}
+
+export interface FailureDescription {
+  retryable: boolean
+  channelAuthFailure: boolean
+}
+
+/** 与 OMC c8d21fc 对齐的错误分类。 */
+export function describeFailure(httpStatus: number | null, bodyText: string): FailureDescription {
+  const status = typeof httpStatus === 'number' && Number.isFinite(httpStatus) ? httpStatus : null
+  const text = String(bodyText ?? '').toLowerCase()
+  const authKey =
+    /invalid[_\s-]?api[_\s-]?key|api[_\s-]?key[^\n]{0,24}(?:invalid|incorrect)/i.test(text)
+  if (status === 401 || authKey) return { retryable: false, channelAuthFailure: true }
+  if (status === 404 || status === 408 || status === 429 || (status !== null && status >= 500 && status <= 599)) {
+    return { retryable: true, channelAuthFailure: false }
+  }
+  const mentionsModel = /\bmodel\b|invalid_model/.test(text)
+  if (
+    (status === 400 || status === 422) &&
+    mentionsModel &&
+    /(not found|does not exist|unknown|deprecated|invalid_model|unsupported)/.test(text)
+  ) {
+    return { retryable: true, channelAuthFailure: false }
+  }
+  if (
+    status === 403 &&
+    mentionsModel &&
+    /(permission|access denied|forbidden|not allowed|no access)/.test(text)
+  ) {
+    return { retryable: true, channelAuthFailure: false }
+  }
+  return { retryable: false, channelAuthFailure: false }
 }
 
 // ==================== 默认值 ====================
@@ -501,12 +559,20 @@ interface ImageMessagePart {
 type AnyMessage = { role: string; content: string | ImageMessagePart[] }
 
 export function createLlmClient(config: LlmConfig, opts: CreateLlmClientOptions = {}): LlmClient {
-  const fetchImpl: typeof fetch = opts.fetchImpl ?? globalThis.fetch.bind(globalThis)
+  const customFetchImpl = opts.fetchImpl
+  const fetchImpl: typeof fetch = customFetchImpl ?? globalThis.fetch.bind(globalThis)
   // 显式传入的正数 timeoutMs 作为统一覆盖；否则按端点类型使用默认超时
   const overrideTimeoutMs =
     typeof opts.timeoutMs === 'number' && Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0
       ? opts.timeoutMs
       : null
+  const totalTimeoutMsRaw = opts.totalTimeoutMs ?? (config as any)?.totalTimeoutMs
+  const totalTimeoutMs =
+    typeof totalTimeoutMsRaw === 'number' && Number.isFinite(totalTimeoutMsRaw) && totalTimeoutMsRaw > 0
+      ? totalTimeoutMsRaw
+      : null
+  const nowFn = typeof opts.now === 'function' ? opts.now : () => Date.now()
+  let runDeadlineAt: number | null = null
 
   type EndpointKind = 'chat' | 'vision' | 'embed' | 'rerank'
 
@@ -573,7 +639,13 @@ export function createLlmClient(config: LlmConfig, opts: CreateLlmClientOptions 
   // ==================== V2 多提供商：精确 endpointUrl + 顺序回退 ====================
   type V2AttemptResult<T> =
     | { ok: true; value: T }
-    | { ok: false; httpStatus: number | null; errorDetail: string; retryable: boolean }
+    | {
+        ok: false
+        httpStatus: number | null
+        errorDetail: string
+        retryable: boolean
+        channelAuthFailure?: boolean
+      }
 
   const v2Config: RuntimeModelConfigV2 | null = (() => {
     if (opts.modelConfigV2) return opts.modelConfigV2
@@ -612,28 +684,26 @@ export function createLlmClient(config: LlmConfig, opts: CreateLlmClientOptions 
   }
 
   function v2ModelsFor(provider: RuntimeProviderEntry): string[] {
-    const out: string[] = []
-    const push = (raw: unknown): void => {
-      const m = String(raw ?? '').trim()
-      if (m && !out.includes(m)) out.push(m)
-    }
-    push(provider.model)
-    if (Array.isArray(provider.fallbackModels)) {
-      for (const fm of provider.fallbackModels) push(fm)
-    }
-    return out
+    return expandProviderModels(provider)
   }
 
   function v2TimeoutFor(
     provider: RuntimeProviderEntry,
     kind: 'chat' | 'vision' | 'embed',
   ): number {
-    if (overrideTimeoutMs !== null) return overrideTimeoutMs
-    const pTimeout = Number((provider as any).timeoutMs)
-    if (Number.isFinite(pTimeout) && pTimeout > 0) return pTimeout
-    if (kind === 'embed') return EMBED_TIMEOUT_MS
-    if (kind === 'vision') return VISION_TIMEOUT_MS
-    return CHAT_TIMEOUT_MS
+    let base = overrideTimeoutMs
+    if (base === null) {
+      const pTimeout = Number((provider as any).timeoutMs)
+      if (Number.isFinite(pTimeout) && pTimeout > 0) base = pTimeout
+      else if (kind === 'embed') base = EMBED_TIMEOUT_MS
+      else if (kind === 'vision') base = VISION_TIMEOUT_MS
+      else base = CHAT_TIMEOUT_MS
+    }
+    if (runDeadlineAt !== null) {
+      const remaining = runDeadlineAt - nowFn()
+      base = Math.min(base, Math.max(1, Math.floor(remaining)))
+    }
+    return base
   }
 
   async function v2Fetch(
@@ -660,12 +730,21 @@ export function createLlmClient(config: LlmConfig, opts: CreateLlmClientOptions 
       headers.Authorization = `Bearer ${key}`
     }
     try {
-      const res: any = await fetchImpl(url, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify(body),
-        signal: t.signal,
-      })
+      const proxyUrl = resolveEffectiveProxy(
+        url,
+        (provider as any).proxyUrl,
+        v2Config?.geminiBypass,
+      )
+      const res: any = await fetchWithOptionalProxy(
+        url,
+        {
+          method: 'POST',
+          headers,
+          body: JSON.stringify(body),
+          signal: t.signal,
+        },
+        { proxyUrl, fetchImpl: customFetchImpl, timeoutMs },
+      )
       const status = statusOf(res)
       return { res, status, ok: isOkResponse(res), timedOut: false, timeoutMs }
     } catch (err: any) {
@@ -685,7 +764,9 @@ export function createLlmClient(config: LlmConfig, opts: CreateLlmClientOptions 
         ok: false,
         timedOut: false,
         timeoutMs,
-        error: `网络请求失败：${scrubKey(String(err?.message ?? err), key)}`,
+        error: maskUrlSecrets(
+          `网络请求失败：${scrubKey(String(err?.message ?? err), key)}`,
+        ),
       }
     } finally {
       t.cleanup()
@@ -744,13 +825,13 @@ export function createLlmClient(config: LlmConfig, opts: CreateLlmClientOptions 
       .replace(/\s+/g, ' ')
       .trim()
       .slice(0, 200)
-    const retryable =
-      status === 408 || status === 429 || (status >= 500 && status <= 599)
+    const failure = describeFailure(httpStatus, String(bodyText ?? ''))
     return {
       ok: false,
       httpStatus,
       errorDetail: `HTTP ${httpStatus ?? '未知'}${snippet ? `：${snippet}` : ''}`.slice(0, 300),
-      retryable,
+      retryable: failure.retryable,
+      channelAuthFailure: failure.channelAuthFailure,
     }
   }
 
@@ -1114,29 +1195,75 @@ export function createLlmClient(config: LlmConfig, opts: CreateLlmClientOptions 
       .map((p) => String(p.apiKey ?? '').trim())
       .filter(Boolean)
     const scrubAll = (text: string): string =>
-      allSecrets.reduce((acc, key) => acc.split(key).join('***'), text)
-    for (const provider of providers) {
-      const models = v2ModelsFor(provider)
-      for (const model of models) {
-        const result = await attemptFn(provider, model)
-        if (result.ok) return result.value
-        const detail = scrubAll(String(result.errorDetail ?? '调用失败')).slice(0, 300)
-        lastDetail = detail
-        attempts.push({
-          name: String(provider.name || provider.id || model),
-          endpointUrl: String(provider.endpointUrl ?? '').trim(),
-          httpStatus: result.httpStatus,
-          errorDetail: detail,
-        })
-        if (!result.retryable) {
-          throw new LlmFallbackError(attempts, `${label}调用失败：${detail}`)
+      allSecrets.reduce(
+        (acc, key) => acc.split(key).join('***'),
+        maskUrlSecrets(String(text ?? '')),
+      )
+    const degradedHint = (detail: string): string =>
+      /DEGRADED function cannot be invoked/i.test(detail)
+        ? `${detail}（NVIDIA 接口降级：DEGRADED function cannot be invoked，请检查模型名或稍后重试）`
+        : detail
+    const startedAt = nowFn()
+    runDeadlineAt = totalTimeoutMs !== null ? startedAt + totalTimeoutMs : null
+    try {
+      for (let pi = 0; pi < providers.length; pi++) {
+        const provider = providers[pi]
+        const models = v2ModelsFor(provider)
+        let skipChannel = false
+        for (const model of models) {
+          if (runDeadlineAt !== null && nowFn() >= runDeadlineAt) {
+            const detail = `总超时预算（${totalTimeoutMs}ms）已用尽`
+            attempts.push({
+              name: String(provider.name || provider.id || model),
+              endpointUrl: maskUrlSecrets(String(provider.endpointUrl ?? '').trim()),
+              httpStatus: null,
+              errorDetail: detail,
+            })
+            throw new LlmFallbackError(
+              attempts,
+              `${label}调用失败（已尝试 ${attempts.length} 次）：${detail}`,
+            )
+          }
+          const result = await attemptFn(provider, model)
+          if (result.ok) return result.value
+          const detail = degradedHint(scrubAll(String(result.errorDetail ?? '调用失败'))).slice(
+            0,
+            360,
+          )
+          lastDetail = detail
+          attempts.push({
+            name: String(provider.name || provider.id || model),
+            endpointUrl: maskUrlSecrets(String(provider.endpointUrl ?? '').trim()),
+            httpStatus: result.httpStatus,
+            errorDetail: detail,
+          })
+          if (result.channelAuthFailure) {
+            // 401 / invalid api key：跳过同通道剩余 fallbackModels，直接跳到下一个独立备用通道
+            if (pi >= providers.length - 1) {
+              throw new LlmFallbackError(attempts, `${label}调用失败：${detail}`)
+            }
+            skipChannel = true
+            break
+          }
+          if (!result.retryable) {
+            throw new LlmFallbackError(attempts, `${label}调用失败：${detail}`)
+          }
+          if (runDeadlineAt !== null && nowFn() >= runDeadlineAt) {
+            throw new LlmFallbackError(
+              attempts,
+              `${label}调用失败（已尝试 ${attempts.length} 次）：总超时预算（${totalTimeoutMs}ms）已用尽（${detail}）`,
+            )
+          }
         }
+        if (skipChannel) continue
       }
+      throw new LlmFallbackError(
+        attempts,
+        `${label}调用失败（已尝试 ${attempts.length} 次）${lastDetail ? `：${lastDetail}` : ''}`,
+      )
+    } finally {
+      runDeadlineAt = null
     }
-    throw new LlmFallbackError(
-      attempts,
-      `${label}调用失败（已尝试 ${attempts.length} 次）${lastDetail ? `：${lastDetail}` : ''}`,
-    )
   }
 
   async function v2DoChat(

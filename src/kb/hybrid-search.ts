@@ -3,7 +3,7 @@ import type Database from 'better-sqlite3'
 import { endianness } from 'node:os'
 import { loadRerankConfig } from '../ai/llm-client.js'
 import { LruCache } from '../perf/lru-cache.js'
-import { cachedStatement, searchFts } from './db.js'
+import { bumpKbVectorEpoch, cachedStatement, getKbVectorEpoch, searchFts } from './db.js'
 import { callRerank } from './rerank.js'
 import { dotProduct, toFloat32Normalized } from './vector.js'
 
@@ -19,6 +19,8 @@ export interface HybridSearchOptions {
   expandWindow?: boolean
   maxExpandedChars?: number
   queryVector?: number[] | Float32Array
+  /** 是否包含历史版本文档（默认仅 is_latest = 1） */
+  includeHistorical?: boolean
   /** 维度混存 / 查询维度不一致时的提示回调（如「需重建索引」） */
   onNotice?: (message: string) => void
 }
@@ -109,6 +111,8 @@ const vectorCache = new LruCache<string, CachedVector[]>(24, VECTOR_CACHE_TTL_MS
 
 export function clearHybridVectorCache(): void {
   vectorCache.clear()
+  // 兼容重建索引路径：同时推进全局纪元，确保旧 key 不再命中
+  bumpKbVectorEpoch()
 }
 
 function normalizeSpaceIds(ids: number[] | undefined): number[] {
@@ -141,14 +145,10 @@ function blobToFloat32(blob: Uint8Array, embedDim: number): Float32Array {
   return out
 }
 
-function getTotalChanges(db: Db): number {
-  const row = cachedStatement(db, `SELECT total_changes() AS c`).get() as { c: number } | undefined
-  return Number(row?.c ?? 0)
-}
-
-function loadSpaceVectors(db: Db, spaceIds: number[]): CachedVector[] {
-  const version = getTotalChanges(db)
-  const cacheKey = `${version}:${spaceIds.join(',')}`
+function loadSpaceVectors(db: Db, spaceIds: number[], includeHistorical: boolean): CachedVector[] {
+  // 写操作纪元（而非 total_changes）作缓存 key：任何 KB 写入/空间变动即失效
+  const version = getKbVectorEpoch(db)
+  const cacheKey = `${version}:${includeHistorical ? 1 : 0}:${spaceIds.join(',')}`
   const cached = vectorCache.get(cacheKey)
   if (cached) {
     // 命中后刷新为新的 15 分钟闲置（滑动过期）
@@ -156,11 +156,13 @@ function loadSpaceVectors(db: Db, spaceIds: number[]): CachedVector[] {
     return cached
   }
 
-  const sql = `SELECT id AS chunk_id, space_id, embedding, embed_dim
-               FROM kb_chunks
-               WHERE space_id IN (${spaceIds.map(() => '?').join(', ')})
-                 AND embedding IS NOT NULL
-                 AND embed_dim > 0`
+  const latestSql = includeHistorical ? '' : ' AND d.is_latest = 1'
+  const sql = `SELECT c.id AS chunk_id, c.space_id, c.embedding, c.embed_dim
+               FROM kb_chunks c
+               JOIN kb_documents d ON d.id = c.doc_id
+               WHERE c.space_id IN (${spaceIds.map(() => '?').join(', ')})
+                 AND c.embedding IS NOT NULL
+                 AND c.embed_dim > 0${latestSql}`
   const rows = cachedStatement(db, sql).all(...spaceIds) as Array<{
     chunk_id: number
     space_id: number
@@ -260,9 +262,10 @@ function collectCandidates(
   const ftsLimit = clampInt(opts?.ftsLimit, DEFAULT_FTS_LIMIT, 1, 200)
   const vectorLimit = clampInt(opts?.vectorLimit, DEFAULT_VECTOR_LIMIT, 1, 200)
   const rrfK = clampInt(opts?.rrfK, DEFAULT_RRF_K, 1, 10000)
+  const includeHistorical = opts?.includeHistorical === true
 
   // 1) FTS5 召回（SQL 内已前置 space_id IN 过滤）
-  const ftsHits = query ? searchFts(db, query, spaceIds, ftsLimit) : []
+  const ftsHits = query ? searchFts(db, query, spaceIds, ftsLimit, includeHistorical) : []
 
   // 2) 向量召回（内存点积，按空间缓存 embeddings）
   let vecHits: Array<{ chunk_id: number; score: number }> = []
@@ -285,7 +288,7 @@ function collectCandidates(
           console.warn(`[检索] ${dimCheck.message}`)
         }
       } else {
-        const vectors = loadSpaceVectors(db, spaceIds)
+        const vectors = loadSpaceVectors(db, spaceIds, includeHistorical)
         vecHits = vectorRecall(queryVec, vectors, vectorLimit)
       }
     }
@@ -328,12 +331,13 @@ function collectCandidates(
   if (rankedIds.length === 0) return []
 
   // 4) 批量取命中块 + 文档元信息（再次带空间过滤兜底）
+  const latestSql = includeHistorical ? '' : ' AND d.is_latest = 1'
   const metaSql = `SELECT c.id AS chunk_id, c.doc_id, c.space_id, c.chunk_index, c.heading_path,
                           c.page_hint, c.content, d.source_path, d.file_mtime_date
                    FROM kb_chunks c
                    JOIN kb_documents d ON d.id = c.doc_id
                    WHERE c.id IN (${rankedIds.map(() => '?').join(', ')})
-                     AND c.space_id IN (${spaceIds.map(() => '?').join(', ')})`
+                     AND c.space_id IN (${spaceIds.map(() => '?').join(', ')})${latestSql}`
   const metaRows = cachedStatement(db, metaSql).all(...rankedIds, ...spaceIds) as ChunkMetaRow[]
   const metaById = new Map<number, ChunkMetaRow>()
   for (const row of metaRows) metaById.set(Number(row.chunk_id), row)

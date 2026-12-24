@@ -20,7 +20,7 @@ function can(k){var m=me();var p=m.permissions||m;if(p&&p[k]!==undefined)return 
 function isAdmin(){return can('is_admin')}
 
 var stState={users:[],spaces:[],settings:null,feedback:[],audit:[]};
-var ST_FLAGS=[['is_admin','管理员'],['can_view_finance','查看财务台账'],['can_view_all_quotes','查看全部报价'],['can_edit_ledger','审核确认台账'],['can_manage_kb','管理知识资料']];
+var ST_FLAGS=[['is_admin','管理员'],['can_view_all_quotes','查看全部报价'],['can_view_finance','查看财务台账'],['can_edit_ledger','审核确认台账'],['can_manage_kb','管理知识资料']];
 
 var ST_HTML='<div class="tv-card" id="stNotice" hidden style="margin-bottom:10px"><b>仅管理员可查看系统设置</b>'
  +'<p class="tv-muted">成员权限、接口密钥、提醒推送与操作审计仅管理员可见；你可以在下方修改自己的登录密码。</p></div>'
@@ -105,13 +105,13 @@ function stUserModal(user){
     var on=u[f[0]]&&Number(u[f[0]])!==0;
     html+='<label class="tv-row" style="display:inline-flex;gap:4px;align-items:center;margin-right:10px"><input type="checkbox" data-flag="'+f[0]+'"'+(on?' checked':'')+'> '+f[1]+'</label>';
   });
-  html+='</div><div><div class="tv-muted">可访问的资料空间</div>';
+  html+='</div><details class="tv-user-space-borrow"><summary>额外借阅空间（跨部门只读例外）</summary><div class="tv-row" style="margin-top:6px">';
   if(!(stState.spaces||[]).length)html+='<span class="tv-muted">还没有可分配的空间</span>';
   (stState.spaces||[]).forEach(function(s){
     var on=(u.space_ids||[]).map(Number).indexOf(Number(s.id))>=0;
     html+='<label class="tv-row" style="display:inline-flex;gap:4px;align-items:center;margin-right:10px"><input type="checkbox" data-space="'+esc(s.id)+'"'+(on?' checked':'')+'> '+esc(s.name||s.code||('空间 #'+s.id))+'</label>';
   });
-  html+='</div></div><div class="tv-row" style="margin-top:10px"><button type="button" class="tv-btn tv-btn-primary" id="stUserSave">保存成员</button></div>';
+  html+='</div></details></div><div class="tv-row" style="margin-top:10px"><button type="button" class="tv-btn tv-btn-primary" id="stUserSave">保存成员</button></div>';
   var content=TV.modal(isEdit?'编辑成员':'新增成员',html);
   if(!content)return;
   var btn=content.querySelector('#stUserSave');

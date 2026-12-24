@@ -1,10 +1,11 @@
 import { randomBytes } from 'node:crypto'
-import { createReadStream, existsSync, readFileSync, unlinkSync } from 'node:fs'
+import { createReadStream, createWriteStream, existsSync, readFileSync, unlinkSync } from 'node:fs'
 import { mkdir, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { pipeline } from 'node:stream/promises'
 import { fileURLToPath } from 'node:url'
+import { createGzip } from 'node:zlib'
 import { performance } from 'node:perf_hooks'
 import {
   decryptSecret,
@@ -27,9 +28,10 @@ import {
   type RuntimeModelConfigV2,
   type RuntimeProviderEntry,
 } from '../../ai/model-config.js'
+import { fetchWithOptionalProxy, maskUrlSecrets, resolveEffectiveProxy } from '../../ai/proxy-fetch.js'
 import { buildRerankCandidates, resolveRerankRequest } from '../../kb/rerank.js'
 import { writeAuditLog } from '../../ledger/db.js'
-import { listBackups } from '../../ops/backup.js'
+import { backupDirOf, listBackups } from '../../ops/backup.js'
 import type { AppSettingsRow, AuditLogRow, QaFeedbackRow } from '../../ledger/types.js'
 import type { ApiContext, AppContext, Router } from '../http.js'
 
@@ -499,7 +501,7 @@ function scrubSecrets(message: string, secrets: string[], hideUrls = false): str
   }
   out = out.replace(/Bearer\s+[^\s"']+/gi, 'Bearer ***')
   if (hideUrls) out = out.replace(/https?:\/\/[^\s"']+/gi, '[链接已隐藏]')
-  return out
+  return maskUrlSecrets(out)
 }
 
 function safeJsonParse(text: string): any {
@@ -943,6 +945,9 @@ async function probeV2SingleProvider(
     defaultThinkingLevel?: string
     maxOutputTokens?: number
     timeoutMs?: number
+    proxyUrl?: string
+    fallbackModels?: string[]
+    geminiBypass?: { enabled?: boolean; proxyUrl?: string }
   },
   fetchImpl: typeof fetch,
   secrets: string[],
@@ -1014,13 +1019,20 @@ async function probeV2SingleProvider(
     } else if (provider.apiKey) {
       headers.Authorization = `Bearer ${provider.apiKey}`
     }
-    const send = async (reqPayload: Record<string, unknown>): Promise<any> =>
-      fetchImpl(request.url, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify(reqPayload),
-        signal: controller.signal,
-      })
+    const send = async (reqPayload: Record<string, unknown>, model = provider.model): Promise<any> => {
+      const proxyUrl = resolveEffectiveProxy(request.url, provider.proxyUrl, provider.geminiBypass)
+      const bodyPayload = { ...reqPayload, ...(reqPayload.model !== undefined ? { model } : {}) }
+      return await fetchWithOptionalProxy(
+        request.url,
+        {
+          method: 'POST',
+          headers,
+          body: JSON.stringify(bodyPayload),
+          signal: controller.signal,
+        },
+        { proxyUrl, fetchImpl, timeoutMs },
+      )
+    }
     const readResult = async (
       resp: any,
     ): Promise<{ ok: boolean; httpStatus: number | null; body: { text: string; payload: any } }> => {
@@ -1042,6 +1054,25 @@ async function probeV2SingleProvider(
       current = await readResult(
         await send({ model: provider.model, input: ['测试连通'], input_type: 'passage' }),
       )
+    }
+    // 同通道 fallbackModels 回退：仅对 400/403/404/408/422/429/5xx 等可重试错误尝试
+    if (!current.ok && Array.isArray(provider.fallbackModels) && provider.fallbackModels.length > 0) {
+      const ms = Number(current.httpStatus)
+      const retryable =
+        !Number.isFinite(ms) || [400, 403, 404, 408, 422, 429].includes(ms) || ms >= 500
+      if (retryable) {
+        for (const fm of provider.fallbackModels.slice(0, 8)) {
+          const m = asText(fm)
+          if (!m || m === provider.model) continue
+          current = await readResult(await send(payload, m))
+          if (current.ok) break
+          const nextStatus = Number(current.httpStatus)
+          if (nextStatus === 401) break
+          if (Number.isFinite(nextStatus) && ![400, 403, 404, 408, 422, 429].includes(nextStatus) && nextStatus < 500) {
+            break
+          }
+        }
+      }
     }
     const { ok, httpStatus, body } = current
     if (ok) {
@@ -1804,6 +1835,21 @@ export function registerSystemRoutes(router: Router, _appCtx: AppContext): void 
         (s): s is string => typeof s === 'string' && s.length > 0,
       )
       const thinkingRaw = pickVal(['defaultThinkingLevel']) ?? (saved as any)?.defaultThinkingLevel
+      const proxyRaw = pickVal(['proxyUrl', 'proxy_url'])
+      const proxyUrl =
+        typeof proxyRaw === 'string' && proxyRaw.trim()
+          ? proxyRaw.trim()
+          : (saved as any)?.proxyUrl
+      const fallbackRaw = pickVal(['fallbackModels', 'fallback_models'])
+      const fallbackModels = Array.isArray(fallbackRaw)
+        ? fallbackRaw
+        : Array.isArray((saved as any)?.fallbackModels)
+          ? ((saved as any).fallbackModels as string[])
+          : undefined
+      const geminiBypass =
+        body.geminiBypass && typeof body.geminiBypass === 'object'
+          ? body.geminiBypass
+          : (saved as any)?.geminiBypass ?? cfg?.geminiBypass
       const result = await probeV2SingleProvider(
         targetKind,
         {
@@ -1819,6 +1865,9 @@ export function registerSystemRoutes(router: Router, _appCtx: AppContext): void 
             typeof thinkingRaw === 'string' && thinkingRaw.trim() ? thinkingRaw.trim() : undefined,
           maxOutputTokens: numOrSaved(['maxOutputTokens'], saved?.maxOutputTokens),
           timeoutMs: numOrSaved(['timeoutMs'], saved?.timeoutMs),
+          proxyUrl,
+          fallbackModels,
+          geminiBypass,
         },
         fetchImpl,
         secrets,
@@ -2009,11 +2058,13 @@ export function registerSystemRoutes(router: Router, _appCtx: AppContext): void 
     ctx.ok(out)
   })
 
-  // 管理员查看自动热备列表（复用 ops/backup 的 listBackups，仅元信息）
+  // 管理员查看自动热备列表（复用 ops/backup 的 listBackups，仅元信息；同时覆盖 .sqlite 与 .sqlite.gz）
   router.add('GET', '/api/system/backups', async (ctx) => {
     requireAdmin(ctx)
     const backups = listBackups(ctx.dataDir).map((b) => ({
       ...b,
+      compressed: b.name.endsWith('.gz'),
+      contentType: b.name.endsWith('.gz') ? 'application/gzip' : 'application/vnd.sqlite3',
       mtime: Math.round(b.mtimeMs),
     }))
     ctx.ok({ backups })
@@ -2022,11 +2073,43 @@ export function registerSystemRoutes(router: Router, _appCtx: AppContext): void 
   router.add('GET', '/api/system/backup', async (ctx) => {
     const admin = requireAdmin(ctx)
     const now = ctx.nowMs()
-    const tmpRoot = join(tmpdir(), 'teamvault')
-    await mkdir(tmpRoot, { recursive: true })
-    const tmpPath = join(tmpRoot, `teamvault-backup-${process.pid}-${randomBytes(6).toString('hex')}.sqlite`)
+    const requestedName = (ctx.query.get('name') ?? '').trim()
+    const wantGz = ctx.query.get('compress') === '1' || ctx.query.get('gz') === '1'
+    let filePath = ''
+    let tempPath = ''
+    let rawTempPath = ''
     try {
-      await (ctx.db as any).backup(tmpPath)
+      let filename = ''
+      if (requestedName) {
+        if (!/^teamvault-\d{8}\.sqlite(\.gz)?$/.test(requestedName)) {
+          throw ctx.fail(400, '备份文件名不合法')
+        }
+        const candidate = join(backupDirOf(ctx.dataDir), requestedName)
+        if (!existsSync(candidate)) throw ctx.fail(404, '备份文件不存在')
+        filePath = candidate
+        filename = requestedName
+      } else {
+        const tmpRoot = join(tmpdir(), 'teamvault')
+        await mkdir(tmpRoot, { recursive: true })
+        const suffix = wantGz ? '.sqlite.gz' : '.sqlite'
+        tempPath = join(
+          tmpRoot,
+          `teamvault-backup-${process.pid}-${randomBytes(6).toString('hex')}${suffix}`,
+        )
+        if (wantGz) {
+          rawTempPath = `${tempPath}.raw`
+          await (ctx.db as any).backup(rawTempPath)
+          await pipeline(
+            createReadStream(rawTempPath),
+            createGzip({ level: 6 }),
+            createWriteStream(tempPath),
+          )
+        } else {
+          await (ctx.db as any).backup(tempPath)
+        }
+        filePath = tempPath
+        filename = `teamvault-${localDateCompact(now)}${suffix}`
+      }
       writeAuditLog(
         ctx.db,
         {
@@ -2034,30 +2117,37 @@ export function registerSystemRoutes(router: Router, _appCtx: AppContext): void 
           action: 'backup',
           target_type: 'database',
           target_id: 1,
-          summary: '管理员下载 SQLite 热备文件（不含独立密钥文件）',
+          summary: `管理员下载 SQLite 热备文件（${filename}，不含独立密钥文件）`,
         },
         now,
       )
-      const info = await stat(tmpPath)
-      const filename = `teamvault-${localDateCompact(now)}.sqlite`
+      const info = await stat(filePath)
+      const compressed = filename.endsWith('.gz')
       ctx.res.statusCode = 200
-      ctx.res.setHeader('Content-Type', 'application/octet-stream')
+      ctx.res.setHeader(
+        'Content-Type',
+        compressed ? 'application/gzip' : 'application/vnd.sqlite3',
+      )
       ctx.res.setHeader('Content-Length', String(info.size))
       ctx.res.setHeader('Content-Disposition', `attachment; filename="${filename}"`)
       ctx.res.setHeader('Cache-Control', 'no-store')
       try {
-        await pipeline(createReadStream(tmpPath), ctx.res)
+        await pipeline(createReadStream(filePath), ctx.res)
       } catch {
         if (!ctx.res.writableEnded) ctx.res.end()
       }
     } catch (err: any) {
+      if (typeof err?.statusCode === 'number') throw err
       if (!ctx.res.headersSent) throw ctx.fail(500, `备份失败：${String(err?.message ?? err)}`)
       else if (!ctx.res.writableEnded) ctx.res.end()
     } finally {
-      try {
-        unlinkSync(tmpPath)
-      } catch {
-        /* ignore */
+      for (const p of [tempPath, rawTempPath]) {
+        if (!p) continue
+        try {
+          unlinkSync(p)
+        } catch {
+          /* ignore */
+        }
       }
     }
   })

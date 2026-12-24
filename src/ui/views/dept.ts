@@ -6,6 +6,7 @@ import { deptMemoryJs } from './dept-memory.js'
 import { deptFinanceJs } from './dept-finance.js'
 import { deptCertsJs } from './dept-certs.js'
 import { deptDrafterJs } from './dept-drafter.js'
+import { deptOutputsJs } from './dept-outputs.js'
 
 const deptCoreJs = String.raw`
 (function(){
@@ -18,9 +19,9 @@ function fmtMoney(v){var n=Number(v||0);if(!isFinite(n))n=0;return n.toLocaleStr
 var PLUGIN_LABEL={
   contracts:'合同与收款',invoices:'发票与账龄',bank_flows:'银行流水',branch_fees:'分公司管理费',
   quotes:'历史报价',aliases:'客户主体别名',contract_drafter:'合同起草',kb_docs:'知识库文档',nas_spaces:'NAS 空间',
-  doc_templates:'Word 模板库',company_certs:'企业证照',registered_staff:'注册人员',employees:'员工档案',cert_packager:'证照打包'
+  doc_templates:'Word 模板库',company_certs:'企业证照',registered_staff:'注册人员',employees:'员工档案',cert_packager:'证照打包',outputs:'部门成果库'
 };
-var PLUGIN_ICON={contracts:'file',invoices:'receipt',bank_flows:'bank',branch_fees:'briefcase',doc_templates:'file',contract_drafter:'edit',company_certs:'award',registered_staff:'users',employees:'id',cert_packager:'package',kb_docs:'book',nas_spaces:'folder'};
+var PLUGIN_ICON={contracts:'file',invoices:'receipt',bank_flows:'bank',branch_fees:'briefcase',doc_templates:'file',contract_drafter:'edit',company_certs:'award',registered_staff:'users',employees:'id',cert_packager:'package',kb_docs:'book',nas_spaces:'folder',outputs:'layers'};
 var dp={depts:[],dept:null,tab:'',loading:false};
 
 function parseDeptId(){
@@ -76,6 +77,7 @@ function renderPanel(container){
   if(plugin==='branch_fees'&&TV.deptFinance&&TV.deptFinance.branchPanel){TV.deptFinance.branchPanel(panel,dp.dept);return}
   if((plugin==='company_certs'||plugin==='registered_staff'||plugin==='employees'||plugin==='cert_packager')&&TV.deptCerts&&TV.deptCerts.panel){TV.deptCerts.panel(plugin,panel,dp.dept);return}
   if((plugin==='doc_templates'||plugin==='contract_drafter')&&TV.deptDrafter&&TV.deptDrafter.panel){TV.deptDrafter.panel(plugin,panel,dp.dept);return}
+  if(plugin==='outputs'&&TV.deptOutputs&&TV.deptOutputs.panel){TV.deptOutputs.panel(panel,dp.dept);return}
   panel.innerHTML=quickCardHtml(plugin);
   if(plugin==='contracts'||plugin==='invoices')loadContractPreview(panel);
 }
@@ -151,4 +153,4 @@ async function loadDept(root){
 TV.registerView('dept',{render:function(root){return loadDept(root)}});
 })();
 `
-export const deptViewJs = [deptMemoryJs, deptFinanceJs, deptCertsJs, deptDrafterJs, deptCoreJs].join('\n')
+export const deptViewJs = [deptMemoryJs, deptFinanceJs, deptCertsJs, deptDrafterJs, deptOutputsJs, deptCoreJs].join('\n')

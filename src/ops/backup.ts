@@ -1,4 +1,6 @@
 import {
+  createReadStream,
+  createWriteStream,
   existsSync,
   mkdirSync,
   readdirSync,
@@ -7,9 +9,12 @@ import {
   unlinkSync,
 } from 'node:fs'
 import { join } from 'node:path'
+import { createGzip } from 'node:zlib'
+import { pipeline } from 'node:stream/promises'
 import type { Db } from '../ledger/db.js'
 
-const BACKUP_NAME_RE = /^teamvault-\d{8}\.sqlite$/
+// 兼容未压缩（.sqlite）与 gzip 压缩（.sqlite.gz）两种备份文件
+const BACKUP_NAME_RE = /^teamvault-\d{8}\.sqlite(\.gz)?$/
 const DEFAULT_KEEP = 14
 const BACKUP_HOUR = 3
 const DEFAULT_CHECK_INTERVAL_MS = 10 * 60 * 1000
@@ -44,8 +49,9 @@ export function backupDirOf(dataDir: string): string {
   return join(dataDir, 'backups')
 }
 
-export function backupFileNameFor(date: string): string {
-  return `teamvault-${normalizeDateKey(date)}.sqlite`
+export function backupFileNameFor(date: string, compress: boolean = false): string {
+  const suffix = compress ? '.sqlite.gz' : '.sqlite'
+  return `teamvault-${normalizeDateKey(date)}${suffix}`
 }
 
 export interface BackupResult {
@@ -57,6 +63,25 @@ export interface BackupResult {
 export interface RunBackupOptions {
   nowMs?: number
   date?: string
+  /** true => 输出 teamvault-YYYYMMDD.sqlite.gz（gzip 流式压缩） */
+  compress?: boolean
+}
+
+function safeUnlink(filePath: string): void {
+  try {
+    if (existsSync(filePath)) unlinkSync(filePath)
+  } catch {
+    /* ignore */
+  }
+}
+
+// 流式 gzip 压缩到临时文件（不把整库读入内存，遵循 --max-old-space-size=192 红线）
+async function gzipFileTo(sourcePath: string, targetPath: string): Promise<void> {
+  await pipeline(
+    createReadStream(sourcePath),
+    createGzip({ level: 6 }),
+    createWriteStream(targetPath),
+  )
 }
 
 export async function runBackup(
@@ -68,36 +93,38 @@ export async function runBackup(
     opts.date !== undefined
       ? normalizeDateKey(opts.date)
       : compactDateFromDate(new Date(opts.nowMs ?? Date.now()))
+  const compress = opts.compress === true
   const dir = backupDirOf(dataDir)
   mkdirSync(dir, { recursive: true })
 
-  const name = backupFileNameFor(compact)
+  const name = backupFileNameFor(compact, compress)
   const target = join(dir, name)
-  const tmp = join(dir, `.tmp-${compact}.sqlite`)
+  const tmpDb = join(dir, `.tmp-${compact}.sqlite`)
+  const tmpGz = join(dir, `.tmp-${compact}.sqlite.gz`)
 
   // 清理上次异常中断可能残留的同名临时文件（单文件）
-  if (existsSync(tmp)) {
-    try {
-      unlinkSync(tmp)
-    } catch {
-      /* ignore */
-    }
-  }
+  safeUnlink(tmpDb)
+  safeUnlink(tmpGz)
 
   try {
-    await (db as any).backup(tmp)
-    // 覆盖旧同日备份时逐个 unlink 目标文件后再 rename
-    if (existsSync(target)) unlinkSync(target)
-    renameSync(tmp, target)
+    await (db as any).backup(tmpDb)
+    if (compress) {
+      await gzipFileTo(tmpDb, tmpGz)
+      // gzip 成功后才删除未压缩临时库，再原子 rename
+      safeUnlink(tmpDb)
+      if (existsSync(target)) unlinkSync(target)
+      renameSync(tmpGz, target)
+    } else {
+      // 覆盖旧同日备份时逐个 unlink 目标文件后再 rename
+      if (existsSync(target)) unlinkSync(target)
+      renameSync(tmpDb, target)
+    }
     const info = statSync(target)
     pruneBackups(dataDir, DEFAULT_KEEP)
     return { path: target, name, size: info.size }
   } catch (err) {
-    try {
-      if (existsSync(tmp)) unlinkSync(tmp)
-    } catch {
-      /* ignore */
-    }
+    safeUnlink(tmpDb)
+    safeUnlink(tmpGz)
     throw err
   }
 }
@@ -166,6 +193,8 @@ export interface RunBackupIfDueOptions {
   nowMs?: number
   hour?: number
   force?: boolean
+  /** true => 当日备份输出 .sqlite.gz */
+  compress?: boolean
 }
 
 export interface RunBackupIfDueResult {
@@ -187,16 +216,22 @@ export async function runBackupIfDue(
   }
 
   const compact = compactDateFromDate(nowDate)
-  const target = join(backupDirOf(dataDir), backupFileNameFor(compact))
-  if (existsSync(target)) return { ran: false, reason: 'already_backed_up' }
+  const dir = backupDirOf(dataDir)
+  const compress = opts.compress === true
+  const target = join(dir, backupFileNameFor(compact, compress))
+  const otherTarget = join(dir, backupFileNameFor(compact, !compress))
+  if (existsSync(target) || existsSync(otherTarget)) {
+    return { ran: false, reason: 'already_backed_up' }
+  }
 
-  const res = await runBackup(db, dataDir, { date: compact })
+  const res = await runBackup(db, dataDir, { date: compact, compress })
   return { ran: true, file: { name: res.name, size: res.size } }
 }
 
 export interface BackupLoopOptions {
   intervalMs?: number
   hour?: number
+  compress?: boolean
 }
 
 export function startBackupLoop(
@@ -210,7 +245,7 @@ export function startBackupLoop(
       : DEFAULT_CHECK_INTERVAL_MS
   const tick = async (): Promise<void> => {
     try {
-      await runBackupIfDue(db, dataDir, { hour: opts.hour })
+      await runBackupIfDue(db, dataDir, { hour: opts.hour, compress: opts.compress })
     } catch (err: any) {
       console.warn(`[TeamVault] 自动热备任务异常：${String(err?.message ?? err)}`)
     }

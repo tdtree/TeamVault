@@ -332,25 +332,39 @@ describe('ui-syntax · 扩展功能（视角预览 / 三组模型 / 文档编辑
     expect(HTML).toContain('恢复管理员视角')
   })
 
-  it('设置页三组独立模型、三路连通测试与索引重建界面齐备', () => {
+  it('设置页已移除旧版单通道表单并落地 OMC 风格多通道模型配置、节点分配与索引重建', () => {
     for (const kw of [
       '对话模型',
       '视觉识字模型',
       '向量检索模型',
-      'chat_base_url',
-      'vision_same_as_chat',
-      'embed_same_as_chat',
+      '检索精排模型（可选）',
+      'model-row',
+      'model-fold',
+      'fallbackModels',
+      'nodeBindings',
+      'geminiBypass',
       '/api/settings/test-ai',
+      '/api/settings/list-models',
       '/api/kb/reindex',
       '重建',
       '立即重建',
-      '三路连通',
+      '测试全部',
     ]) {
-      expect(allJs, `缺少设置扩展标记：${kw}`).toContain(kw)
+      expect(allJs, `缺少 V1.2 多通道设置标记：${kw}`).toContain(kw)
     }
-    expect(allJs).toContain('stVisionSame')
-    expect(allJs).toContain('stEmbedSame')
-    expect(allJs).toContain('stTestAi')
+    // 旧版单通道 UI 与 settings-rerank.ts 必须已彻底删除
+    expect(allJs).not.toContain('stChatBaseUrl')
+    expect(allJs).not.toContain('stVisionSame')
+    expect(allJs).not.toContain('stEmbedSame')
+    expect(allJs).not.toContain('stRerankBaseUrl')
+    expect(allJs).not.toContain('stRerankKey')
+    let rerankExists = false
+    try {
+      rerankExists = statSync(join(process.cwd(), 'src', 'ui', 'views', 'settings-rerank.ts')).isFile()
+    } catch {
+      rerankExists = false
+    }
+    expect(rerankExists, 'settings-rerank.ts 应已删除').toBe(false)
     expect(allJs).toContain('stReindexBtn')
   })
 
@@ -418,7 +432,7 @@ describe('ui-syntax · 扩展功能（视角预览 / 三组模型 / 文档编辑
     expect(HTML).not.toMatch(/<script\b[^>]*\bsrc\s*=/i)
   })
 
-  it('全站 src/ui 零系统 Emoji 图标且已启用双主题与新板块路由', () => {
+  it('全站 src/ui 零系统 Emoji 图标且已启用双主题、新板块路由、Ctrl+K 秒搜与源文件预览', () => {
     const emojiRe = /[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/u
     const uiFiles = listUiTsFiles(join(process.cwd(), 'src', 'ui'))
     const offenders: string[] = []
@@ -430,6 +444,13 @@ describe('ui-syntax · 扩展功能（视角预览 / 三组模型 / 文档编辑
     expect(HTML).toContain('data-theme')
     expect(allJs).toContain('TV.icon')
     expect(allJs).toContain('TV.theme')
+    expect(allJs).toContain('TV.search')
+    expect(allJs).toContain('TV.previewFile')
+    expect(allJs).toContain('/api/departments/matrix')
+    expect(allJs).toContain('/api/spaces/browse-dirs')
+    expect(allJs).toContain('/api/kb/import-batch')
+    expect(allJs).toContain('/api/ingest/jobs')
+    expect(allJs).toContain('/api/outputs/merge')
     expect(allJs).toMatch(/registerView\(['"]alerts['"]/)
     expect(allJs).toMatch(/registerView\(['"]dept['"]/)
   })
@@ -474,7 +495,7 @@ describe('ui-syntax · HTTP 服务集成', () => {
         '向量检索模型',
         '/api/settings/test-ai',
         '/api/kb/reindex',
-        '三路连通',
+        'model-row',
         'indexed_file_id',
         '复制局域网路径',
         '/api/aliases',
@@ -515,7 +536,7 @@ describe('ui-syntax · 模型宽输入 / 检索精排模型（可选）/ 连通�
   const scripts = extractInlineScripts(HTML)
   const allJs = scripts.join('\n')
 
-  it('宽输入样式存在：width:100%、min-width:360px、font-family 含 monospace，且模型输入框使用宽样式 class', () => {
+  it('宽输入样式保留且多通道 OMC 风格折叠表单与诊断卡片齐备', () => {
     expect(HTML).toMatch(/width:\s*100%/)
     expect(HTML).toMatch(/min-width:\s*360px/)
     expect(HTML).toMatch(/font-family\s*:[^;}]*monospace/i)
@@ -525,56 +546,23 @@ describe('ui-syntax · 模型宽输入 / 检索精排模型（可选）/ 连通�
     expect(ruleBody).toMatch(/width:\s*100%/)
     expect(ruleBody).toMatch(/min-width:\s*360px/)
     expect(ruleBody).toMatch(/font-family\s*:[^;]*monospace/i)
-
-    // chat / vision / embed 三组输入框统一走宽输入行模板
-    expect(settingsModelsJs).toContain('tv-input tv-model-input-wide')
-    expect(settingsModelsJs).toMatch(/function\s+stModelRowHtml\s*\(/)
-    for (const id of [
-      'stChatBaseUrl',
-      'stChatModel',
-      'stChatKey',
-      'stVisionBaseUrl',
-      'stVisionModel',
-      'stVisionKey',
-      'stEmbedBaseUrl',
-      'stEmbedModel',
-      'stEmbedKey',
-    ]) {
-      expect(
-        new RegExp(`stModelRowHtml\\([^\\n]*'${id}'`).test(settingsModelsJs),
-        `${id} 应使用宽输入行模板`,
-      ).toBe(true)
-    }
-    // 精排输入框（接口地址 / API Key / 模型名称）同样使用宽样式 class
-    for (const id of ['stRerankBaseUrl', 'stRerankModel', 'stRerankKey']) {
-      expect(
-        new RegExp(`class="tv-input tv-model-input-wide" id="${id}"`).test(settingsModelsJs),
-        `${id} 应使用 tv-model-input-wide`,
-      ).toBe(true)
-    }
+    expect(settingsModelsJs).toContain('model-form-group')
+    expect(settingsModelsJs).toContain('model-fb-box')
+    expect(settingsModelsJs).toContain('各业务节点思考档位分配表')
+    expect(settingsModelsJs).toContain('Gemini 地区限制绕行')
+    expect(settingsModelsJs).toContain('同通道')
   })
 
-  it('精排界面文案、字段名与单独测试请求齐备，精排用语一律中文', () => {
+  it('精排多通道分组、启用开关、保留条数与单通道测试请求齐备，用语一律中文', () => {
     for (const kw of [
       '检索精排模型（可选）',
-      '测试精排连通',
-      '与向量检索模型共用地址与密钥',
-      '启用精排',
-      '精排结果数',
+      '启用检索精排',
+      '保留条数',
+      '测试全部',
     ]) {
       expect(allJs, `缺少精排文案：${kw}`).toContain(kw)
     }
-    for (const field of [
-      'rerank_enabled',
-      'rerank_same_as_embed',
-      'rerank_base_url',
-      'rerank_model',
-      'rerank_top_n',
-    ]) {
-      expect(allJs, `缺少精排字段：${field}`).toContain(field)
-    }
     expect(allJs).toContain('/api/settings/test-ai')
-    expect(allJs).toMatch(/stRunTestTargets\(\s*\[\s*['"]rerank['"]\s*\]/)
     expect(allJs).toContain('ST_TARGET_NAMES')
     expect(allJs).toContain('检索精排模型')
   })

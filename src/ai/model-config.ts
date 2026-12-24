@@ -1,12 +1,54 @@
 // 多提供商模型配置 V2（OpenMediaCrawl 风格）：全量端点 URL、同通道 fallbackModels、AES-256-GCM 密钥隔离
 import { decryptSecret, encryptSecret, isEncryptedSecret } from '../auth/crypto.js'
 import type { Db } from '../ledger/db.js'
+import { maskUrlSecrets, validateProxyUrl } from './proxy-fetch.js'
 
 export type ThinkingLevel = 'off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max'
 export type ModelKind = 'chat' | 'vision' | 'embed' | 'rerank'
 
 const THINKING_LEVELS: ThinkingLevel[] = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']
 const MODEL_KINDS: ModelKind[] = ['chat', 'vision', 'embed', 'rerank']
+
+export type NodeBindingKey =
+  | 'strict_qa'
+  | 'general_office'
+  | 'vision_ocr'
+  | 'batch_ingest'
+  | 'memory_compile'
+
+export interface NodeBinding {
+  nodeKey: NodeBindingKey
+  providerId: string
+  modelId?: string
+  thinkingLevel: ThinkingLevel
+  useVisionWhenImagesPresent: boolean
+}
+
+export interface GeminiBypassConfig {
+  enabled: boolean
+  proxyUrl: string
+}
+
+export const DEFAULT_NODE_THINKING_LEVELS: Record<NodeBindingKey, ThinkingLevel> = {
+  strict_qa: 'low',
+  general_office: 'low',
+  vision_ocr: 'low',
+  batch_ingest: 'minimal',
+  memory_compile: 'high',
+}
+
+export const MAX_FALLBACK_MODELS = 8
+export const DEFAULT_GEMINI_BYPASS: GeminiBypassConfig = {
+  enabled: false,
+  proxyUrl: 'http://127.0.0.1:17897',
+}
+const NODE_BINDING_KEYS: NodeBindingKey[] = [
+  'strict_qa',
+  'general_office',
+  'vision_ocr',
+  'batch_ingest',
+  'memory_compile',
+]
 
 export interface ProviderEntry {
   id: string
@@ -24,6 +66,7 @@ export interface ProviderEntry {
   contextLength?: number
   maxOutputTokens?: number
   defaultThinkingLevel?: ThinkingLevel
+  proxyUrl?: string
 }
 
 export interface RuntimeProviderEntry extends ProviderEntry {
@@ -36,6 +79,8 @@ export interface ModelConfigV2 {
   vision: ProviderEntry[]
   embed: ProviderEntry[]
   rerank: { enabled: boolean; topN: number; providers: ProviderEntry[] }
+  nodeBindings?: Record<NodeBindingKey, NodeBinding>
+  geminiBypass?: GeminiBypassConfig
 }
 
 export interface RuntimeModelConfigV2 {
@@ -44,6 +89,8 @@ export interface RuntimeModelConfigV2 {
   vision: RuntimeProviderEntry[]
   embed: RuntimeProviderEntry[]
   rerank: { enabled: boolean; topN: number; providers: RuntimeProviderEntry[] }
+  nodeBindings?: Record<NodeBindingKey, NodeBinding>
+  geminiBypass?: GeminiBypassConfig
 }
 
 const DEFAULT_BASE_URL = 'https://api.siliconflow.cn/v1'
@@ -258,7 +305,10 @@ function normalizeOptionals<T extends Record<string, any>>(raw: any, target: T):
       // 容错：忽略异常旧值
       delete out.fallbackModels
     } else {
-      const list = raw.fallbackModels.map((v: unknown) => asText(v)).filter(Boolean)
+      const list = raw.fallbackModels
+        .map((v: unknown) => asText(v))
+        .filter(Boolean)
+        .slice(0, MAX_FALLBACK_MODELS)
       if (list.length > 0) out.fallbackModels = list
     }
   }
@@ -295,7 +345,55 @@ function normalizeOptionals<T extends Record<string, any>>(raw: any, target: T):
       out.defaultThinkingLevel = level as ThinkingLevel
     }
   }
+  const rawProxy = raw.proxyUrl !== undefined ? raw.proxyUrl : raw.proxy_url
+  if (rawProxy !== undefined && rawProxy !== null) {
+    const proxyText = asText(rawProxy)
+    if (!proxyText) {
+      delete out.proxyUrl
+    } else {
+      try {
+        out.proxyUrl = validateProxyUrl(proxyText)
+      } catch {
+        /* 忽略历史非法代理值 */
+      }
+    }
+  }
   return cloneWithoutUndefined(out)
+}
+
+function normalizeGeminiBypass(raw: any): GeminiBypassConfig {
+  if (!raw || typeof raw !== 'object') return { ...DEFAULT_GEMINI_BYPASS }
+  let proxyUrl = asText(raw.proxyUrl ?? raw.proxy_url) || DEFAULT_GEMINI_BYPASS.proxyUrl
+  try {
+    proxyUrl = validateProxyUrl(proxyUrl) || DEFAULT_GEMINI_BYPASS.proxyUrl
+  } catch {
+    proxyUrl = DEFAULT_GEMINI_BYPASS.proxyUrl
+  }
+  return { enabled: flagIsOn(raw.enabled, false), proxyUrl }
+}
+
+function normalizeNodeBindings(raw: any): Record<NodeBindingKey, NodeBinding> | undefined {
+  if (!raw || typeof raw !== 'object') return undefined
+  const out = {} as Record<NodeBindingKey, NodeBinding>
+  for (const key of NODE_BINDING_KEYS) {
+    const item = raw[key]
+    if (!item || typeof item !== 'object') continue
+    const providerId = asText(item.providerId)
+    if (!providerId) continue
+    const levelText = asText(item.thinkingLevel)
+    const thinkingLevel = THINKING_LEVELS.includes(levelText as ThinkingLevel)
+      ? (levelText as ThinkingLevel)
+      : DEFAULT_NODE_THINKING_LEVELS[key]
+    const modelId = asText(item.modelId)
+    out[key] = {
+      nodeKey: key,
+      providerId,
+      ...(modelId ? { modelId } : {}),
+      thinkingLevel,
+      useVisionWhenImagesPresent: flagIsOn(item.useVisionWhenImagesPresent, key === 'vision_ocr'),
+    }
+  }
+  return Object.keys(out).length > 0 ? out : undefined
 }
 
 function normalizeStoredProvider(raw: any, kind: ModelKind, index: number): ProviderEntry {
@@ -324,7 +422,7 @@ function normalizeStoredConfig(raw: any): ModelConfigV2 | null {
   if (!raw.rerank || typeof raw.rerank !== 'object' || !Array.isArray(raw.rerank.providers)) {
     return null
   }
-  return {
+  const stored: ModelConfigV2 = {
     version: 2,
     chat: raw.chat.map((p: any, i: number) => normalizeStoredProvider(p, 'chat', i)),
     vision: raw.vision.map((p: any, i: number) => normalizeStoredProvider(p, 'vision', i)),
@@ -336,7 +434,11 @@ function normalizeStoredConfig(raw: any): ModelConfigV2 | null {
         normalizeStoredProvider(p, 'rerank', i),
       ),
     },
+    geminiBypass: normalizeGeminiBypass(raw.geminiBypass),
   }
+  const nodeBindings = normalizeNodeBindings(raw.nodeBindings)
+  if (nodeBindings) stored.nodeBindings = nodeBindings
+  return stored
 }
 
 function writeModelConfigJson(db: Db, cfg: ModelConfigV2): void {
@@ -372,6 +474,8 @@ function toRuntimeConfig(cfg: ModelConfigV2, secretKey?: Buffer | null): Runtime
       topN: cfg.rerank.topN,
       providers: cfg.rerank.providers.map(toRuntime),
     },
+    ...(cfg.nodeBindings ? { nodeBindings: cfg.nodeBindings } : {}),
+    geminiBypass: cfg.geminiBypass ? { ...cfg.geminiBypass } : { ...DEFAULT_GEMINI_BYPASS },
   }
 }
 
@@ -511,7 +615,7 @@ function sanitizeProvider(
       if (!m || m === rawModel) continue
       if (!out.includes(m)) out.push(m)
     }
-    if (out.length > 0) fallbackModels = out
+    if (out.length > 0) fallbackModels = out.slice(0, MAX_FALLBACK_MODELS)
   } else if (existingProvider) {
     const prev = Array.isArray(existingProvider.fallbackModels)
       ? existingProvider.fallbackModels.filter((m) => asText(m) && asText(m) !== rawModel)
@@ -604,6 +708,24 @@ function sanitizeProvider(
     defaultThinkingLevel = level as ThinkingLevel
   }
 
+  // 每个提供商可选独立代理地址（支持含账号密码的 URL；脱敏占位符保留原值）
+  const rawProxyUrl = hasOwn(raw, 'proxyUrl')
+    ? raw.proxyUrl
+    : hasOwn(raw, 'proxy_url')
+      ? raw.proxy_url
+      : existingProvider?.proxyUrl
+  let proxyUrl: string | undefined
+  if (rawProxyUrl !== undefined && rawProxyUrl !== null) {
+    const proxyText = asText(rawProxyUrl)
+    if (!proxyText) {
+      proxyUrl = undefined
+    } else if (proxyText.includes('***')) {
+      proxyUrl = existingProvider?.proxyUrl
+    } else {
+      proxyUrl = validateProxyUrl(proxyText) || undefined
+    }
+  }
+
   // 密钥：空 / 脱敏占位符 / 未提供 => 保留同 id 已有密文；新明文经 AES-256-GCM 加密
   const rawApiKey =
     typeof raw.apiKey === 'string'
@@ -649,8 +771,62 @@ function sanitizeProvider(
   if (contextLength !== undefined) entry.contextLength = contextLength
   if (maxOutputTokens !== undefined) entry.maxOutputTokens = maxOutputTokens
   if (defaultThinkingLevel !== undefined) entry.defaultThinkingLevel = defaultThinkingLevel
+  if (proxyUrl) entry.proxyUrl = proxyUrl
   void optional
   return entry
+}
+
+function sanitizeNodeBindingsForSave(
+  raw: any,
+  existing: ModelConfigV2 | RuntimeModelConfigV2 | null | undefined,
+): Record<NodeBindingKey, NodeBinding> | undefined {
+  if (raw === undefined) return existing?.nodeBindings
+  if (raw === null) return undefined
+  if (typeof raw !== 'object' || Array.isArray(raw)) throw new Error('nodeBindings 格式不正确')
+  const out = {} as Record<NodeBindingKey, NodeBinding>
+  for (const key of NODE_BINDING_KEYS) {
+    if (!hasOwn(raw, key)) continue
+    const item = raw[key]
+    if (!item || typeof item !== 'object') throw new Error(`nodeBindings.${key} 格式不正确`)
+    const prev = existing?.nodeBindings?.[key]
+    const providerId = asText(item.providerId) || prev?.providerId || ''
+    if (!providerId) continue
+    const modelId = asText(item.modelId) || prev?.modelId || ''
+    const rawLevel = asText(item.thinkingLevel) || prev?.thinkingLevel || DEFAULT_NODE_THINKING_LEVELS[key]
+    if (!THINKING_LEVELS.includes(rawLevel as ThinkingLevel)) {
+      throw new Error(`nodeBindings.${key}.thinkingLevel 不合法`)
+    }
+    out[key] = {
+      nodeKey: key,
+      providerId,
+      ...(modelId ? { modelId } : {}),
+      thinkingLevel: rawLevel as ThinkingLevel,
+      useVisionWhenImagesPresent: flagIsOn(
+        item.useVisionWhenImagesPresent,
+        prev?.useVisionWhenImagesPresent ?? key === 'vision_ocr',
+      ),
+    }
+  }
+  return Object.keys(out).length > 0 ? out : undefined
+}
+
+function sanitizeGeminiBypassForSave(
+  raw: any,
+  existing: ModelConfigV2 | RuntimeModelConfigV2 | null | undefined,
+): GeminiBypassConfig | undefined {
+  if (raw === undefined) return existing?.geminiBypass
+  if (raw === null) return undefined
+  if (typeof raw !== 'object' || Array.isArray(raw)) throw new Error('geminiBypass 格式不正确')
+  const prev = existing?.geminiBypass
+  const proxyText = asText(raw.proxyUrl ?? raw.proxy_url)
+  let proxyUrl = proxyText
+  if (!proxyText) proxyUrl = prev?.proxyUrl ?? DEFAULT_GEMINI_BYPASS.proxyUrl
+  else if (proxyText.includes('***')) proxyUrl = prev?.proxyUrl ?? DEFAULT_GEMINI_BYPASS.proxyUrl
+  else proxyUrl = validateProxyUrl(proxyText) || DEFAULT_GEMINI_BYPASS.proxyUrl
+  return {
+    enabled: hasOwn(raw, 'enabled') ? parseBoolField(raw.enabled, 'geminiBypass.enabled') : Boolean(prev?.enabled),
+    proxyUrl,
+  }
 }
 
 /**
@@ -702,6 +878,8 @@ export function sanitizeModelConfigV2ForSave(
     rerankTopN = n
   }
   const rerankProviders = sanitizeList(rerankObj.providers, 'rerank')
+  const nodeBindings = sanitizeNodeBindingsForSave(input.nodeBindings, existingCfg)
+  const geminiBypass = sanitizeGeminiBypassForSave(input.geminiBypass, existingCfg)
 
   return {
     version: 2,
@@ -713,6 +891,8 @@ export function sanitizeModelConfigV2ForSave(
       topN: rerankTopN,
       providers: rerankProviders,
     },
+    ...(nodeBindings ? { nodeBindings } : {}),
+    ...(geminiBypass ? { geminiBypass } : {}),
   }
 }
 
@@ -749,6 +929,7 @@ export function saveModelConfigV2(db: Db, cfg: ModelConfigV2): void {
       ...(p.defaultThinkingLevel !== undefined
         ? { defaultThinkingLevel: p.defaultThinkingLevel }
         : {}),
+      ...(p.proxyUrl ? { proxyUrl: p.proxyUrl } : {}),
     }
   }
   const stored: ModelConfigV2 = {
@@ -761,6 +942,8 @@ export function saveModelConfigV2(db: Db, cfg: ModelConfigV2): void {
       topN: clampRerankTopN(cfg.rerank?.topN),
       providers: (cfg.rerank?.providers ?? []).map(stripProvider),
     },
+    ...(cfg.nodeBindings ? { nodeBindings: cfg.nodeBindings } : {}),
+    ...(cfg.geminiBypass ? { geminiBypass: cfg.geminiBypass } : {}),
   }
   const json = JSON.stringify(stored)
 
@@ -843,6 +1026,9 @@ function publicProvider(p: ProviderEntry | RuntimeProviderEntry): Record<string,
   ]) {
     if (anyP[k] !== undefined) out[k] = anyP[k]
   }
+  if (anyP.proxyUrl !== undefined && asText(anyP.proxyUrl)) {
+    out.proxyUrl = maskUrlSecrets(asText(anyP.proxyUrl))
+  }
   out.apiKey = plain ? maskApiKey(plain) : hasKey ? 'sk-***' : ''
   out.hasKey = hasKey
   return out
@@ -852,6 +1038,7 @@ function publicProvider(p: ProviderEntry | RuntimeProviderEntry): Record<string,
 export function publicModelConfigV2(
   cfg: ModelConfigV2 | RuntimeModelConfigV2,
 ): Record<string, unknown> {
+  const bypass = cfg?.geminiBypass ?? DEFAULT_GEMINI_BYPASS
   return {
     version: 2,
     chat: (cfg?.chat ?? []).map(publicProvider),
@@ -862,6 +1049,51 @@ export function publicModelConfigV2(
       topN: cfg?.rerank?.topN ?? DEFAULT_RERANK_TOP_N,
       providers: (cfg?.rerank?.providers ?? []).map(publicProvider),
     },
+    ...(cfg?.nodeBindings ? { nodeBindings: cfg.nodeBindings } : {}),
+    geminiBypass: {
+      enabled: Boolean(bypass.enabled),
+      proxyUrl: maskUrlSecrets(String(bypass.proxyUrl ?? '')),
+    },
+  }
+}
+
+export function resolveNodeBinding(
+  cfg: ModelConfigV2 | RuntimeModelConfigV2 | null | undefined,
+  nodeKey: NodeBindingKey,
+): { binding: NodeBinding; provider: ProviderEntry | RuntimeProviderEntry | undefined } {
+  const lists: Array<Array<ProviderEntry | RuntimeProviderEntry>> = [
+    cfg?.chat ?? [],
+    cfg?.vision ?? [],
+    cfg?.embed ?? [],
+    cfg?.rerank?.providers ?? [],
+  ]
+  const all = lists.flat()
+  const binding = cfg?.nodeBindings?.[nodeKey]
+  if (binding) {
+    const provider =
+      all.find((p) => p && p.id === binding.providerId) ||
+      lists
+        .flat()
+        .find((p) => p && p.enabled !== false && asText(p.endpointUrl))
+    return { binding, provider }
+  }
+  const enabled = (list: Array<ProviderEntry | RuntimeProviderEntry>) =>
+    list.find((p) => p && p.enabled !== false && asText(p.endpointUrl))
+  const visionCandidates = [...(cfg?.vision ?? []), ...(cfg?.chat ?? [])].filter(
+    (p) => p && p.enabled !== false && asText(p.endpointUrl),
+  )
+  const provider =
+    nodeKey === 'vision_ocr'
+      ? visionCandidates.find((p) => p.supportsVision === true) ?? visionCandidates[0]
+      : enabled(cfg?.chat ?? []) ?? all.find((p) => p && p.enabled !== false && asText(p.endpointUrl))
+  return {
+    binding: {
+      nodeKey,
+      providerId: provider?.id ?? '',
+      thinkingLevel: DEFAULT_NODE_THINKING_LEVELS[nodeKey],
+      useVisionWhenImagesPresent: nodeKey === 'vision_ocr',
+    },
+    provider,
   }
 }
 

@@ -1,5 +1,10 @@
 import { writeAuditLog, type Db } from './db.js'
-import type { CompanyCertRow, EmployeeRow, RegisteredStaffRow } from './types.js'
+import type {
+  AssetVersionRow,
+  CompanyCertRow,
+  EmployeeRow,
+  RegisteredStaffRow,
+} from './types.js'
 
 const DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/
 
@@ -141,6 +146,7 @@ export interface ListCompanyCertsOptions {
   status?: string
   search?: string
   limit?: number
+  includeHistorical?: boolean
 }
 
 export interface CompanyCertInput {
@@ -164,6 +170,8 @@ export interface CompanyCertInput {
   note?: string
   last_reminded_date?: string
   lastRemindedDate?: string
+  version_label?: string
+  versionLabel?: string
 }
 
 export function getCompanyCert(db: Db, id: number): CompanyCertRow | null {
@@ -176,6 +184,7 @@ export function getCompanyCert(db: Db, id: number): CompanyCertRow | null {
 export function listCompanyCerts(db: Db, opts: ListCompanyCertsOptions = {}): CompanyCertRow[] {
   const conditions: string[] = []
   const params: unknown[] = []
+  if (opts.includeHistorical !== true) conditions.push('is_latest = 1')
   const status = (opts.status ?? '').trim()
   if (status) {
     if (!(CERT_STATUSES as readonly string[]).includes(status)) throw new Error('证照状态取值无效')
@@ -382,6 +391,7 @@ export interface ListRegisteredStaffOptions {
   status?: string
   search?: string
   limit?: number
+  includeHistorical?: boolean
 }
 
 export interface RegisteredStaffInput {
@@ -413,6 +423,8 @@ export interface RegisteredStaffInput {
   note?: string
   last_reminded_date?: string
   lastRemindedDate?: string
+  version_label?: string
+  versionLabel?: string
 }
 
 export function getRegisteredStaff(db: Db, id: number): RegisteredStaffRow | null {
@@ -428,6 +440,7 @@ export function listRegisteredStaff(
 ): RegisteredStaffRow[] {
   const conditions: string[] = []
   const params: unknown[] = []
+  if (opts.includeHistorical !== true) conditions.push('is_latest = 1')
   const status = (opts.status ?? '').trim()
   if (status) {
     if (!(STAFF_STATUSES as readonly string[]).includes(status)) throw new Error('注册人员状态取值无效')
@@ -651,6 +664,344 @@ export function deleteRegisteredStaff(
     )
   }
   return info.changes > 0
+}
+
+// ==================== 版本续期与版本历史 ====================
+
+function ensureOldAssetVersion(
+  db: Db,
+  targetType: 'company_cert' | 'registered_staff',
+  existing: {
+    id: number
+    version_label?: string
+    created_by?: string
+    created_at?: number
+  },
+  group: string,
+  sourceRef: string,
+  effectiveDate: string,
+  note: string,
+  actor: string,
+  now: number,
+): number {
+  const rows = db
+    .prepare(
+      `SELECT * FROM asset_versions WHERE target_type = ? AND version_group_id = ? ORDER BY version_no DESC, id DESC`,
+    )
+    .all(targetType, group) as AssetVersionRow[]
+  const existingRec = rows.find((r) => Number(r.record_id) === Number(existing.id))
+  if (existingRec) return Number(existingRec.version_no)
+  const maxNo = rows.reduce((m, r) => Math.max(m, Number(r.version_no)), 0)
+  const no = maxNo + 1
+  db.prepare(
+    `INSERT INTO asset_versions
+       (target_type, version_group_id, record_id, version_no, version_label, source_ref, effective_date, is_latest, note, created_by, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`,
+  ).run(
+    targetType,
+    group,
+    existing.id,
+    no,
+    existing.version_label || `v${no}`,
+    sourceRef,
+    effectiveDate,
+    note,
+    existing.created_by || actor || 'system',
+    Number(existing.created_at) || now,
+  )
+  return no
+}
+
+export function renewCompanyCertVersion(
+  db: Db,
+  certId: number,
+  input: CompanyCertInput,
+  username?: string,
+  now: number = Date.now(),
+): CompanyCertRow {
+  const existing = getCompanyCert(db, certId)
+  if (!existing) throw new Error(`企业证照 #${certId} 不存在`)
+  const actor = String(username ?? '').trim() || existing.created_by || 'system'
+  const certName = hasField(input, 'cert_name', 'certName')
+    ? asText(pickField(input, 'cert_name', 'certName'))
+    : existing.cert_name
+  if (!certName) throw new Error('证照名称不能为空')
+  const category = hasField(input, 'cert_category', 'certCategory')
+    ? asText(pickField(input, 'cert_category', 'certCategory')) || '资质证书'
+    : existing.cert_category
+  const certNo = hasField(input, 'cert_no', 'certNo')
+    ? asText(pickField(input, 'cert_no', 'certNo'))
+    : existing.cert_no
+  const holder = hasField(input, 'holder_entity', 'holderEntity')
+    ? asText(pickField(input, 'holder_entity', 'holderEntity'))
+    : existing.holder_entity
+  const issueDate = hasField(input, 'issue_date', 'issueDate')
+    ? parseDateField(pickField(input, 'issue_date', 'issueDate'), '发证日期')
+    : existing.issue_date
+  const expireDate = hasField(input, 'expire_date', 'expireDate')
+    ? parseDateField(pickField(input, 'expire_date', 'expireDate'), '到期日期')
+    : existing.expire_date
+  const remindDays = hasField(input, 'remind_days', 'remindDays')
+    ? parseRemindDays(pickField(input, 'remind_days', 'remindDays'), existing.remind_days)
+    : existing.remind_days
+  const status = hasOwn(input, 'status')
+    ? parseStatus(input.status, CERT_STATUSES, 'active', '证照状态')
+    : 'active'
+  const sourceRef = hasField(input, 'source_ref', 'sourceRef')
+    ? asText(pickField(input, 'source_ref', 'sourceRef'))
+    : existing.source_ref
+  const note = hasOwn(input, 'note') ? asText(input.note) : existing.note
+  const lastReminded = hasField(input, 'last_reminded_date', 'lastRemindedDate')
+    ? asText(pickField(input, 'last_reminded_date', 'lastRemindedDate'))
+    : ''
+  const labelInput = asText(pickField(input, 'version_label', 'versionLabel'))
+
+  const tx = db.transaction(() => {
+    const group = String(existing.version_group_id ?? '').trim() || `cert-${existing.id}`
+    const oldNo = ensureOldAssetVersion(
+      db,
+      'company_cert',
+      existing,
+      group,
+      existing.source_ref || '',
+      existing.issue_date || '',
+      existing.note || '',
+      actor,
+      now,
+    )
+    const maxNo = Number(
+      (
+        db
+          .prepare(
+            `SELECT COALESCE(MAX(version_no), 0) AS m FROM asset_versions WHERE target_type = 'company_cert' AND version_group_id = ?`,
+          )
+          .get(group) as { m: number }
+      ).m,
+    )
+    const newNo = Math.max(oldNo, maxNo) + 1
+    const versionLabel = labelInput || `v${newNo}`
+    db.prepare(
+      `UPDATE asset_versions SET is_latest = 0 WHERE target_type = 'company_cert' AND version_group_id = ?`,
+    ).run(group)
+    db.prepare(
+      `UPDATE company_certs
+       SET is_latest = 0, version_group_id = ?,
+           version_label = CASE WHEN version_label = '' THEN ? ELSE version_label END
+       WHERE id = ?`,
+    ).run(group, `v${oldNo}`, existing.id)
+    const info = db
+      .prepare(
+        `INSERT INTO company_certs
+           (cert_name, cert_category, cert_no, holder_entity, issue_date, expire_date, remind_days,
+            status, source_ref, note, last_reminded_date, created_by, created_at,
+            version_group_id, version_label, is_latest)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`,
+      )
+      .run(
+        certName,
+        category,
+        certNo,
+        holder,
+        issueDate,
+        expireDate,
+        remindDays,
+        status,
+        sourceRef,
+        note,
+        lastReminded,
+        actor,
+        now,
+        group,
+        versionLabel,
+      )
+    const newId = Number(info.lastInsertRowid)
+    db.prepare(
+      `INSERT INTO asset_versions
+         (target_type, version_group_id, record_id, version_no, version_label, source_ref, effective_date, is_latest, note, created_by, created_at)
+       VALUES ('company_cert', ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)`,
+    ).run(group, newId, newNo, versionLabel, sourceRef, issueDate, note, actor, now)
+    writeAuditLog(
+      db,
+      {
+        username: actor,
+        action: 'renew_company_cert',
+        target_type: 'company_cert',
+        target_id: newId,
+        summary: `证照续期 #${existing.id} -> #${newId}：${certName}（到期 ${expireDate || '未填'}）`,
+        snapshot: {
+          previous_id: existing.id,
+          new_id: newId,
+          version_group_id: group,
+          version_no: newNo,
+          version_label: versionLabel,
+          expire_date: expireDate,
+        },
+      },
+      now,
+    )
+    return newId
+  })
+  const newId = tx()
+  return getCompanyCert(db, newId) as CompanyCertRow
+}
+
+export function renewRegisteredStaffVersion(
+  db: Db,
+  staffId: number,
+  input: RegisteredStaffInput,
+  username?: string,
+  now: number = Date.now(),
+): RegisteredStaffRow {
+  const existing = getRegisteredStaff(db, staffId)
+  if (!existing) throw new Error(`注册人员 #${staffId} 不存在`)
+  const actor = String(username ?? '').trim() || existing.created_by || 'system'
+  const personName = hasField(input, 'person_name', 'personName')
+    ? asText(pickField(input, 'person_name', 'personName'))
+    : existing.person_name
+  if (!personName) throw new Error('注册人员姓名不能为空')
+  const idCardInput = pickIdCardInput(input)
+  const idCardMasked = idCardInput !== undefined ? maskIdCard(idCardInput) : existing.id_card_masked
+  const specialty = hasOwn(input, 'specialty') ? asText(input.specialty) : existing.specialty
+  const certNo = hasField(input, 'cert_no', 'certNo')
+    ? asText(pickField(input, 'cert_no', 'certNo'))
+    : existing.cert_no
+  const regUnit = hasField(input, 'reg_unit', 'regUnit')
+    ? asText(pickField(input, 'reg_unit', 'regUnit'))
+    : existing.reg_unit
+  const socialSecurity = hasField(input, 'social_security_status', 'socialSecurityStatus')
+    ? asText(pickField(input, 'social_security_status', 'socialSecurityStatus'))
+    : existing.social_security_status
+  const contractStart = hasField(input, 'contract_start', 'contractStart')
+    ? parseDateField(pickField(input, 'contract_start', 'contractStart'), '合同开始日期')
+    : existing.contract_start
+  const contractEnd = hasField(input, 'contract_end', 'contractEnd')
+    ? parseDateField(pickField(input, 'contract_end', 'contractEnd'), '合同结束日期')
+    : existing.contract_end
+  const continuingDue = hasField(input, 'continuing_edu_due', 'continuingEduDue')
+    ? parseDateField(pickField(input, 'continuing_edu_due', 'continuingEduDue'), '继续教育到期日')
+    : existing.continuing_edu_due
+  const remindDays = hasField(input, 'remind_days', 'remindDays')
+    ? parseRemindDays(pickField(input, 'remind_days', 'remindDays'), existing.remind_days)
+    : existing.remind_days
+  const status = hasOwn(input, 'status')
+    ? parseStatus(input.status, STAFF_STATUSES, 'active', '注册人员状态')
+    : 'active'
+  const attachmentsInput = pickAttachmentsInput(input)
+  const attachmentsJson =
+    attachmentsInput !== undefined ? parseAttachments(attachmentsInput) : existing.attachments_json
+  const note = hasOwn(input, 'note') ? asText(input.note) : existing.note
+  const lastReminded = hasField(input, 'last_reminded_date', 'lastRemindedDate')
+    ? asText(pickField(input, 'last_reminded_date', 'lastRemindedDate'))
+    : ''
+  const labelInput = asText(pickField(input, 'version_label', 'versionLabel'))
+
+  const tx = db.transaction(() => {
+    const group = String(existing.version_group_id ?? '').trim() || `staff-${existing.id}`
+    const oldNo = ensureOldAssetVersion(
+      db,
+      'registered_staff',
+      existing,
+      group,
+      '',
+      existing.contract_start || '',
+      existing.note || '',
+      actor,
+      now,
+    )
+    const maxNo = Number(
+      (
+        db
+          .prepare(
+            `SELECT COALESCE(MAX(version_no), 0) AS m FROM asset_versions WHERE target_type = 'registered_staff' AND version_group_id = ?`,
+          )
+          .get(group) as { m: number }
+      ).m,
+    )
+    const newNo = Math.max(oldNo, maxNo) + 1
+    const versionLabel = labelInput || `v${newNo}`
+    db.prepare(
+      `UPDATE asset_versions SET is_latest = 0 WHERE target_type = 'registered_staff' AND version_group_id = ?`,
+    ).run(group)
+    db.prepare(
+      `UPDATE registered_staff
+       SET is_latest = 0, version_group_id = ?,
+           version_label = CASE WHEN version_label = '' THEN ? ELSE version_label END
+       WHERE id = ?`,
+    ).run(group, `v${oldNo}`, existing.id)
+    const info = db
+      .prepare(
+        `INSERT INTO registered_staff
+           (person_name, id_card_masked, specialty, cert_no, reg_unit, social_security_status,
+            contract_start, contract_end, continuing_edu_due, remind_days, status, attachments_json,
+            note, last_reminded_date, created_by, created_at, version_group_id, version_label, is_latest)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`,
+      )
+      .run(
+        personName,
+        idCardMasked,
+        specialty,
+        certNo,
+        regUnit,
+        socialSecurity,
+        contractStart,
+        contractEnd,
+        continuingDue,
+        remindDays,
+        status,
+        attachmentsJson,
+        note,
+        lastReminded,
+        actor,
+        now,
+        group,
+        versionLabel,
+      )
+    const newId = Number(info.lastInsertRowid)
+    db.prepare(
+      `INSERT INTO asset_versions
+         (target_type, version_group_id, record_id, version_no, version_label, source_ref, effective_date, is_latest, note, created_by, created_at)
+       VALUES ('registered_staff', ?, ?, ?, ?, '', ?, 1, ?, ?, ?)`,
+    ).run(group, newId, newNo, versionLabel, contractStart, note, actor, now)
+    writeAuditLog(
+      db,
+      {
+        username: actor,
+        action: 'renew_registered_staff',
+        target_type: 'registered_staff',
+        target_id: newId,
+        summary: `注册人员续期 #${existing.id} -> #${newId}：${personName}`,
+        snapshot: {
+          previous_id: existing.id,
+          new_id: newId,
+          version_group_id: group,
+          version_no: newNo,
+          version_label: versionLabel,
+          cert_no: certNo,
+          contract_end: contractEnd,
+        },
+      },
+      now,
+    )
+    return newId
+  })
+  const newId = tx()
+  return getRegisteredStaff(db, newId) as RegisteredStaffRow
+}
+
+export function listAssetVersions(
+  db: Db,
+  targetType: AssetVersionRow['target_type'],
+  versionGroupId: string,
+): AssetVersionRow[] {
+  const group = String(versionGroupId ?? '').trim()
+  if (!group) return []
+  return db
+    .prepare(
+      `SELECT * FROM asset_versions
+       WHERE target_type = ? AND version_group_id = ?
+       ORDER BY version_no DESC, id DESC`,
+    )
+    .all(targetType, group) as AssetVersionRow[]
 }
 
 // ==================== 员工档案 employees ====================
@@ -948,7 +1299,7 @@ export function listAllExpirations(db: Db, today?: string): FiveCategoryAlerts {
   // 1) 注册人员：合同/继续教育到期
   const registeredStaff: any[] = []
   const staffRows = db
-    .prepare(`SELECT * FROM registered_staff WHERE status IN ('active','renewing') ORDER BY id ASC`)
+    .prepare(`SELECT * FROM registered_staff WHERE status IN ('active','renewing') AND is_latest = 1 ORDER BY id ASC`)
     .all() as RegisteredStaffRow[]
   for (const row of staffRows) {
     const remindDays = effectiveRemindDays(row.remind_days, 60)
@@ -968,7 +1319,7 @@ export function listAllExpirations(db: Db, today?: string): FiveCategoryAlerts {
   // 2) 企业证照：到期日
   const companyCerts: any[] = []
   const certRows = db
-    .prepare(`SELECT * FROM company_certs WHERE status IN ('active','renewing') ORDER BY id ASC`)
+    .prepare(`SELECT * FROM company_certs WHERE status IN ('active','renewing') AND is_latest = 1 ORDER BY id ASC`)
     .all() as CompanyCertRow[]
   for (const row of certRows) {
     const remindDays = effectiveRemindDays(row.remind_days, 60)

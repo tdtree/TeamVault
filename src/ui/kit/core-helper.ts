@@ -176,10 +176,13 @@ TV.reloadView = route;
 function wireGlobal(){
   window.addEventListener('hashchange', route);
   var menuBtn = $('tv-menu-btn'); if(menuBtn) menuBtn.onclick = toggleMobileSidebar;
+  var searchBtn = $('tv-search-btn');
+  if(searchBtn) searchBtn.onclick = function(){ if(TV.search && typeof TV.search.open === 'function') TV.search.open(); };
   var mask = $('tv-sidebar-mask'); if(mask) mask.onclick = closeMobileSidebar;
   document.addEventListener('keydown', function(ev){
     if(ev.key !== 'Escape') return;
     if(pendingConfirm){ var fn = pendingConfirm; fn(false); return; }
+    if(TV.search && typeof TV.search.close === 'function'){ try{ TV.search.close(); }catch(e){} }
     var modalRoot = $('tv-modal-root');
     if(modalRoot && modalRoot.classList.contains('open')){ TV.closeModal(); return; }
     if(TV.cit && typeof TV.cit.close === 'function') TV.cit.close();

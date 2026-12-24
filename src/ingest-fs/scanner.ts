@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { readdirSync, realpathSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import type Database from 'better-sqlite3'
@@ -10,6 +11,7 @@ import {
   updateDocumentWithChunks,
   type ChunkWriteInput,
 } from '../kb/db.js'
+import { chunkMarkdown } from '../kb/chunker.js'
 import { base64ToFloat32 } from '../kb/vector.js'
 import { collectArchiveEntries, isArchivePath } from './archive.js'
 import { isIgnored, loadIgnoreRules, type IgnoreRules } from './ignore.js'
@@ -146,6 +148,42 @@ function titleOf(relPath: string): string {
   const name = base.split('/').pop() ?? base
   const idx = name.lastIndexOf('.')
   return idx > 0 ? name.slice(0, idx) : name || '未命名文档'
+}
+
+// ==================== CAD 图纸元数据索引（.dwg / .dxf 绝不二进制解析或 OCR） ====================
+
+const CAD_METADATA_EXTS = new Set(['dwg', 'dxf'])
+
+function formatByteSize(bytes: number): string {
+  const n = Number(bytes)
+  if (!Number.isFinite(n) || n < 0) return '0 B'
+  if (n >= 1024 * 1024 * 1024) return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`
+  if (n >= 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(2)} MB`
+  if (n >= 1024) return `${(n / 1024).toFixed(1)} KB`
+  return `${n} B`
+}
+
+export function buildCadMetadataMarkdown(input: {
+  title: string
+  relPath: string
+  fileExt: string
+  size: number
+  mtimeDate: string
+}): string {
+  return [
+    `# CAD 图纸：${input.title}`,
+    '',
+    `路径：${input.relPath}`,
+    `格式：${(input.fileExt || 'dwg').toUpperCase()}`,
+    `大小：${input.size} 字节（${formatByteSize(input.size)}）`,
+    `更新日期：${input.mtimeDate}`,
+    '',
+    '> 本条目为 CAD 工程图纸的元数据索引（不解析二进制内容），可通过原始文件下载或预览。',
+  ].join('\n')
+}
+
+export function isCadMetadataExt(ext: string): boolean {
+  return CAD_METADATA_EXTS.has(String(ext ?? '').toLowerCase().replace(/^\./, ''))
 }
 
 function toEmbeddingBytes(b64: string | null): Uint8Array | null {
@@ -483,6 +521,69 @@ export async function scanSpace(
           continue
         }
 
+        const mtimeDate = formatLocalDate(item.mtimeMs)
+        const docTitle = titleOf(item.relPath)
+
+        // CAD 图纸（.dwg/.dxf）：仅登记元数据目录条目，绝不读取二进制内容 / OCR
+        if (isCadMetadataExt(item.fileExt)) {
+          const markdown = buildCadMetadataMarkdown({
+            title: docTitle,
+            relPath: item.relPath,
+            fileExt: item.fileExt,
+            size: item.size,
+            mtimeDate,
+          })
+          const contentHash = createHash('sha256').update(markdown, 'utf8').digest('hex')
+          const indexedFileId = upsertIndexedFile(db, {
+            space_id: spaceId,
+            rel_path: item.relPath,
+            archive_parent: item.archiveParent,
+            file_ext: item.fileExt,
+            mtime_ms: item.mtimeMs,
+            file_size: item.size,
+            content_hash: contentHash,
+            ocr_pages_used: 0,
+            status: 'indexed',
+            error_msg: '',
+            updated_at: nowMs,
+          })
+          if (mode === 'kb_only' || mode === 'both') {
+            const existingDoc = db
+              .prepare(
+                `SELECT id FROM kb_documents
+                 WHERE indexed_file_id = ? OR (space_id = ? AND source_path = ?)
+                 ORDER BY id ASC LIMIT 1`,
+              )
+              .get(indexedFileId, spaceId, item.relPath) as { id: number } | undefined
+            const cadChunks = chunkMarkdown({
+              title: docTitle,
+              contentMd: markdown,
+              relPath: item.relPath,
+              mtimeDate,
+              category: '工程图纸',
+            })
+            const docInput = {
+              space_id: spaceId,
+              indexed_file_id: indexedFileId > 0 ? indexedFileId : null,
+              title: docTitle,
+              category: '工程图纸',
+              source_path: item.relPath,
+              file_mtime_date: mtimeDate,
+              content_md: markdown,
+              content_hash: contentHash,
+              created_by: 'system',
+              enabled: 1,
+              chunks: cadChunks,
+            }
+            if (existingDoc) updateDocumentWithChunks(db, Number(existingDoc.id), docInput, nowMs)
+            else insertDocumentWithChunks(db, docInput, nowMs)
+          } else {
+            deleteKbDocsForFile(db, indexedFileId > 0 ? indexedFileId : null, spaceId, item.relPath)
+          }
+          result.indexed++
+          continue
+        }
+
         const parseOpts: ParseOptions = {
           ...(opts.parserOptions ?? {}),
           db,
@@ -555,8 +656,6 @@ export async function scanSpace(
         }
         if (status === 'ocr_capped') result.capped++
 
-        const mtimeDate = formatLocalDate(item.mtimeMs)
-        const docTitle = titleOf(item.relPath)
         const chunksForDb = mapChunksForDb(parseResult.chunks)
 
         // 知识库写入：kb_only / both
@@ -591,9 +690,13 @@ export async function scanSpace(
           deleteKbDocsForFile(db, indexedFileId > 0 ? indexedFileId : null, spaceId, item.relPath)
         }
 
-        // 台账收件箱回调：ledger_inbox / both
+        // 台账收件箱回调：ledger_inbox / both（部门成果库不回灌台账，避免自生成草稿循环）
         let skippedByLedger = false
-        if ((mode === 'ledger_inbox' || mode === 'both') && typeof opts.onLedgerCandidate === 'function') {
+        if (
+          (mode === 'ledger_inbox' || mode === 'both') &&
+          String(space.source_type ?? 'local') !== 'output_workspace' &&
+          typeof opts.onLedgerCandidate === 'function'
+        ) {
           const cbResult = await opts.onLedgerCandidate({
             spaceId: Number(space.id),
             spaceName: space.name,

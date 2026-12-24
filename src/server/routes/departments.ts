@@ -6,6 +6,7 @@ import {
   createDepartment,
   deleteDepartment,
   ensureDefaultDepartmentMemories,
+  getDepartmentRoleMatrix,
   listDepartmentMemoryHistory,
   listDepartmentUsers,
   listDepartments,
@@ -14,8 +15,10 @@ import {
   readDepartmentMemory,
   rollbackDepartmentMemory,
   saveDepartmentMemory,
+  setDepartmentRoleMatrix,
   setDepartmentUsers,
   updateDepartment,
+  type DepartmentRole,
   type DepartmentUserGrant,
 } from '../../departments/service.js'
 import { writeAuditLog } from '../../ledger/db.js'
@@ -56,11 +59,19 @@ function errText(err: any, fallback: string): string {
   return String(err?.message ?? fallback)
 }
 
+function parseRole(raw: unknown): DepartmentRole | undefined {
+  const text = asText(raw)
+  if (!text) return undefined
+  if (text === 'read' || text === 'write' || text === 'lead') return text
+  throw new Error(`无效的部门角色：${text}`)
+}
+
 function parseGrantList(body: any): DepartmentUserGrant[] {
   const rawList = Array.isArray(body) ? body : body?.users ?? body?.grants
   if (!Array.isArray(rawList)) throw new Error('请求体必须包含 users 授权数组')
   return rawList.map((item: any) => ({
     userId: Number(item?.userId ?? item?.user_id),
+    role: parseRole(item?.role),
     canEditMemory: Boolean(asFlag(item?.canEditMemory ?? item?.can_edit_memory) ?? false),
   }))
 }
@@ -71,6 +82,38 @@ export function registerDepartmentsRoutes(router: Router, _ctx: AppContext): voi
   router.add('GET', '/api/departments/plugins', async (ctx) => {
     ctx.requireUser()
     ctx.ok(PLUGIN_CATALOG)
+  })
+
+  // ==================== 用户 × 部门角色矩阵（管理员） ====================
+
+  router.add('GET', '/api/departments/matrix', async (ctx) => {
+    requireAdmin(ctx)
+    ctx.ok(getDepartmentRoleMatrix(ctx.db))
+  })
+
+  router.add('PUT', '/api/departments/matrix', async (ctx) => {
+    const user = requireAdmin(ctx)
+    const body = await ctx.readJson()
+    try {
+      const now = ctx.nowMs()
+      const roles = body?.roles ?? body
+      const matrix = setDepartmentRoleMatrix(ctx.db, roles)
+      writeAuditLog(
+        ctx.db,
+        {
+          username: user.username,
+          action: 'department_matrix_set',
+          target_type: 'department',
+          target_id: 'matrix',
+          summary: '更新用户 × 部门角色矩阵',
+          snapshot: matrix.roles,
+        },
+        now,
+      )
+      ctx.ok(matrix)
+    } catch (err: any) {
+      throw ctx.fail(400, errText(err, '更新部门角色矩阵失败'))
+    }
   })
 
   // ==================== 部门板块 CRUD ====================

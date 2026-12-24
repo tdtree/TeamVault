@@ -30,6 +30,7 @@ export const PLUGIN_CATALOG: PluginCatalogItem[] = [
   { code: 'registered_staff', name: '注册人员', description: '注册人员证照、聘用与继续教育期限管理' },
   { code: 'employees', name: '员工档案', description: '员工劳动合同、试用期与人事档案' },
   { code: 'cert_packager', name: '证照打包', description: '投标证照一键带水印 ZIP 打包' },
+  { code: 'outputs', name: '部门成果库', description: '多表整合汇总、新编表格与部门可读写成品库' },
 ]
 
 const PLUGIN_CODES = new Set(PLUGIN_CATALOG.map((p) => p.code))
@@ -121,7 +122,11 @@ export interface DepartmentView {
   enabled: boolean
   updatedAt: number
   canEditMemory: boolean
+  role?: DepartmentRole
 }
+
+// 部门角色：read 只读 / write 可写业务与成果 / lead 负责人（可编辑部门记忆）
+export type DepartmentRole = 'read' | 'write' | 'lead'
 
 function parseStringArray(raw: unknown): string[] {
   try {
@@ -143,7 +148,7 @@ function parseIdArray(raw: unknown): number[] {
   }
 }
 
-function toView(row: DepartmentRow, canEditMemory: boolean): DepartmentView {
+function toView(row: DepartmentRow, canEditMemory: boolean, role?: DepartmentRole): DepartmentView {
   return {
     id: Number(row.id),
     code: row.code,
@@ -157,6 +162,7 @@ function toView(row: DepartmentRow, canEditMemory: boolean): DepartmentView {
     enabled: Number(row.enabled) === 1,
     updatedAt: Number(row.updated_at),
     canEditMemory,
+    role,
   }
 }
 
@@ -242,53 +248,83 @@ export function listDepartmentsForUser(db: Db, user: AuthUser): DepartmentView[]
   if (!isActiveUser(user)) return []
   if (isDefaultMemberUser(user)) return []
   if (Number(user.is_admin) === 1) {
-    return listDepartments(db).map((view) => ({ ...view, canEditMemory: true }))
+    return listDepartments(db).map((view) => ({ ...view, canEditMemory: true, role: 'lead' as const }))
   }
   if (!Number.isInteger(user.id) || user.id <= 0) return []
   const rows = db
     .prepare(
-      `SELECT d.*, ud.can_edit_memory AS ud_can_edit_memory
+      `SELECT d.*, ud.can_edit_memory AS ud_can_edit_memory, ud.role AS ud_role
        FROM user_departments ud
        JOIN departments d ON d.id = ud.department_id
        WHERE ud.user_id = ? AND d.enabled = 1
        ORDER BY d.sort_order ASC, d.id ASC`,
     )
-    .all(user.id) as Array<DepartmentRow & { ud_can_edit_memory: number }>
-  return rows.map((row) => toView(row, Number(row.ud_can_edit_memory) === 1))
+    .all(user.id) as Array<DepartmentRow & { ud_can_edit_memory: number; ud_role?: string }>
+  return rows.map((row) => {
+    const role = normalizeRole(row.ud_role, row.ud_can_edit_memory)
+    return toView(row, role === 'lead', role)
+  })
+}
+
+function normalizeRole(rawRole: unknown, canEditMemory: unknown): DepartmentRole {
+  const role = String(rawRole ?? '')
+  if (role === 'read' || role === 'write' || role === 'lead') return role
+  // 旧库无 role 列值：按 can_edit_memory 回退
+  return Number(canEditMemory) === 1 ? 'lead' : 'write'
+}
+
+// 用户在指定部门的角色（admin => lead；默认成员/未授权 => none）
+export function getDepartmentRole(
+  db: Db,
+  user: AuthUser | null | undefined,
+  deptId: number,
+): 'none' | DepartmentRole {
+  if (!isActiveUser(user)) return 'none'
+  if (isDefaultMemberUser(user)) return 'none'
+  const row = getDepartmentRow(db, deptId)
+  if (!row) return 'none'
+  if (Number(user.is_admin) === 1) return 'lead'
+  if (Number(row.enabled) !== 1) return 'none'
+  if (!Number.isInteger(user.id) || user.id <= 0) return 'none'
+  const grant = db
+    .prepare(
+      `SELECT role, can_edit_memory FROM user_departments WHERE user_id = ? AND department_id = ? LIMIT 1`,
+    )
+    .get(user.id, deptId) as { role?: string; can_edit_memory?: number } | undefined
+  if (!grant) return 'none'
+  return normalizeRole(grant.role, grant.can_edit_memory)
+}
+
+// 可写部门业务与成果库（write / lead / admin）
+export function canWriteDepartment(
+  db: Db,
+  user: AuthUser | null | undefined,
+  deptId: number,
+): boolean {
+  const role = getDepartmentRole(db, user, deptId)
+  return role === 'write' || role === 'lead'
+}
+
+// 部门负责人（可编辑部门记忆与删除成果）
+export function canLeadDepartment(
+  db: Db,
+  user: AuthUser | null | undefined,
+  deptId: number,
+): boolean {
+  return getDepartmentRole(db, user, deptId) === 'lead'
 }
 
 export function canAccessDepartment(db: Db, user: AuthUser | null | undefined, deptId: number): boolean {
-  if (!isActiveUser(user)) return false
-  if (isDefaultMemberUser(user)) return false
-  const row = getDepartmentRow(db, deptId)
-  if (!row) return false
-  if (Number(user.is_admin) === 1) return true
-  if (Number(row.enabled) !== 1) return false
-  if (!Number.isInteger(user.id) || user.id <= 0) return false
-  const grant = db
-    .prepare(`SELECT 1 AS ok FROM user_departments WHERE user_id = ? AND department_id = ? LIMIT 1`)
-    .get(user.id, deptId) as { ok?: number } | undefined
-  return Boolean(grant)
+  return getDepartmentRole(db, user, deptId) !== 'none'
 }
 
+// 部门记忆编辑权与部门负责人对齐
 export function canEditDepartmentMemory(
   db: Db,
   user: AuthUser | null | undefined,
   deptId: number,
 ): boolean {
-  if (!isActiveUser(user)) return false
-  if (isDefaultMemberUser(user)) return false
-  const row = getDepartmentRow(db, deptId)
-  if (!row) return false
-  if (Number(user.is_admin) === 1) return true
-  if (Number(row.enabled) !== 1) return false
-  if (!Number.isInteger(user.id) || user.id <= 0) return false
-  const grant = db
-    .prepare(
-      `SELECT can_edit_memory FROM user_departments WHERE user_id = ? AND department_id = ? LIMIT 1`,
-    )
-    .get(user.id, deptId) as { can_edit_memory?: number } | undefined
-  return Boolean(grant) && Number(grant?.can_edit_memory) === 1
+  return canLeadDepartment(db, user, deptId)
 }
 
 export interface CreateDepartmentInput {
@@ -417,6 +453,7 @@ export interface DepartmentUserView {
   username: string
   displayName: string
   canEditMemory: boolean
+  role?: DepartmentRole
 }
 
 export function listDepartmentUsers(db: Db, deptId: number): DepartmentUserView[] {
@@ -424,7 +461,7 @@ export function listDepartmentUsers(db: Db, deptId: number): DepartmentUserView[
   const rows = db
     .prepare(
       `SELECT u.id AS user_id, u.username AS username, u.display_name AS display_name,
-              ud.can_edit_memory AS can_edit_memory
+              ud.can_edit_memory AS can_edit_memory, ud.role AS role
        FROM user_departments ud
        JOIN users u ON u.id = ud.user_id
        WHERE ud.department_id = ?
@@ -435,21 +472,28 @@ export function listDepartmentUsers(db: Db, deptId: number): DepartmentUserView[
     username: string
     display_name: string
     can_edit_memory: number
+    role?: string
   }>
-  return rows.map((r) => ({
-    userId: Number(r.user_id),
-    username: r.username,
-    displayName: r.display_name,
-    canEditMemory: Number(r.can_edit_memory) === 1,
-  }))
+  return rows.map((r) => {
+    const role = normalizeRole(r.role, r.can_edit_memory)
+    return {
+      userId: Number(r.user_id),
+      username: r.username,
+      displayName: r.display_name,
+      canEditMemory: role === 'lead',
+      role,
+    }
+  })
 }
 
 export interface DepartmentUserGrant {
   userId: number
+  role?: DepartmentRole
   canEditMemory?: boolean
 }
 
-// 全量替换某部门的用户授权列表（事务内先清后插）
+// 全量替换某部门的用户授权列表（事务内先清后插）；can_edit_memory 与 role 同步
+// 返回值保持既有 PUT 响应契约（不含 role），role 请从 listDepartmentUsers / matrix 读取
 export function setDepartmentUsers(
   db: Db,
   deptId: number,
@@ -458,7 +502,7 @@ export function setDepartmentUsers(
   requireDepartmentRow(db, deptId)
   if (!Array.isArray(grants)) throw new Error('用户授权列表必须是数组')
   const seen = new Set<number>()
-  const normalized: Array<{ userId: number; canEditMemory: number }> = []
+  const normalized: Array<{ userId: number; role: DepartmentRole; canEditMemory: number }> = []
   for (const grant of grants) {
     const userId = Number(grant?.userId)
     if (!Number.isInteger(userId) || userId <= 0) throw new Error('用户授权包含无效用户编号')
@@ -468,17 +512,146 @@ export function setDepartmentUsers(
       | { id: number }
       | undefined
     if (!userRow) throw new Error(`用户 #${userId} 不存在`)
-    normalized.push({ userId, canEditMemory: grant.canEditMemory ? 1 : 0 })
+    const role = resolveGrantRole(grant)
+    normalized.push({ userId, role, canEditMemory: role === 'lead' ? 1 : 0 })
   }
   const run = db.transaction(() => {
     db.prepare(`DELETE FROM user_departments WHERE department_id = ?`).run(deptId)
     const insert = db.prepare(
-      `INSERT INTO user_departments (user_id, department_id, can_edit_memory) VALUES (?, ?, ?)`,
+      `INSERT INTO user_departments (user_id, department_id, can_edit_memory, role) VALUES (?, ?, ?, ?)`,
     )
-    for (const item of normalized) insert.run(item.userId, deptId, item.canEditMemory)
+    for (const item of normalized) insert.run(item.userId, deptId, item.canEditMemory, item.role)
   })
   run()
-  return listDepartmentUsers(db, deptId)
+  return listDepartmentUsers(db, deptId).map(({ role: _role, ...rest }) => rest)
+}
+
+function resolveGrantRole(grant: DepartmentUserGrant): DepartmentRole {
+  const raw = String(grant?.role ?? '')
+  if (raw === 'read' || raw === 'write' || raw === 'lead') return raw
+  if (raw && raw !== 'none') throw new Error(`无效的部门角色：${raw}`)
+  // 未显式传 role 时按旧的 canEditMemory 布尔语义回退（true => lead，否则 write）
+  return grant?.canEditMemory ? 'lead' : 'write'
+}
+
+export interface DepartmentRoleMatrixUser {
+  id: number
+  username: string
+  displayName: string
+  isAdmin: boolean
+  active: boolean
+}
+
+export interface DepartmentRoleMatrixDept {
+  id: number
+  code: string
+  name: string
+  enabled: boolean
+}
+
+export interface DepartmentRoleMatrix {
+  users: DepartmentRoleMatrixUser[]
+  departments: DepartmentRoleMatrixDept[]
+  roles: Record<string, Record<string, 'none' | DepartmentRole>>
+}
+
+// 全量 User × Department 角色矩阵（管理员专属视图）
+export function getDepartmentRoleMatrix(db: Db): DepartmentRoleMatrix {
+  const userRows = db
+    .prepare(`SELECT id, username, display_name, is_admin, active FROM users ORDER BY id ASC`)
+    .all() as Array<{
+    id: number
+    username: string
+    display_name: string
+    is_admin: number
+    active: number
+  }>
+  const deptRows = db
+    .prepare(`SELECT id, code, name, enabled FROM departments ORDER BY sort_order ASC, id ASC`)
+    .all() as Array<{ id: number; code: string; name: string; enabled: number }>
+  const grantRows = db
+    .prepare(`SELECT user_id, department_id, role, can_edit_memory FROM user_departments`)
+    .all() as Array<{
+    user_id: number
+    department_id: number
+    role?: string
+    can_edit_memory: number
+  }>
+  const grantMap = new Map<string, DepartmentRole>()
+  for (const g of grantRows) {
+    grantMap.set(`${g.user_id}:${g.department_id}`, normalizeRole(g.role, g.can_edit_memory))
+  }
+  const roles: Record<string, Record<string, 'none' | DepartmentRole>> = {}
+  for (const u of userRows) {
+    const perDept: Record<string, 'none' | DepartmentRole> = {}
+    for (const d of deptRows) {
+      if (Number(u.is_admin) === 1) perDept[String(d.id)] = 'lead'
+      else perDept[String(d.id)] = grantMap.get(`${u.id}:${d.id}`) ?? 'none'
+    }
+    roles[String(u.id)] = perDept
+  }
+  return {
+    users: userRows.map((u) => ({
+      id: Number(u.id),
+      username: u.username,
+      displayName: u.display_name,
+      isAdmin: Number(u.is_admin) === 1,
+      active: Number(u.active) === 1,
+    })),
+    departments: deptRows.map((d) => ({
+      id: Number(d.id),
+      code: d.code,
+      name: d.name,
+      enabled: Number(d.enabled) === 1,
+    })),
+    roles,
+  }
+}
+
+// 按矩阵写入角色（none 删除授权；其余 upsert 并同步 can_edit_memory）
+export function setDepartmentRoleMatrix(
+  db: Db,
+  roles: Record<string, Record<string, string>>,
+): DepartmentRoleMatrix {
+  if (!roles || typeof roles !== 'object' || Array.isArray(roles)) {
+    throw new Error('roles 必须是 { 用户编号: { 部门编号: 角色 } } 对象')
+  }
+  const entries: Array<{ userId: number; deptId: number; role: 'none' | DepartmentRole }> = []
+  for (const [userIdRaw, perDept] of Object.entries(roles)) {
+    const userId = Number(userIdRaw)
+    if (!Number.isInteger(userId) || userId <= 0) throw new Error(`无效的用户编号：${userIdRaw}`)
+    const userRow = db.prepare(`SELECT id FROM users WHERE id = ?`).get(userId) as
+      | { id: number }
+      | undefined
+    if (!userRow) throw new Error(`用户 #${userId} 不存在`)
+    if (!perDept || typeof perDept !== 'object') continue
+    for (const [deptIdRaw, roleRaw] of Object.entries(perDept)) {
+      const deptId = Number(deptIdRaw)
+      if (!Number.isInteger(deptId) || deptId <= 0) throw new Error(`无效的部门编号：${deptIdRaw}`)
+      const role = String(roleRaw ?? 'none')
+      if (role !== 'none' && role !== 'read' && role !== 'write' && role !== 'lead') {
+        throw new Error(`无效的部门角色：${role}`)
+      }
+      entries.push({ userId, deptId, role })
+    }
+  }
+  const run = db.transaction(() => {
+    const del = db.prepare(
+      `DELETE FROM user_departments WHERE user_id = ? AND department_id = ?`,
+    )
+    const upsert = db.prepare(
+      `INSERT INTO user_departments (user_id, department_id, can_edit_memory, role)
+       VALUES (?, ?, ?, ?)
+       ON CONFLICT(user_id, department_id) DO UPDATE SET can_edit_memory = excluded.can_edit_memory, role = excluded.role`,
+    )
+    for (const e of entries) {
+      requireDepartmentRow(db, e.deptId)
+      if (e.role === 'none') del.run(e.userId, e.deptId)
+      else upsert.run(e.userId, e.deptId, e.role === 'lead' ? 1 : 0, e.role)
+    }
+  })
+  run()
+  return getDepartmentRoleMatrix(db)
 }
 
 export type LineDiffOp = { kind: 'same' | 'add' | 'del'; line: string }

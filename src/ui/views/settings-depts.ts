@@ -4,7 +4,7 @@
  * 导出的 JS 片段被 settings.ts 拼进同一个闭包，复用 $、$$、esc、TV 等辅助，并调用 sdInit。
  */
 export const settingsDeptsJs = String.raw`
-var sdState={depts:[],plugins:[],spaces:[],loading:false};
+var sdState={depts:[],plugins:[],spaces:[],matrix:null,matrixLoading:false,loading:false};
 function sdIcon(name,fb){
   try{return (typeof TV.icon==='function'&&TV.icon(name||'folder'))||fb||''}catch(e){return fb||''}
 }
@@ -54,7 +54,63 @@ async function sdLoad(){
     var box=$('#sdList');if(box)box.innerHTML='<p class="tv-error">部门板块加载失败：'+esc(e.message||'请稍后重试')+'</p>';
     return;
   }
-  sdState.loading=false;sdRenderList();
+  sdState.loading=false;sdRenderList();sdLoadMatrix();
+}
+function sdRoleOptions(role){
+  var opts=[['none','无权限'],['read','只读'],['write','读写'],['lead','负责人']];
+  return opts.map(function(o){return '<option value="'+o[0]+'"'+(String(role||'none')===o[0]?' selected':'')+'>'+o[1]+'</option>'}).join('');
+}
+function sdMatrixRender(){
+  var box=$('#sdMatrixCard');if(!box)return;
+  if(sdState.matrixLoading){box.innerHTML='<div class="tv-muted">正在加载权限矩阵…</div>';return}
+  var m=sdState.matrix;
+  var html='<div class="tv-row" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:8px"><b>成员 × 部门权限矩阵</b>'
+    +'<span class="tv-muted">按成员逐部门选择无权限、只读、读写或负责人，保存后立即生效</span><span style="flex:1"></span>'
+    +'<button type="button" class="tv-btn tv-btn-primary" id="sdMatrixSave">保存权限矩阵</button></div>';
+  if(!m||!Array.isArray(m.users)||!m.users.length||!Array.isArray(m.departments)||!m.departments.length){
+    box.innerHTML=html+'<p class="tv-muted">还没有可配置的成员或部门板块。</p>';return;
+  }
+  html+='<div style="overflow-x:auto"><table class="tv-table"><thead><tr><th>成员</th>'
+    +m.departments.map(function(d){return '<th>'+esc(d.name||d.code||('部门 #'+d.id))+'</th>'}).join('')+'</tr></thead><tbody>';
+  m.users.forEach(function(u){
+    var uid=String(u.id);var rowRoles=(m.roles&&m.roles[uid])||{};
+    html+='<tr><td><b>'+esc(u.displayName||u.username||('成员 #'+u.id))+'</b><div class="tv-muted">'+esc(u.username||'')
+      +(u.isAdmin?' · 管理员':'')+(u.active?'':' · 已停用')+'</div></td>';
+    m.departments.forEach(function(d){
+      var did=String(d.id);var role=rowRoles[did]||'none';
+      html+='<td><select class="tv-select" data-sd-mx-user="'+esc(uid)+'" data-sd-mx-dept="'+esc(did)+'">'+sdRoleOptions(role)+'</select></td>';
+    });
+    html+='</tr>';
+  });
+  box.innerHTML=html+'</tbody></table></div>';
+  var btn=$('#sdMatrixSave',box);if(btn)btn.onclick=function(){sdSaveMatrix(btn)};
+}
+async function sdLoadMatrix(){
+  sdState.matrixLoading=true;sdMatrixRender();
+  try{
+    var m=await TV.api('GET','/api/departments/matrix');
+    sdState.matrix=m||null;
+  }catch(e){
+    sdState.matrixLoading=false;
+    var box=$('#sdMatrixCard');if(box)box.innerHTML='<p class="tv-error">权限矩阵加载失败：'+esc(e.message||'请稍后重试')+'</p>';
+    return;
+  }
+  sdState.matrixLoading=false;sdMatrixRender();
+}
+async function sdSaveMatrix(btn){
+  var box=$('#sdMatrixCard');if(!box)return;
+  var roles={};
+  $$('[data-sd-mx-user]',box).forEach(function(sel){
+    var uid=sel.getAttribute('data-sd-mx-user'),did=sel.getAttribute('data-sd-mx-dept');
+    if(!roles[uid])roles[uid]={};
+    roles[uid][did]=String(sel.value||'none');
+  });
+  btn.disabled=true;btn.textContent='保存中…';
+  try{
+    var m=await TV.api('PUT','/api/departments/matrix',{roles:roles});
+    sdState.matrix=m||{users:(sdState.matrix&&sdState.matrix.users)||[],departments:(sdState.matrix&&sdState.matrix.departments)||[],roles:roles};
+    TV.toast('权限矩阵已保存','ok');sdMatrixRender();
+  }catch(e){btn.disabled=false;btn.textContent='保存权限矩阵';TV.toast(e.message||'保存失败','err')}
 }
 function sdFindDept(id){return (sdState.depts||[]).filter(function(d){return Number(d.id)===Number(id)})[0]||null}
 function sdDeptModal(dept){
@@ -154,7 +210,8 @@ function sdInit(root){
       +'<b>部门板块</b><span class="tv-muted">自定义部门入口、启用的业务插件、关联资料空间与成员权限</span><span style="flex:1"></span>'
       +'<button type="button" class="tv-btn tv-btn-ghost" id="sdRefresh">刷新</button>'
       +'<button type="button" class="tv-btn tv-btn-primary" id="sdAdd">+ 新增部门板块</button></div>'
-      +'<div id="sdList" class="tv-list"></div>';
+      +'<div id="sdList" class="tv-list"></div>'
+      +'<div id="sdMatrixCard" style="margin-top:14px;padding-top:12px;border-top:1px solid var(--border)"></div>';
   }
   var tabs=$('#stTabs',root);
   if(tabs)tabs.onclick=function(ev){

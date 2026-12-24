@@ -496,6 +496,78 @@ CREATE TABLE IF NOT EXISTS doc_templates (
   created_by TEXT NOT NULL,
   updated_at INTEGER NOT NULL
 );
+
+-- ==================== 8. V1.2 增量：文件库、入库任务、版本链与部门成果库 ====================
+CREATE TABLE IF NOT EXISTS file_blobs (
+  hash TEXT PRIMARY KEY,
+  original_name TEXT NOT NULL,
+  file_ext TEXT NOT NULL DEFAULT '',
+  mime_type TEXT NOT NULL DEFAULT 'application/octet-stream',
+  byte_size INTEGER NOT NULL DEFAULT 0,
+  space_id INTEGER REFERENCES mount_spaces(id) ON DELETE SET NULL,
+  department_id INTEGER REFERENCES departments(id) ON DELETE SET NULL,
+  origin TEXT NOT NULL DEFAULT 'upload' CHECK(origin IN ('upload','chat','generated')),
+  created_by TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS ingest_jobs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  job_type TEXT NOT NULL CHECK(job_type IN ('blob_import','space_scan','file_reindex')),
+  space_id INTEGER REFERENCES mount_spaces(id) ON DELETE CASCADE,
+  department_id INTEGER REFERENCES departments(id) ON DELETE SET NULL,
+  blob_hash TEXT NOT NULL DEFAULT '',
+  rel_path TEXT NOT NULL DEFAULT '',
+  original_name TEXT NOT NULL DEFAULT '',
+  ingest_mode TEXT NOT NULL DEFAULT 'kb_only',
+  version_group_id TEXT NOT NULL DEFAULT '',
+  version_label TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'queued' CHECK(status IN ('queued','running','done','ocr_held','failed','cancelled')),
+  priority INTEGER NOT NULL DEFAULT 10,
+  est_ocr_pages INTEGER NOT NULL DEFAULT 0,
+  error_msg TEXT NOT NULL DEFAULT '',
+  result_doc_id INTEGER,
+  result_draft_id INTEGER,
+  created_by TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_ingest_jobs_queue ON ingest_jobs(status, priority DESC, id ASC);
+
+CREATE TABLE IF NOT EXISTS asset_versions (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  target_type TEXT NOT NULL CHECK(target_type IN ('company_cert','registered_staff','kb_doc','output_file')),
+  version_group_id TEXT NOT NULL,
+  record_id INTEGER NOT NULL,
+  version_no INTEGER NOT NULL,
+  version_label TEXT NOT NULL DEFAULT '',
+  source_ref TEXT NOT NULL DEFAULT '',
+  effective_date TEXT NOT NULL DEFAULT '',
+  is_latest INTEGER NOT NULL DEFAULT 1,
+  note TEXT NOT NULL DEFAULT '',
+  created_by TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_asset_versions_group ON asset_versions(target_type, version_group_id, version_no DESC);
+
+CREATE TABLE IF NOT EXISTS workspace_files (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  department_id INTEGER NOT NULL REFERENCES departments(id) ON DELETE CASCADE,
+  file_name TEXT NOT NULL,
+  rel_path TEXT NOT NULL,
+  file_ext TEXT NOT NULL,
+  mime_type TEXT NOT NULL DEFAULT 'application/octet-stream',
+  byte_size INTEGER NOT NULL DEFAULT 0,
+  source_inputs_json TEXT NOT NULL DEFAULT '[]',
+  version_group_id TEXT NOT NULL DEFAULT '',
+  version_no INTEGER NOT NULL DEFAULT 1,
+  is_latest INTEGER NOT NULL DEFAULT 1,
+  description TEXT NOT NULL DEFAULT '',
+  created_by TEXT NOT NULL,
+  updated_at INTEGER NOT NULL,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_workspace_files_dept ON workspace_files(department_id, is_latest, updated_at DESC);
 `
 
 // 旧库缺列清单（幂等 ALTER TABLE 迁移；chat_base_url 用空默认值以便从旧列复制）
@@ -526,6 +598,26 @@ const CHAT_SESSIONS_MIGRATE_COLUMNS: Array<[string, string]> = [
   ['chat_mode', `TEXT NOT NULL DEFAULT 'strict_kb'`],
 ]
 
+// V1.2 增量列（全部幂等 ALTER TABLE）
+const MOUNT_SPACES_MIGRATE_COLUMNS: Array<[string, string]> = [
+  ['source_type', `TEXT NOT NULL DEFAULT 'local'`],
+  ['remote_host', `TEXT NOT NULL DEFAULT ''`],
+  ['remote_share', `TEXT NOT NULL DEFAULT ''`],
+  ['remote_subpath', `TEXT NOT NULL DEFAULT ''`],
+  ['remote_user', `TEXT NOT NULL DEFAULT ''`],
+  ['remote_pass_enc', `TEXT NOT NULL DEFAULT ''`],
+]
+
+const USER_DEPARTMENTS_MIGRATE_COLUMNS: Array<[string, string]> = [
+  ['role', `TEXT NOT NULL DEFAULT ''`],
+]
+
+const VERSION_CHAIN_MIGRATE_COLUMNS: Array<[string, string]> = [
+  ['version_group_id', `TEXT NOT NULL DEFAULT ''`],
+  ['version_label', `TEXT NOT NULL DEFAULT ''`],
+  ['is_latest', `INTEGER NOT NULL DEFAULT 1`],
+]
+
 function ensureColumns(db: Db, table: string, columns: Array<[string, string]>): void {
   const existing = new Set(
     (db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>).map((c) => c.name),
@@ -535,6 +627,15 @@ function ensureColumns(db: Db, table: string, columns: Array<[string, string]>):
       db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${def}`)
     }
   }
+}
+
+// 旧库部门授权补角色：可编辑记忆 => lead，其余既有授权 => write（仅补空值，幂等）
+function migrateDepartmentRoles(db: Db): void {
+  db.prepare(
+    `UPDATE user_departments
+     SET role = CASE WHEN can_edit_memory = 1 THEN 'lead' ELSE 'write' END
+     WHERE role = '' OR role IS NULL`,
+  ).run()
 }
 
 // 旧库单端点配置迁移到三模型新列（仅当新列为空时复制，保持幂等）
@@ -557,6 +658,12 @@ export function initSchema(db: Db, now: number = Date.now()): void {
   ensureColumns(db, 'app_settings', APP_SETTINGS_MIGRATE_COLUMNS)
   ensureColumns(db, 'sessions', SESSIONS_MIGRATE_COLUMNS)
   ensureColumns(db, 'chat_sessions', CHAT_SESSIONS_MIGRATE_COLUMNS)
+  ensureColumns(db, 'mount_spaces', MOUNT_SPACES_MIGRATE_COLUMNS)
+  ensureColumns(db, 'user_departments', USER_DEPARTMENTS_MIGRATE_COLUMNS)
+  ensureColumns(db, 'kb_documents', VERSION_CHAIN_MIGRATE_COLUMNS)
+  ensureColumns(db, 'company_certs', VERSION_CHAIN_MIGRATE_COLUMNS)
+  ensureColumns(db, 'registered_staff', VERSION_CHAIN_MIGRATE_COLUMNS)
+  migrateDepartmentRoles(db)
   seedDefaults(db, now)
   migrateLegacySettings(db)
 }

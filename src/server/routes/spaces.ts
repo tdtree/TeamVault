@@ -1,16 +1,32 @@
 import { createHash } from 'node:crypto'
+import { Readable } from 'node:stream'
 import { createLlmClient, loadLlmConfig } from '../../ai/llm-client.js'
 import { createNasLedgerCallback } from '../../ai/ingest.js'
+import { decryptSecret, encryptSecret, getSecretKey } from '../../auth/crypto.js'
 import {
   assertSpaceAccess,
   canAccessSpace,
   getSpaceScope,
   hasFeature,
+  parseDeptSpaceIds,
   PERMISSION_DENIED_ERROR,
 } from '../../auth/permissions.js'
 import type { SessionUserRow } from '../../auth/session.js'
+import { canWriteDepartment } from '../../departments/service.js'
+import {
+  cancelIngestJob,
+  confirmOcrJob,
+  enqueueIngestJob,
+  getIngestJobRow,
+  getIngestJobStats,
+  listIngestJobs,
+  type IngestJobStats,
+} from '../../ingest-fs/job-queue.js'
+import { browseNasDirs } from '../../ingest-fs/nas-connector.js'
 import { getScanProgress, scanSpace } from '../../ingest-fs/scanner.js'
 import type { ParseOptions } from '../../ingest-fs/parser.js'
+import { parseMultipart } from '../multipart.js'
+import { saveBlobStream } from '../../perf/stream-blob.js'
 import { chunkMarkdown } from '../../kb/chunker.js'
 import {
   deleteDocument,
@@ -90,6 +106,75 @@ function loadSpace(ctx: ApiContext, id: number): MountSpaceRow {
     | undefined
   if (!row) throw ctx.fail(404, `挂载空间 #${id} 不存在`)
   return row
+}
+
+interface SpaceFileStats {
+  total: number
+  indexed: number
+  skipped: number
+  encrypted_skipped: number
+  ocr_capped: number
+  error: number
+}
+
+function emptyFileStats(): SpaceFileStats {
+  return { total: 0, indexed: 0, skipped: 0, encrypted_skipped: 0, ocr_capped: 0, error: 0 }
+}
+
+// 永不回传加密密文：只暴露是否已保存远程密码
+function sanitizeSpace(row: any): any {
+  if (!row || typeof row !== 'object') return row
+  const { remote_pass_enc, ...rest } = row
+  return { ...rest, has_remote_pass: Boolean(remote_pass_enc) }
+}
+
+function deriveSpaceCode(name: string, index: number): string {
+  const base = String(name ?? '')
+    .replace(/[\\/\s]+/g, '_')
+    .replace(/[^0-9A-Za-z_\-\u4e00-\u9fff]/g, '')
+    .slice(0, 40)
+  return base || `space_${index + 1}`
+}
+
+function normalizeTreePath(raw: unknown): string {
+  const text = String(raw ?? '')
+    .replace(/\\/g, '/')
+    .trim()
+  if (!text || text === '/' || text === '.') return ''
+  if (text.split('/').some((seg) => seg === '..')) {
+    throw new Error('路径非法：不允许包含上跳目录')
+  }
+  return text.replace(/^\/+|\/+$/g, '')
+}
+
+function extOfName(name: string): string {
+  const base = String(name ?? '').replace(/\\/g, '/').split('/').pop() ?? ''
+  const idx = base.lastIndexOf('.')
+  return idx > 0 ? base.slice(idx + 1).toLowerCase() : ''
+}
+
+function mimeOfExt(ext: string): string {
+  const map: Record<string, string> = {
+    pdf: 'application/pdf',
+    txt: 'text/plain',
+    md: 'text/markdown',
+    csv: 'text/csv',
+    json: 'application/json',
+    png: 'image/png',
+    jpg: 'image/jpeg',
+    jpeg: 'image/jpeg',
+    webp: 'image/webp',
+    doc: 'application/msword',
+    docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    xls: 'application/vnd.ms-excel',
+    xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    ppt: 'application/vnd.ms-powerpoint',
+    pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+    dwg: 'application/acad',
+    dxf: 'application/dxf',
+    zip: 'application/zip',
+  }
+  return map[String(ext ?? '').toLowerCase()] || 'application/octet-stream'
 }
 
 // 兼容不同工厂签名：优先对象依赖，其次 (db, deps)
@@ -190,7 +275,223 @@ export function registerSpacesRoutes(router: Router, _appCtx: AppContext): void 
         )
         .all(...ids) as MountSpaceRow[]
     }
-    ctx.ok(rows)
+    // PM-2：单条 GROUP BY 聚合全部空间文件状态计数，避免逐空间 N+1 查询
+    const statRows = ctx.db
+      .prepare(
+        `SELECT space_id, status, COUNT(*) AS cnt FROM indexed_files GROUP BY space_id, status`,
+      )
+      .all() as Array<{ space_id: number; status: string; cnt: number }>
+    const statsBySpace = new Map<number, SpaceFileStats>()
+    for (const stat of statRows) {
+      const sid = Number(stat.space_id)
+      const bucket = statsBySpace.get(sid) ?? emptyFileStats()
+      const count = Number(stat.cnt) || 0
+      if (
+        stat.status === 'indexed' ||
+        stat.status === 'skipped' ||
+        stat.status === 'encrypted_skipped' ||
+        stat.status === 'ocr_capped' ||
+        stat.status === 'error'
+      ) {
+        bucket[stat.status] = count
+      }
+      bucket.total += count
+      statsBySpace.set(sid, bucket)
+    }
+    ctx.ok(
+      rows.map((row) => ({
+        ...sanitizeSpace(row),
+        file_stats: statsBySpace.get(Number(row.id)) ?? emptyFileStats(),
+      })),
+    )
+  })
+
+  // 管理员目录浏览器：本地 / SMB / WebDAV 统一入口
+  router.add('POST', '/api/spaces/browse-dirs', async (ctx) => {
+    requireAdmin(ctx)
+    const body = await ctx.readJson()
+    try {
+      const rawSpaceId = body?.spaceId ?? body?.space_id
+      let saved: MountSpaceRow | null = null
+      if (rawSpaceId !== undefined && rawSpaceId !== null && rawSpaceId !== '') {
+        const sid = Number(rawSpaceId)
+        if (!Number.isInteger(sid) || sid <= 0) throw new Error('无效的空间编号')
+        saved = loadSpace(ctx, sid)
+      }
+      const kind =
+        asText(body?.type ?? body?.sourceType ?? body?.source_type ?? saved?.source_type) || 'local'
+      let password = String(
+        body?.password ?? body?.pass ?? body?.remotePass ?? body?.remote_pass ?? '',
+      )
+      if (!password && saved?.remote_pass_enc) {
+        const key = ctx.secretKey ?? getSecretKey(ctx.dataDir)
+        try {
+          password = decryptSecret(saved.remote_pass_enc, key)
+        } catch {
+          throw new Error('已保存的远程密码解密失败，请重新输入')
+        }
+      }
+      const rootDirsRaw = body?.rootDirs ?? body?.root_dirs
+      const input: any = {
+        type: kind,
+        rootDirs: Array.isArray(rootDirsRaw) ? rootDirsRaw : undefined,
+        subPath: body?.subPath ?? body?.subpath ?? saved?.remote_subpath ?? undefined,
+        host: body?.host ?? body?.remoteHost ?? body?.remote_host ?? saved?.remote_host ?? '',
+        share: body?.share ?? body?.remoteShare ?? body?.remote_share ?? saved?.remote_share ?? '',
+        endpointUrl:
+          body?.endpointUrl ??
+          body?.endpoint_url ??
+          body?.endpoint ??
+          body?.host ??
+          body?.remoteHost ??
+          saved?.remote_host ??
+          '',
+        user: body?.user ?? body?.remoteUser ?? body?.remote_user ?? saved?.remote_user ?? '',
+        password,
+      }
+      const entries = await browseNasDirs(input, { fetchImpl: ctx.fetchImpl })
+      ctx.ok({ dirs: entries, entries })
+    } catch (err: any) {
+      if (err?.status) throw err
+      throw ctx.fail(400, String(err?.message ?? '浏览目录失败'))
+    }
+  })
+
+  // 批量挂载目录：创建空间 → 绑定部门 → 入队异步空间扫描
+  router.add('POST', '/api/spaces/batch', async (ctx) => {
+    const user = requireAdmin(ctx)
+    const body = await ctx.readJson()
+    const folders = Array.isArray(body?.folders)
+      ? body.folders
+      : Array.isArray(body?.items)
+        ? body.items
+        : Array.isArray(body)
+          ? body
+          : null
+    if (!folders || folders.length === 0) throw ctx.fail(400, '请提供待批量挂载的文件夹列表')
+    const now = ctx.nowMs()
+    const key = ctx.secretKey ?? getSecretKey(ctx.dataDir)
+    const created: any[] = []
+    try {
+      const tx = ctx.db.transaction(() => {
+        for (let i = 0; i < folders.length; i++) {
+          const folder = folders[i] ?? {}
+          const name = asText(folder.name)
+          if (!name) throw new Error(`第 ${i + 1} 个文件夹缺少名称`)
+          let baseCode = asText(folder.code) || deriveSpaceCode(name, i)
+          let code = baseCode
+          let suffix = 2
+          while (ctx.db.prepare(`SELECT 1 AS ok FROM mount_spaces WHERE code = ? LIMIT 1`).get(code)) {
+            code = `${baseCode}_${suffix++}`
+          }
+          const ingestMode = asText(folder.ingestMode ?? folder.ingest_mode) || 'kb_only'
+          if (!INGEST_MODES.includes(ingestMode)) {
+            throw new Error('入库模式只能为 kb_only、ledger_inbox 或 both')
+          }
+          const sourceType = (asText(folder.sourceType ?? folder.source_type) || 'local').toLowerCase()
+          const hostMountPath = asText(folder.hostMountPath ?? folder.host_mount_path)
+          const remoteHost = asText(folder.remoteHost ?? folder.remote_host)
+          const remoteShare = asText(folder.remoteShare ?? folder.remote_share)
+          const remoteSubpath = asText(
+            folder.remoteSubpath ?? folder.remote_subpath ?? folder.remoteSubPath,
+          )
+          const remoteUser = asText(folder.remoteUser ?? folder.remote_user ?? folder.user)
+          const remotePassRaw = String(
+            folder.remotePass ?? folder.remote_pass ?? folder.password ?? '',
+          )
+          const remotePassEnc = remotePassRaw ? encryptSecret(remotePassRaw, key) : ''
+          const allowCloudOcr = asFlag(folder.allowCloudOcr ?? folder.allow_cloud_ocr, 1)
+          const info = ctx.db
+            .prepare(
+              `INSERT INTO mount_spaces (
+                 code, name, host_mount_path, lan_path_prefix, ingest_mode, inbox_hints,
+                 allow_cloud_ocr, enabled, last_scan_at, created_at,
+                 source_type, remote_host, remote_share, remote_subpath, remote_user, remote_pass_enc
+               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?)`,
+            )
+            .run(
+              code,
+              name,
+              hostMountPath,
+              asText(folder.lanPathPrefix ?? folder.lan_path_prefix),
+              ingestMode,
+              asText(folder.inboxHints ?? folder.inbox_hints) ||
+                'contract,invoice,payment,quote,expiration',
+              allowCloudOcr,
+              asFlag(folder.enabled, 1),
+              now,
+              sourceType,
+              remoteHost,
+              remoteShare,
+              remoteSubpath,
+              remoteUser,
+              remotePassEnc,
+            )
+          const spaceId = Number(info.lastInsertRowid)
+
+          const deptRaw = Array.isArray(folder.departmentIds)
+            ? folder.departmentIds
+            : Array.isArray(folder.department_ids)
+              ? folder.department_ids
+              : []
+          for (const rawDeptId of deptRaw) {
+            const deptId = Number(rawDeptId)
+            if (!Number.isInteger(deptId) || deptId <= 0) continue
+            const dept = ctx.db
+              .prepare(`SELECT id, nas_space_ids_json FROM departments WHERE id = ?`)
+              .get(deptId) as { id: number; nas_space_ids_json: string } | undefined
+            if (!dept) continue
+            const spaceIds = parseDeptSpaceIds(dept.nas_space_ids_json)
+            if (!spaceIds.includes(spaceId)) {
+              spaceIds.push(spaceId)
+              ctx.db
+                .prepare(
+                  `UPDATE departments SET nas_space_ids_json = ?, updated_at = ? WHERE id = ?`,
+                )
+                .run(JSON.stringify(spaceIds), now, deptId)
+            }
+          }
+
+          const row = ctx.db.prepare(`SELECT * FROM mount_spaces WHERE id = ?`).get(spaceId)
+          created.push(sanitizeSpace(row))
+          writeAuditLog(
+            ctx.db,
+            {
+              username: user.username,
+              action: 'space_config',
+              target_type: 'mount_space',
+              target_id: spaceId,
+              summary: `批量挂载空间 #${spaceId}（${code} / ${name}）`,
+              snapshot: { code, name, sourceType, ingest_mode: ingestMode, hostMountPath },
+            },
+            now,
+          )
+        }
+      })
+      tx()
+    } catch (err: any) {
+      if (err?.status) throw err
+      throw ctx.fail(400, String(err?.message ?? '批量挂载失败'))
+    }
+
+    const jobs: any[] = []
+    for (const space of created) {
+      try {
+        jobs.push(
+          enqueueIngestJob(ctx.db, {
+            job_type: 'space_scan',
+            space_id: Number(space.id),
+            ingest_mode: space.ingest_mode,
+            created_by: user.username,
+            priority: 10,
+            nowMs: now,
+          }),
+        )
+      } catch {
+        /* 单个任务入队失败不阻断批量挂载返回 */
+      }
+    }
+    ctx.ok({ spaces: created, created, jobs })
   })
 
   router.add('POST', '/api/spaces', async (ctx) => {
@@ -331,6 +632,121 @@ export function registerSpacesRoutes(router: Router, _appCtx: AppContext): void 
     } catch (err: any) {
       throw ctx.fail(400, String(err?.message ?? '扫描空间失败'))
     }
+  })
+
+  // PM-7 Explorer 视图：单层文件夹树（严格空间权限校验）
+  router.add('GET', '/api/spaces/:id/tree', async (ctx) => {
+    const user = ctx.requireUser()
+    const id = parseId(ctx)
+    loadSpace(ctx, id)
+    if (!canAccessSpace(ctx.db, user, id)) throw ctx.fail(403, PERMISSION_DENIED_ERROR)
+    let dirPath: string
+    try {
+      dirPath = normalizeTreePath(ctx.query.get('path'))
+    } catch (err: any) {
+      throw ctx.fail(400, String(err?.message ?? '路径非法'))
+    }
+    const prefix = dirPath ? `${dirPath}/` : ''
+    const escapedPrefix = prefix.replace(/[\\%_]/g, '\\$&')
+    const rows = (
+      prefix
+        ? ctx.db
+            .prepare(
+              `SELECT * FROM indexed_files WHERE space_id = ? AND rel_path LIKE ? ESCAPE '\\'
+               ORDER BY rel_path ASC`,
+            )
+            .all(id, `${escapedPrefix}%`)
+        : ctx.db
+            .prepare(`SELECT * FROM indexed_files WHERE space_id = ? ORDER BY rel_path ASC`)
+            .all(id)
+    ) as IndexedFileRow[]
+
+    const docs = (
+      prefix
+        ? ctx.db
+            .prepare(
+              `SELECT id, indexed_file_id, source_path, title, category,
+                      version_group_id, version_label, is_latest
+                 FROM kb_documents
+                WHERE space_id = ? AND source_path LIKE ? ESCAPE '\\'
+                ORDER BY is_latest DESC, id DESC`,
+            )
+            .all(id, `${escapedPrefix}%`)
+        : ctx.db
+            .prepare(
+              `SELECT id, indexed_file_id, source_path, title, category,
+                      version_group_id, version_label, is_latest
+                 FROM kb_documents WHERE space_id = ?
+                ORDER BY is_latest DESC, id DESC`,
+            )
+            .all(id)
+    ) as Array<any>
+    const docByIndexedId = new Map<number, any>()
+    const docByPath = new Map<string, any>()
+    for (const doc of docs) {
+      if (doc.indexed_file_id !== null && doc.indexed_file_id !== undefined) {
+        const key = Number(doc.indexed_file_id)
+        if (!docByIndexedId.has(key)) docByIndexedId.set(key, doc)
+      }
+      const sp = String(doc.source_path ?? '')
+      if (sp && !docByPath.has(sp)) docByPath.set(sp, doc)
+    }
+
+    const dirMap = new Map<string, any>()
+    const files: any[] = []
+    for (const row of rows) {
+      const rel = String(row.rel_path ?? '')
+      if (prefix && !rel.startsWith(prefix)) continue
+      const rest = rel.slice(prefix.length)
+      if (!rest) continue
+      const slash = rest.indexOf('/')
+      if (slash >= 0) {
+        const dirName = rest.slice(0, slash)
+        if (!dirName) continue
+        const childPath = dirPath ? `${dirPath}/${dirName}` : dirName
+        if (!dirMap.has(childPath)) {
+          dirMap.set(childPath, {
+            name: dirName,
+            relPath: childPath,
+            path: childPath,
+            type: 'dir',
+            kind: 'dir',
+            hasChildren: true,
+          })
+        }
+        continue
+      }
+      const doc =
+        (row.id ? docByIndexedId.get(Number(row.id)) : undefined) ?? docByPath.get(rel)
+      const name = rel.split('/').pop() ?? rel
+      files.push({
+        name,
+        relPath: rel,
+        path: rel,
+        type: 'file',
+        kind: 'file',
+        id: Number(row.id),
+        file_id: Number(row.id),
+        file_ext: row.file_ext,
+        ext: row.file_ext,
+        size: Number(row.file_size),
+        file_size: Number(row.file_size),
+        mtime_ms: Number(row.mtime_ms),
+        status: row.status,
+        error_msg: row.error_msg,
+        content_hash: row.content_hash,
+        doc_id: doc ? Number(doc.id) : null,
+        title: doc?.title ?? name,
+        category: doc?.category ?? '',
+        version_group_id: doc?.version_group_id ?? '',
+        version_label: doc?.version_label ?? '',
+        is_latest: doc?.is_latest !== undefined ? Number(doc.is_latest) === 1 : true,
+        source_ref: `nas:${id}:${rel}`,
+      })
+    }
+    const dirs = [...dirMap.values()].sort((a, b) => String(a.name).localeCompare(String(b.name)))
+    files.sort((a, b) => String(a.name).localeCompare(String(b.name)))
+    ctx.ok({ spaceId: id, path: dirPath, dirs, files, items: [...dirs, ...files] })
   })
 
   router.add('GET', '/api/spaces/:id/files', async (ctx) => {
@@ -820,6 +1236,347 @@ export function registerSpacesRoutes(router: Router, _appCtx: AppContext): void 
       )
     }
     ctx.ok({ loaded: loaded.length, skipped, ids: loaded, total: KB_TEMPLATES.length })
+  })
+
+  // ==================== 批量异步导入（大文件/多文件立即入队） ====================
+
+  router.add('POST', '/api/kb/import-batch', async (ctx) => {
+    const user = ctx.requireUser()
+    const canManageKb = hasFeature(user, 'can_manage_kb')
+    const contentType = String(ctx.req.headers['content-type'] ?? '')
+    let fields: Record<string, string> = {}
+    let uploads: Array<{ field: string; filename: string; mimeType: string; buffer: Buffer }> = []
+    let jsonFiles: any[] = []
+    let body: any = {}
+    if (/multipart\/form-data/i.test(contentType)) {
+      try {
+        const parsed = await parseMultipart(ctx.req, {
+          maxFileBytes: 64 * 1024 * 1024,
+          maxTotalBytes: 192 * 1024 * 1024,
+        })
+        fields = parsed.fields ?? {}
+        uploads = parsed.files ?? []
+      } catch (err: any) {
+        throw ctx.fail(Number(err?.status) || 400, String(err?.message ?? '上传表单解析失败'))
+      }
+    } else {
+      body = await ctx.readJson()
+      jsonFiles = Array.isArray(body?.files)
+        ? body.files
+        : Array.isArray(body?.items)
+          ? body.items
+          : []
+    }
+
+    const parseOptionalId = (raw: unknown, label: string): number | null => {
+      if (raw === undefined || raw === null || raw === '') return null
+      const n = Number(raw)
+      if (!Number.isInteger(n) || n <= 0) throw ctx.fail(400, `无效的${label}`)
+      return n
+    }
+    const defaultDeptId = parseOptionalId(
+      fields.departmentId ?? fields.department_id ?? body?.departmentId ?? body?.department_id,
+      '部门编号',
+    )
+    const defaultMode =
+      asText(fields.ingestMode ?? fields.ingest_mode ?? body?.ingestMode ?? body?.ingest_mode) ||
+      'kb_only'
+    if (!INGEST_MODES.includes(defaultMode)) {
+      throw ctx.fail(400, '入库模式只能为 kb_only、ledger_inbox 或 both')
+    }
+    const defaultVersionGroup = asText(
+      fields.versionGroupId ??
+        fields.version_group_id ??
+        body?.versionGroupId ??
+        body?.version_group_id,
+    )
+    const defaultVersionLabel = asText(
+      fields.versionLabel ?? fields.version_label ?? body?.versionLabel ?? body?.version_label,
+    )
+
+    const assertDeptWritable = (deptId: number | null): void => {
+      if (canManageKb) return
+      if (deptId === null || !canWriteDepartment(ctx.db, user, deptId)) {
+        throw ctx.fail(403, PERMISSION_DENIED_ERROR)
+      }
+    }
+    assertDeptWritable(defaultDeptId)
+
+    const defaultSpaceId =
+      parseOptionalId(
+        fields.spaceId ?? fields.space_id ?? body?.spaceId ?? body?.space_id,
+        '空间编号',
+      ) ?? Number(getManualPublicSpace(ctx.db).id)
+    loadSpace(ctx, defaultSpaceId)
+    if (!canAccessSpace(ctx.db, user, defaultSpaceId)) {
+      throw ctx.fail(403, PERMISSION_DENIED_ERROR)
+    }
+
+    if (uploads.length === 0 && jsonFiles.length === 0) {
+      throw ctx.fail(400, '请至少上传一个文件')
+    }
+
+    const now = ctx.nowMs()
+    const jobs: any[] = []
+
+    for (const upload of uploads) {
+      const rawName = String(upload.filename ?? '').replace(/\\/g, '/')
+      const originalName = rawName.split('/').pop()?.trim() || 'upload.bin'
+      const ext = extOfName(originalName)
+      const mime =
+        upload.mimeType && upload.mimeType !== 'application/octet-stream'
+          ? upload.mimeType
+          : mimeOfExt(ext)
+      const saved = await saveBlobStream(Readable.from([upload.buffer]), ctx.dataDir, {
+        maxBytes: 64 * 1024 * 1024,
+      })
+      ctx.db
+        .prepare(
+          `INSERT INTO file_blobs
+             (hash, original_name, file_ext, mime_type, byte_size, space_id, department_id, origin, created_by, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, 'upload', ?, ?)
+           ON CONFLICT(hash) DO UPDATE SET
+             original_name = excluded.original_name,
+             file_ext = excluded.file_ext,
+             mime_type = excluded.mime_type,
+             byte_size = excluded.byte_size,
+             space_id = excluded.space_id,
+             department_id = excluded.department_id,
+             origin = 'upload'`,
+        )
+        .run(
+          saved.hash,
+          originalName,
+          ext,
+          mime,
+          upload.buffer.length,
+          defaultSpaceId,
+          defaultDeptId,
+          user.username,
+          now,
+        )
+      jobs.push(
+        enqueueIngestJob(ctx.db, {
+          job_type: 'blob_import',
+          space_id: defaultSpaceId,
+          department_id: defaultDeptId,
+          blob_hash: saved.hash,
+          rel_path: originalName,
+          original_name: originalName,
+          ingest_mode: defaultMode,
+          version_group_id: defaultVersionGroup,
+          version_label: defaultVersionLabel,
+          priority: 10,
+          created_by: user.username,
+          nowMs: now,
+        }),
+      )
+    }
+
+    for (let i = 0; i < jsonFiles.length; i++) {
+      const item = jsonFiles[i] ?? {}
+      const itemSpaceId =
+        parseOptionalId(item.spaceId ?? item.space_id, '空间编号') ?? defaultSpaceId
+      loadSpace(ctx, itemSpaceId)
+      if (!canAccessSpace(ctx.db, user, itemSpaceId)) {
+        throw ctx.fail(403, PERMISSION_DENIED_ERROR)
+      }
+      const itemDeptId =
+        parseOptionalId(item.departmentId ?? item.department_id, '部门编号') ?? defaultDeptId
+      assertDeptWritable(itemDeptId)
+      const itemName =
+        asText(item.originalName ?? item.original_name ?? item.name ?? item.filename) ||
+        `upload-${i + 1}`
+      const ext = extOfName(itemName)
+      const mime =
+        asText(item.mimeType ?? item.mime_type) ||
+        mimeOfExt(ext)
+      let hash = asText(item.blobHash ?? item.blob_hash ?? item.hash ?? item.sha256)
+      let byteSize = Math.max(
+        0,
+        Math.floor(Number(item.byteSize ?? item.byte_size ?? item.size) || 0),
+      )
+      if (!hash) {
+        let contentBuf: Buffer | null = null
+        if (typeof item.contentBase64 === 'string' || typeof item.content_base64 === 'string') {
+          contentBuf = Buffer.from(
+            String(item.contentBase64 ?? item.content_base64),
+            'base64',
+          )
+        } else if (typeof item.content === 'string') {
+          contentBuf =
+            asText(item.encoding).toLowerCase() === 'base64'
+              ? Buffer.from(item.content, 'base64')
+              : Buffer.from(item.content, 'utf8')
+        }
+        if (!contentBuf) throw ctx.fail(400, `第 ${i + 1} 个文件缺少 blobHash 或内容`)
+        const saved = await saveBlobStream(Readable.from([contentBuf]), ctx.dataDir)
+        hash = saved.hash
+        byteSize = contentBuf.length
+      } else {
+        if (!/^[0-9a-fA-F]{64}$/.test(hash)) {
+          throw ctx.fail(400, `第 ${i + 1} 个文件的 blobHash 非法`)
+        }
+        hash = hash.toLowerCase()
+      }
+      const itemMode =
+        asText(item.ingestMode ?? item.ingest_mode) || defaultMode
+      if (!INGEST_MODES.includes(itemMode)) {
+        throw ctx.fail(400, '入库模式只能为 kb_only、ledger_inbox 或 both')
+      }
+      ctx.db
+        .prepare(
+          `INSERT INTO file_blobs
+             (hash, original_name, file_ext, mime_type, byte_size, space_id, department_id, origin, created_by, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, 'upload', ?, ?)
+           ON CONFLICT(hash) DO UPDATE SET
+             original_name = excluded.original_name,
+             file_ext = excluded.file_ext,
+             mime_type = excluded.mime_type,
+             byte_size = excluded.byte_size,
+             space_id = excluded.space_id,
+             department_id = excluded.department_id,
+             origin = 'upload'`,
+        )
+        .run(
+          hash,
+          itemName,
+          ext,
+          mime,
+          byteSize,
+          itemSpaceId,
+          itemDeptId,
+          user.username,
+          now,
+        )
+      jobs.push(
+        enqueueIngestJob(ctx.db, {
+          job_type: 'blob_import',
+          space_id: itemSpaceId,
+          department_id: itemDeptId,
+          blob_hash: hash,
+          rel_path: itemName,
+          original_name: itemName,
+          ingest_mode: itemMode,
+          version_group_id:
+            asText(item.versionGroupId ?? item.version_group_id) || defaultVersionGroup,
+          version_label:
+            asText(item.versionLabel ?? item.version_label) || defaultVersionLabel,
+          priority: Math.floor(Number(item.priority ?? 10)) || 10,
+          created_by: user.username,
+          nowMs: now,
+        }),
+      )
+    }
+
+    ctx.ok({ queued: jobs.length, jobs })
+  })
+
+  // ==================== 后台慢解析任务队列 ====================
+
+  router.add('GET', '/api/ingest/jobs', async (ctx) => {
+    const user = ctx.requireUser()
+    const statusRaw = (ctx.query.get('status') ?? '').trim()
+    const limitRaw = Number(ctx.query.get('limit') ?? '100')
+    const limit = Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(500, Math.floor(limitRaw)) : 100
+    const spaceRaw = ctx.query.get('spaceId') ?? ctx.query.get('space_id')
+    let spaceId: number | undefined
+    if (spaceRaw) {
+      const n = Number(spaceRaw)
+      if (!Number.isInteger(n) || n <= 0) throw ctx.fail(400, '无效的空间编号')
+      if (!canAccessSpace(ctx.db, user, n)) throw ctx.fail(403, PERMISSION_DENIED_ERROR)
+      spaceId = n
+    }
+    let jobs = listIngestJobs(ctx.db, { status: statusRaw || undefined, limit, spaceId })
+    let stats: IngestJobStats = getIngestJobStats(ctx.db)
+    if (Number(user.is_admin) !== 1) {
+      const allowedSpaceIds = new Set(getSpaceScope(ctx.db, user))
+      jobs = jobs.filter(
+        (job) =>
+          job.created_by === user.username ||
+          (job.space_id !== null && allowedSpaceIds.has(Number(job.space_id))) ||
+          (job.department_id !== null &&
+            canWriteDepartment(ctx.db, user, Number(job.department_id))),
+      )
+      const counts: IngestJobStats = {
+        queued: 0,
+        running: 0,
+        done: 0,
+        ocr_held: 0,
+        failed: 0,
+        cancelled: 0,
+        total: jobs.length,
+      }
+      for (const job of jobs) {
+        counts[job.status as 'queued' | 'running' | 'done' | 'ocr_held' | 'failed' | 'cancelled'] += 1
+      }
+      stats = counts
+    }
+    ctx.ok({ jobs, stats })
+  })
+
+  router.add('POST', '/api/ingest/jobs/:id/confirm-ocr', async (ctx) => {
+    const user = requireKbManager(ctx)
+    const id = parseId(ctx)
+    const existing = getIngestJobRow(ctx.db, id)
+    if (!existing) throw ctx.fail(404, `入库任务 #${id} 不存在`)
+    if (
+      existing.space_id !== null &&
+      existing.space_id !== undefined &&
+      !canAccessSpace(ctx.db, user, Number(existing.space_id))
+    ) {
+      throw ctx.fail(403, PERMISSION_DENIED_ERROR)
+    }
+    if (existing.status !== 'ocr_held') {
+      throw ctx.fail(400, '仅 OCR 暂挂的任务可确认继续解析')
+    }
+    const updated = confirmOcrJob(ctx.db, id)
+    if (!updated) throw ctx.fail(409, '任务状态已变更，请刷新后重试')
+    writeAuditLog(
+      ctx.db,
+      {
+        username: user.username,
+        action: 'ingest_job_confirm_ocr',
+        target_type: 'ingest_job',
+        target_id: id,
+        summary: `确认继续解析暂挂任务 #${id}（${existing.original_name || existing.rel_path || existing.blob_hash}）`,
+        snapshot: { job_id: id, est_ocr_pages: existing.est_ocr_pages },
+      },
+      ctx.nowMs(),
+    )
+    ctx.ok(updated)
+  })
+
+  router.add('POST', '/api/ingest/jobs/:id/cancel', async (ctx) => {
+    const user = requireKbManager(ctx)
+    const id = parseId(ctx)
+    const existing = getIngestJobRow(ctx.db, id)
+    if (!existing) throw ctx.fail(404, `入库任务 #${id} 不存在`)
+    if (
+      existing.space_id !== null &&
+      existing.space_id !== undefined &&
+      !canAccessSpace(ctx.db, user, Number(existing.space_id))
+    ) {
+      throw ctx.fail(403, PERMISSION_DENIED_ERROR)
+    }
+    if (existing.status !== 'queued' && existing.status !== 'ocr_held' && existing.status !== 'cancelled') {
+      throw ctx.fail(400, '仅排队中或暂挂 OCR 的任务可取消')
+    }
+    const updated = cancelIngestJob(ctx.db, id)
+    if (!updated) throw ctx.fail(404, `入库任务 #${id} 不存在`)
+    writeAuditLog(
+      ctx.db,
+      {
+        username: user.username,
+        action: 'ingest_job_cancel',
+        target_type: 'ingest_job',
+        target_id: id,
+        summary: `取消入库任务 #${id}`,
+        snapshot: { job_id: id, previous_status: existing.status },
+      },
+      ctx.nowMs(),
+    )
+    ctx.ok(updated)
   })
 
   void assertSpaceAccess

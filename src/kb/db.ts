@@ -38,6 +38,9 @@ export interface KbDocumentRow {
   enabled: number
   created_by: string
   updated_at: number
+  version_group_id?: string
+  version_label?: string
+  is_latest?: number
 }
 
 export interface KbDocumentMeta {
@@ -53,6 +56,9 @@ export interface KbDocumentMeta {
   enabled: number
   created_by: string
   updated_at: number
+  version_group_id?: string
+  version_label?: string
+  is_latest?: number
 }
 
 export interface KbChunkRow {
@@ -73,6 +79,24 @@ export interface KbChunkRow {
 export interface FtsHit {
   chunk_id: number
   score: number
+}
+
+// ---------- 向量缓存纪元（每连接 WeakMap + 全局计数器兼容无连接调用） ----------
+
+const kbVectorEpochs = new WeakMap<object, number>()
+let kbVectorEpochGlobal = 0
+
+export function getKbVectorEpoch(db?: Db): number {
+  if (db && typeof db === 'object') return kbVectorEpochs.get(db) ?? 0
+  return kbVectorEpochGlobal
+}
+
+export function bumpKbVectorEpoch(db?: Db): void {
+  if (db && typeof db === 'object') {
+    kbVectorEpochs.set(db, (kbVectorEpochs.get(db) ?? 0) + 1)
+    return
+  }
+  kbVectorEpochGlobal += 1
 }
 
 // ---------- 预处理语句缓存（按连接隔离，避免每次检索重新编译 SQL） ----------
@@ -201,7 +225,9 @@ export function insertDocumentWithChunks(
     insertChunkRows(db, docId, input.space_id, chunks, now)
     return docId
   })
-  return tx()
+  const docId = tx()
+  bumpKbVectorEpoch(db)
+  return docId
 }
 
 export function updateDocumentWithChunks(
@@ -243,7 +269,9 @@ export function updateDocumentWithChunks(
     insertChunkRows(db, docId, input.space_id, chunks, now)
     return docId
   })
-  return tx()
+  const updatedDocId = tx()
+  bumpKbVectorEpoch(db)
+  return updatedDocId
 }
 
 // 仅更新文档元数据（不重建切片）：正文哈希未变时复用现有切片与向量；空间变动时同步切片与 FTS 的 space_id
@@ -259,6 +287,7 @@ export function updateDocumentMetaOnly(
   },
   now: number = Date.now(),
 ): void {
+  let spaceChanged = false
   const tx = db.transaction(() => {
     const existing = db
       .prepare(`SELECT id, space_id, chunk_count FROM kb_documents WHERE id = ?`)
@@ -266,6 +295,7 @@ export function updateDocumentMetaOnly(
     if (!existing) throw new Error(`kb_documents 不存在：${docId}`)
     const oldSpaceId = Number(existing.space_id)
     const newSpaceId = Number(input.space_id)
+    spaceChanged = oldSpaceId !== newSpaceId
 
     db.prepare(
       `UPDATE kb_documents SET space_id = ?, title = ?, category = ?, source_path = ?, enabled = ?, updated_at = ?
@@ -301,6 +331,8 @@ export function updateDocumentMetaOnly(
     }
   })
   tx()
+  // 仅空间变动会改变向量归属，此时失效向量缓存
+  if (spaceChanged) bumpKbVectorEpoch(db)
 }
 
 export function deleteDocument(db: Db, docId: number): void {
@@ -312,12 +344,15 @@ export function deleteDocument(db: Db, docId: number): void {
     db.prepare(`DELETE FROM kb_documents WHERE id = ?`).run(docId)
   })
   tx()
+  bumpKbVectorEpoch(db)
 }
 
 export interface ListDocumentsOptions {
   space_id?: number
   allowedSpaceIds?: number[]
   search?: string
+  /** 是否包含历史版本（默认仅 is_latest = 1） */
+  includeHistorical?: boolean
 }
 
 function normalizeSpaceIds(ids: number[] | undefined): number[] {
@@ -337,6 +372,8 @@ function escapeLikePattern(text: string): string {
 export function listDocuments(db: Db, opts: ListDocumentsOptions = {}): KbDocumentMeta[] {
   const where: string[] = []
   const params: Array<string | number> = []
+
+  if (opts.includeHistorical !== true) where.push('is_latest = 1')
 
   if (opts.space_id !== undefined && opts.space_id !== null) {
     where.push('space_id = ?')
@@ -359,7 +396,8 @@ export function listDocuments(db: Db, opts: ListDocumentsOptions = {}): KbDocume
 
   const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : ''
   const sql = `SELECT id, space_id, indexed_file_id, title, category, source_path, file_mtime_date,
-                      content_hash, chunk_count, enabled, created_by, updated_at
+                      content_hash, chunk_count, enabled, created_by, updated_at,
+                      version_group_id, version_label, is_latest
                FROM kb_documents ${whereSql}
                ORDER BY updated_at DESC, id DESC`
   return db.prepare(sql).all(...params) as KbDocumentMeta[]
@@ -524,7 +562,9 @@ export function updateSingleChunk(
       .prepare(`SELECT ${CHUNK_META_COLUMNS} FROM kb_chunks WHERE id = ?`)
       .get(id) as KbChunkRow
   })
-  return tx()
+  const updated = tx()
+  if (updated) bumpKbVectorEpoch(db)
+  return updated
 }
 
 export function searchFts(
@@ -532,6 +572,7 @@ export function searchFts(
   query: string,
   allowedSpaceIds: number[],
   limit: number = 20,
+  includeHistorical: boolean = false,
 ): FtsHit[] {
   const matchQuery = buildFtsMatchQuery(query ?? '')
   if (!matchQuery) return []
@@ -539,11 +580,13 @@ export function searchFts(
   if (spaceIds.length === 0) return []
   const lim = Math.max(1, Math.floor(Number(limit) || 20))
 
+  const latestSql = includeHistorical ? '' : ' AND d.is_latest = 1'
   const sql = `SELECT c.id AS chunk_id, (-bm25(kb_chunks_fts)) AS score
                FROM kb_chunks_fts
                JOIN kb_chunks c ON c.id = kb_chunks_fts.rowid
+               JOIN kb_documents d ON d.id = c.doc_id
                WHERE kb_chunks_fts MATCH ?
-                 AND c.space_id IN (${spaceIds.map(() => '?').join(', ')})
+                 AND c.space_id IN (${spaceIds.map(() => '?').join(', ')})${latestSql}
                ORDER BY bm25(kb_chunks_fts) ASC, c.id ASC
                LIMIT ?`
   try {

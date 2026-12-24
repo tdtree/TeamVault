@@ -27,6 +27,9 @@ import {
 } from '../auth/session.js'
 import { resolveBlobPath } from '../perf/stream-blob.js'
 import { extractEntryToBuffer } from '../ingest-fs/archive.js'
+import { canAccessDepartment } from '../departments/service.js'
+import { getOutputFile, readTableFromSourceRef, resolveOutputFilePath } from '../ledger/workspace-outputs.js'
+import { toMarkdownBytes, formatFromExtension } from '@firecrawl/anydoc'
 import { registerAuthRoutes } from './routes/auth.js'
 import { registerCertsRoutes } from './routes/certs.js'
 import { registerChatRoutes } from './routes/chat.js'
@@ -34,9 +37,12 @@ import { registerDepartmentsRoutes } from './routes/departments.js'
 import { registerDraftsRoutes } from './routes/drafts.js'
 import { registerFinanceExtRoutes } from './routes/finance-ext.js'
 import { registerLedgerRoutes } from './routes/ledger.js'
+import { registerOutputsRoutes } from './routes/outputs.js'
+import { registerSearchRoutes } from './routes/search.js'
 import { registerSpacesRoutes } from './routes/spaces.js'
 import { registerSystemRoutes } from './routes/system.js'
 import { registerTemplatesRoutes } from './routes/templates.js'
+import { registerVersionsRoutes } from './routes/versions.js'
 
 export interface AppContext {
   db: Database.Database
@@ -321,9 +327,22 @@ async function handleFilePreview(ctx: ApiContext): Promise<void> {
   const disposition: 'inline' | 'attachment' = download ? 'attachment' : 'inline'
 
   if (sourceRef.startsWith('blob:')) {
-    const canRead = hasFeature(user, 'can_view_finance') || hasFeature(user, 'can_edit_ledger')
-    if (!canRead) throw ctx.fail(403, PERMISSION_DENIED_ERROR)
     const hash = sourceRef.slice(5).trim()
+    let blobMeta: { original_name: string; mime_type: string; space_id: number | null; department_id: number | null } | undefined
+    try {
+      blobMeta = ctx.db
+        .prepare(`SELECT original_name, mime_type, space_id, department_id FROM file_blobs WHERE hash = ?`)
+        .get(hash.toLowerCase()) as any
+    } catch {
+      blobMeta = undefined
+    }
+    const canRead =
+      Number(user.is_admin) === 1 ||
+      hasFeature(user, 'can_view_finance') ||
+      hasFeature(user, 'can_edit_ledger') ||
+      Boolean(blobMeta?.space_id && canAccessSpace(ctx.db, user, Number(blobMeta.space_id))) ||
+      Boolean(blobMeta?.department_id && canAccessDepartment(ctx.db, user, Number(blobMeta.department_id)))
+    if (!canRead) throw ctx.fail(403, PERMISSION_DENIED_ERROR)
     let filePath: string
     try {
       filePath = resolveBlobPath(ctx.dataDir, hash)
@@ -332,11 +351,45 @@ async function handleFilePreview(ctx: ApiContext): Promise<void> {
     }
     if (!(await pathIsFile(filePath))) throw ctx.fail(404, '文件不存在或已清理')
     const info = await stat(filePath)
-    const filename = `blob-${hash.slice(0, 8)}.bin`
+    const filename = blobMeta?.original_name || `blob-${hash.slice(0, 8)}.bin`
+    const contentType = blobMeta?.mime_type && blobMeta.mime_type !== 'application/octet-stream'
+      ? blobMeta.mime_type
+      : mimeOf(filename)
     ctx.res.statusCode = 200
-    ctx.res.setHeader('Content-Type', 'application/octet-stream')
+    ctx.res.setHeader('Content-Type', contentType)
     ctx.res.setHeader('Content-Length', String(info.size))
     ctx.res.setHeader('Content-Disposition', contentDisposition(disposition, filename))
+    ctx.res.setHeader('X-Content-Type-Options', 'nosniff')
+    try {
+      await pipeline(createReadStream(filePath), ctx.res)
+    } catch {
+      if (!ctx.res.writableEnded) ctx.res.end()
+    }
+    return
+  }
+
+  if (sourceRef.startsWith('output:')) {
+    const idRaw = sourceRef.slice(7).trim()
+    if (!/^\d+$/.test(idRaw)) throw ctx.fail(400, '非法成果文件引用')
+    const row = getOutputFile(ctx.db, user, Number(idRaw))
+    if (!row) throw ctx.fail(404, '成果文件不存在')
+    if (!canAccessDepartment(ctx.db, user, Number(row.department_id))) {
+      throw ctx.fail(403, PERMISSION_DENIED_ERROR)
+    }
+    const dept = ctx.db.prepare(`SELECT code FROM departments WHERE id = ?`).get(Number(row.department_id)) as { code: string } | undefined
+    if (!dept) throw ctx.fail(404, '所属部门不存在')
+    let filePath: string
+    try {
+      filePath = resolveOutputFilePath(ctx.dataDir, dept.code, row.rel_path)
+    } catch {
+      throw ctx.fail(403, '路径非法或越权访问')
+    }
+    if (!(await pathIsFile(filePath))) throw ctx.fail(404, '成果文件不存在')
+    const info = await stat(filePath)
+    ctx.res.statusCode = 200
+    ctx.res.setHeader('Content-Type', row.mime_type || mimeOf(row.file_name))
+    ctx.res.setHeader('Content-Length', String(info.size))
+    ctx.res.setHeader('Content-Disposition', contentDisposition(disposition, row.file_name))
     ctx.res.setHeader('X-Content-Type-Options', 'nosniff')
     try {
       await pipeline(createReadStream(filePath), ctx.res)
@@ -473,9 +526,86 @@ export function createApp(ctx: AppContext): { server: Server; handler: (req: Inc
   registerFinanceExtRoutes(router, appCtx)
   registerCertsRoutes(router, appCtx)
   registerTemplatesRoutes(router, appCtx)
+  registerOutputsRoutes(router, appCtx)
+  registerVersionsRoutes(router, appCtx)
+  registerSearchRoutes(router, appCtx)
   registerSpacesRoutes(router, appCtx)
   registerSystemRoutes(router, appCtx)
   router.add('GET', '/api/files/preview', handleFilePreview)
+  router.add('GET', '/api/files/structured-preview', async (ctx) => {
+    const user = ctx.requireUser()
+    const sourceRef = (ctx.query.get('source_ref') ?? ctx.query.get('ref') ?? '').trim()
+    if (!sourceRef) throw ctx.fail(400, '缺少 source_ref 参数')
+    const lower = sourceRef.toLowerCase()
+    if (lower.endsWith('.csv') || lower.endsWith('.xlsx') || lower.endsWith('.xls') || sourceRef.startsWith('output:')) {
+      try {
+        const tbl = await readTableFromSourceRef(ctx.db, ctx.dataDir, user, sourceRef)
+        ctx.ok({
+          kind: 'table',
+          sourceRef,
+          fileName: tbl.sourceLabel,
+          columns: tbl.columns,
+          rows: tbl.rows.slice(0, 200),
+          totalRows: tbl.rows.length,
+        })
+        return
+      } catch (err: any) {
+        const status = Number(err?.status) || 400
+        if (status === 403 || status === 404) throw ctx.fail(status, String(err?.message ?? '无法读取源文件'))
+        throw ctx.fail(400, String(err?.message ?? '表格预览失败'))
+      }
+    }
+    if (sourceRef.startsWith('blob:')) {
+      const hash = sourceRef.slice(5).trim().toLowerCase()
+      const meta = ctx.db
+        .prepare(`SELECT original_name, file_ext, mime_type, space_id, department_id FROM file_blobs WHERE hash = ?`)
+        .get(hash) as any
+      const canRead =
+        Number(user.is_admin) === 1 ||
+        hasFeature(user, 'can_view_finance') ||
+        hasFeature(user, 'can_edit_ledger') ||
+        Boolean(meta?.space_id && canAccessSpace(ctx.db, user, Number(meta.space_id))) ||
+        Boolean(meta?.department_id && canAccessDepartment(ctx.db, user, Number(meta.department_id)))
+      if (!canRead) throw ctx.fail(403, PERMISSION_DENIED_ERROR)
+      const fileName = String(meta?.original_name || hash.slice(0, 8))
+      const ext = String(meta?.file_ext || extname(fileName).replace(/^\./, '')).toLowerCase()
+      if (['csv', 'xlsx', 'xls'].includes(ext)) {
+        const tbl = await readTableFromSourceRef(ctx.db, ctx.dataDir, user, sourceRef)
+        ctx.ok({ kind: 'table', sourceRef, fileName, columns: tbl.columns, rows: tbl.rows.slice(0, 200), totalRows: tbl.rows.length })
+        return
+      }
+      if (['doc', 'docx', 'ppt', 'pptx', 'txt', 'md'].includes(ext)) {
+        const { readFile } = await import('node:fs/promises')
+        const data = await readFile(resolveBlobPath(ctx.dataDir, hash))
+        const fmt = formatFromExtension(ext)
+        const text = fmt ? String(await toMarkdownBytes(data, fmt)).slice(0, 20000) : data.toString('utf8').slice(0, 20000)
+        ctx.ok({ kind: 'text', sourceRef, fileName, mimeType: meta?.mime_type || mimeOf(fileName), text })
+        return
+      }
+      ctx.ok({ kind: 'binary', sourceRef, fileName, mimeType: meta?.mime_type || mimeOf(fileName) })
+      return
+    }
+    if (sourceRef.startsWith('nas:')) {
+      const rest = sourceRef.slice(4)
+      const sepIdx = rest.indexOf(':')
+      if (sepIdx <= 0) throw ctx.fail(400, '非法 NAS 文件引用')
+      const spaceId = Number(rest.slice(0, sepIdx))
+      const relPath = rest.slice(sepIdx + 1)
+      if (!canAccessSpace(ctx.db, user, spaceId)) throw ctx.fail(403, PERMISSION_DENIED_ERROR)
+      const fileName = basename(relPath.replace(/\\/g, '/'))
+      const ext = extname(fileName).replace(/^\./, '').toLowerCase()
+      const doc = ctx.db
+        .prepare(`SELECT content_md FROM kb_documents WHERE space_id = ? AND source_path = ? ORDER BY is_latest DESC, id DESC LIMIT 1`)
+        .get(spaceId, relPath) as { content_md?: string } | undefined
+      if (doc?.content_md) {
+        ctx.ok({ kind: 'text', sourceRef, fileName, mimeType: mimeOf(fileName), text: String(doc.content_md).slice(0, 20000) })
+        return
+      }
+      ctx.ok({ kind: 'binary', sourceRef, fileName, mimeType: mimeOf(fileName) })
+      return
+    }
+    throw ctx.fail(400, '不支持的 source_ref 格式')
+  })
 
   const handleApiRequest = async (
     req: IncomingMessage,

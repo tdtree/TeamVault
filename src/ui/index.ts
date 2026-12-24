@@ -11,6 +11,8 @@ import { viewAsJs } from './kit/view-as.js'
 import { drawerJs } from './kit/drawer.js'
 import { citationJs } from './kit/citation.js'
 import { helpDrawerJs } from './kit/help-drawer.js'
+import { searchModalJs } from './kit/search-modal.js'
+import { filePreviewJs } from './kit/file-preview.js'
 import { homeViewJs } from './views/home.js'
 import { alertsViewJs } from './views/alerts.js'
 import { deptViewJs } from './views/dept.js'
@@ -30,6 +32,7 @@ const bootJs = String.raw`
 `
 
 const MENU_SVG = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg>'
+const SEARCH_SVG = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M16.2 16.2 21 21"/></svg>'
 
 const BODY_HTML = String.raw`<body>
 <div id="app">
@@ -37,6 +40,7 @@ const BODY_HTML = String.raw`<body>
     <button type="button" id="tv-menu-btn" class="tv-icon-btn" aria-label="打开导航">` + MENU_SVG + String.raw`</button>
     <div class="tv-brand">TeamVault <small>企业私有知识库与智能业务台账</small></div>
     <span class="tv-topbar-spacer"></span>
+    <button type="button" id="tv-search-btn" class="tv-capsule tv-search-btn" aria-label="搜索 Ctrl+K" title="搜索 Ctrl+K">` + SEARCH_SVG + String.raw`<span>搜索 Ctrl+K</span></button>
     <button type="button" id="tv-progress-capsule" class="tv-capsule">索引状态</button>
     <button type="button" id="tv-help-btn" class="tv-capsule tv-help-btn" aria-label="打开使用说明">? <span class="tv-help-btn-label">帮助</span></button>
     <span id="tv-view-as-slot" class="tv-view-as-slot" hidden></span>
@@ -92,6 +96,8 @@ export function renderAppHtml(): string {
     drawerJs,
     citationJs,
     helpDrawerJs,
+    searchModalJs,
+    filePreviewJs,
     homeViewJs,
     alertsViewJs,
     deptViewJs,

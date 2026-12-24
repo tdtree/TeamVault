@@ -216,6 +216,43 @@ function parseCachedChunks(chunksJson: string): CachedChunk[] {
   return out
 }
 
+// PM-4：parse_cache 仅落盘文本切片，不重复存储 Base64 向量（向量 BLOB 只在 kb_chunks）；
+// 同进程内保留一个小的切片记忆缓存，避免缓存命中时重复计算 embedding；旧缓存中的 embedding 仍可读取。
+const CHUNK_MEMO_LIMIT = 32
+const chunkMemo = new Map<string, CachedChunk[]>()
+
+function chunkMemoKey(contentHash: string, embedModel: string): string {
+  return `${contentHash}\u0000${embedModel ?? ''}`
+}
+
+function rememberChunks(contentHash: string, embedModel: string, chunks: CachedChunk[]): void {
+  if (!contentHash) return
+  const key = chunkMemoKey(contentHash, embedModel)
+  chunkMemo.set(
+    key,
+    chunks.map((c) => ({ ...c, embedding: typeof c.embedding === 'string' && c.embedding ? c.embedding : null })),
+  )
+  if (chunkMemo.size > CHUNK_MEMO_LIMIT) {
+    const oldest = chunkMemo.keys().next().value
+    if (oldest !== undefined) chunkMemo.delete(oldest)
+  }
+}
+
+function hydrateCachedChunks(
+  contentHash: string,
+  embedModel: string,
+  chunks: CachedChunk[],
+): CachedChunk[] {
+  const memo = chunkMemo.get(chunkMemoKey(contentHash, embedModel))
+  if (!memo || memo.length !== chunks.length) return chunks
+  return chunks.map((c, i) => {
+    if (c.embedding) return c
+    const remembered = memo[i]?.embedding ?? null
+    const dim = c.embed_dim || memo[i]?.embed_dim || 0
+    return { ...c, embedding: remembered, embed_dim: dim }
+  })
+}
+
 function writeParseCache(
   db: Database.Database,
   contentHash: string,
@@ -225,10 +262,13 @@ function writeParseCache(
   embedModel: string,
   nowMs: number,
 ): void {
+  // 持久化副本剥离 embedding（置 null），大向量不再随 parse_cache 重复膨胀
+  const persistedChunks = chunks.map((c) => ({ ...c, embedding: null }))
+  rememberChunks(contentHash, embedModel, chunks)
   db.prepare(
     `INSERT OR REPLACE INTO parse_cache (content_hash, parsed_md, ocr_pages, chunks_json, embed_model, updated_at)
      VALUES (?, ?, ?, ?, ?, ?)`,
-  ).run(contentHash, markdown, ocrPages, JSON.stringify(chunks), embedModel, nowMs)
+  ).run(contentHash, markdown, ocrPages, JSON.stringify(persistedChunks), embedModel, nowMs)
 }
 
 // ==================== OCR 预算设置 ====================
@@ -631,7 +671,11 @@ async function parseWithHash(
         pagesNeedingOcr: [],
         fromCache: true,
         status: 'indexed',
-        chunks: parseCachedChunks(row.chunks_json),
+        chunks: hydrateCachedChunks(
+          contentHash,
+          row.embed_model ?? '',
+          parseCachedChunks(row.chunks_json),
+        ),
       }
     }
   }

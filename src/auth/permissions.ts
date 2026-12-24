@@ -63,7 +63,58 @@ export function requireFeature(user: AuthUser | null | undefined, key: FeatureKe
   return hasFeature(user, key) ? { ok: true } : deny()
 }
 
-// 用户可访问的空间：管理员 = 全部 enabled=1 空间；普通用户 = user_spaces ∩ enabled 空间
+// 解析部门 nas_space_ids_json（容忍非法/脏 JSON，绝不抛出）
+export function parseDeptSpaceIds(raw: unknown): number[] {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(String(raw ?? '[]'))
+  } catch {
+    return []
+  }
+  if (!Array.isArray(parsed)) return []
+  const out: number[] = []
+  for (const v of parsed) {
+    const n = Number(v)
+    if (Number.isInteger(n) && n > 0 && !out.includes(n)) out.push(n)
+  }
+  return out
+}
+
+function enabledSpaceIds(db: PermissionsDb): Set<number> {
+  const rows = db
+    .prepare(`SELECT id FROM mount_spaces WHERE enabled = 1 ORDER BY id ASC`)
+    .all() as Array<{ id: number }>
+  return new Set(rows.map((r) => Number(r.id)))
+}
+
+// 用户可访问空间 id（不含管理员/默认成员分支）：直授 user_spaces ∪ 所属启用部门的 nas_space_ids，均限 enabled 空间
+function userGrantedSpaceIds(db: PermissionsDb, userId: number): number[] {
+  const enabled = enabledSpaceIds(db)
+  const out = new Set<number>()
+  const direct = db
+    .prepare(`SELECT space_id FROM user_spaces WHERE user_id = ?`)
+    .all(userId) as Array<{ space_id: number }>
+  for (const r of direct) {
+    const id = Number(r.space_id)
+    if (enabled.has(id)) out.add(id)
+  }
+  const deptRows = db
+    .prepare(
+      `SELECT d.nas_space_ids_json AS ids
+       FROM user_departments ud
+       JOIN departments d ON d.id = ud.department_id
+       WHERE ud.user_id = ? AND d.enabled = 1`,
+    )
+    .all(userId) as Array<{ ids: unknown }>
+  for (const row of deptRows) {
+    for (const id of parseDeptSpaceIds(row.ids)) {
+      if (enabled.has(id)) out.add(id)
+    }
+  }
+  return Array.from(out).sort((a, b) => a - b)
+}
+
+// 用户可访问的空间：管理员 = 全部 enabled=1 空间；普通用户 = user_spaces ∪ 所属启用部门的 nas 空间
 export function getUserSpaceIds(db: PermissionsDb, userId: number): number[] {
   if (!Number.isInteger(userId) || userId <= 0) return []
   const user = db
@@ -78,16 +129,7 @@ export function getUserSpaceIds(db: PermissionsDb, userId: number): number[] {
     return rows.map((r) => Number(r.id))
   }
 
-  const rows = db
-    .prepare(
-      `SELECT m.id AS id
-       FROM user_spaces us
-       JOIN mount_spaces m ON m.id = us.space_id
-       WHERE us.user_id = ? AND m.enabled = 1
-       ORDER BY m.id ASC`,
-    )
-    .all(userId) as Array<{ id: number }>
-  return rows.map((r) => Number(r.id))
+  return userGrantedSpaceIds(db, userId)
 }
 
 export function canAccessSpace(
@@ -102,16 +144,12 @@ export function canAccessSpace(
   if (Number(user.is_admin) === 1) return true
   if (!Number.isInteger(user.id) || user.id <= 0) return false
 
-  const row = db
-    .prepare(
-      `SELECT 1 AS ok
-       FROM user_spaces us
-       JOIN mount_spaces m ON m.id = us.space_id
-       WHERE us.user_id = ? AND us.space_id = ? AND m.enabled = 1
-       LIMIT 1`,
-    )
-    .get(user.id, spaceId) as { ok?: number } | undefined
-  return Boolean(row)
+  const enabled = db
+    .prepare(`SELECT 1 AS ok FROM mount_spaces WHERE id = ? AND enabled = 1 LIMIT 1`)
+    .get(spaceId) as { ok?: number } | undefined
+  if (!enabled) return false
+  if (userGrantedSpaceIds(db, user.id).includes(spaceId)) return true
+  return false
 }
 
 export function assertSpaceAccess(
@@ -135,16 +173,7 @@ export function getSpaceScope(db: PermissionsDb, user: AuthUser | null | undefin
       .all() as Array<{ id: number }>
     return rows.map((r) => Number(r.id))
   }
-  const rows = db
-    .prepare(
-      `SELECT m.id AS id
-       FROM user_spaces us
-       JOIN mount_spaces m ON m.id = us.space_id
-       WHERE us.user_id = ? AND m.enabled = 1
-       ORDER BY m.id ASC`,
-    )
-    .all(user.id) as Array<{ id: number }>
-  return rows.map((r) => Number(r.id))
+  return userGrantedSpaceIds(db, user.id)
 }
 
 // ==================== 路径安全边界 ====================

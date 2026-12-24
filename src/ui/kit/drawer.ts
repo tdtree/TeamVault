@@ -1,7 +1,7 @@
 /**
  * 顶栏同步状态胶囊 + 右侧「资料同步与识字进度」抽屉。
- * 胶囊约 8 秒轮询一次；抽屉内展示各空间进度、今日识字页预算（仅管理员）、
- * 加密跳过与超页待手动识字文件，并支持单文件手动识字。
+ * 抽屉同时展示 NAS 同步进度、异步解析队列（ingest_jobs）与需人工处理的文件，
+ * 支持暂挂任务确认识字（预估页数）、取消排队任务与单文件手动识字。
  */
 export const drawerJs = String.raw`
 (function(){
@@ -9,6 +9,8 @@ var TV = window.TV = window.TV || {};
 var startedFlag = false;
 var openFlag = false;
 var timer = null;
+var JOB_LABEL = { queued:'排队中', running:'解析中', done:'已完成', ocr_held:'待确认识字', failed:'失败', cancelled:'已取消' };
+var JOB_BADGE = { queued:'blue', running:'blue', done:'green', ocr_held:'amber', failed:'red', cancelled:'' };
 
 function $(id){ return document.getElementById(id); }
 function esc(v){ return TV.esc(v); }
@@ -37,9 +39,7 @@ async function fetchSpaces(){
     var list = await TV.api('GET','/api/spaces');
     TV.state.spaces = Array.isArray(list) ? list : [];
     return TV.state.spaces;
-  }catch(e){
-    return (TV.state && TV.state.spaces) || [];
-  }
+  }catch(e){ return (TV.state && TV.state.spaces) || []; }
 }
 async function fetchProgress(spaces){
   if(!spaces || !spaces.length) return null;
@@ -47,6 +47,12 @@ async function fetchProgress(spaces){
     var res = await TV.api('GET','/api/spaces/' + spaces[0].id + '/files?limit=1');
     return (res && (res.progress || res.scanProgress)) || null;
   }catch(e){ return null; }
+}
+async function fetchJobs(){
+  try{
+    var res = await TV.api('GET','/api/ingest/jobs?limit=30');
+    return res || { jobs:[], stats:{} };
+  }catch(e){ return { jobs:[], stats:{} }; }
 }
 async function refresh(){
   if(!(TV.state && TV.state.me)) return;
@@ -58,7 +64,7 @@ async function refresh(){
   }else{
     setCapsule('索引正常', false);
   }
-  if(openFlag) renderDrawer(spaces, prog);
+  if(openFlag) renderDrawer(spaces, prog, await fetchJobs());
 }
 
 function budgetHtml(settings){
@@ -81,13 +87,45 @@ function spaceHtml(sp, prog){
   if(scanning) html += '<div class="tv-mini-bar" style="margin-top:6px"><span style="width:' + pct + '%"></span></div>';
   return html + '</div>';
 }
+function jobsSectionHtml(jobRes){
+  var jobs = (jobRes && jobRes.jobs) || [];
+  var stats = (jobRes && jobRes.stats) || {};
+  var html = '<div class="tv-drawer-section"><h4>异步解析队列</h4>';
+  html += '<div class="tv-row" style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:6px">';
+  var keys = ['queued','running','done','ocr_held','failed'];
+  for(var k=0;k<keys.length;k++){
+    var key = keys[k];
+    html += '<span class="tv-badge ' + (JOB_BADGE[key] || '') + '">' + JOB_LABEL[key] + ' ' + Number(stats[key] || 0) + '</span>';
+  }
+  html += '</div>';
+  if(!jobs.length){ return html + '<p class="tv-muted">当前没有排队或解析中的任务。</p></div>'; }
+  var shown = 0;
+  for(var i=0;i<jobs.length && shown<12;i++){
+    var j = jobs[i] || {};
+    var st = String(j.status || 'queued');
+    var name = String(j.original_name || j.rel_path || ('任务 #' + j.id));
+    html += '<div class="tv-row" style="padding:6px 0;border-bottom:1px solid var(--border);display:flex;gap:6px;align-items:center;flex-wrap:wrap">'
+      + '<span class="tv-badge ' + (JOB_BADGE[st] || '') + '">' + esc(JOB_LABEL[st] || st) + '</span>'
+      + '<span style="flex:1;min-width:120px;word-break:break-all">' + esc(name) + '</span>';
+    if(st === 'ocr_held'){
+      var pages = Math.max(0, Number(j.est_ocr_pages || 0));
+      html += '<button type="button" class="tv-btn tv-btn-primary" data-job-ocr="' + esc(j.id) + '">确认识字 (预计 ' + pages + ' 页)</button>';
+    }else if(st === 'queued'){
+      html += '<button type="button" class="tv-btn tv-btn-ghost" data-job-cancel="' + esc(j.id) + '">取消</button>';
+    }else if(st === 'failed' && j.error_msg){
+      html += '<span class="tv-muted" style="width:100%">' + esc(j.error_msg) + '</span>';
+    }
+    html += '</div>';
+    shown++;
+  }
+  return html + '</div>';
+}
 function issueRow(spaceId, kind, f){
   var isCapped = kind === 'capped';
   var badge = isCapped ? '超页待手动识字' : '加密跳过';
-  var pathText = relLabel(f.rel_path);
   var html = '<div class="tv-row" style="padding:5px 0;border-bottom:1px solid #F1F5F9;align-items:center">'
     + '<span class="tv-badge amber">' + badge + '</span>'
-    + '<span style="flex:1;word-break:break-all">' + esc(pathText) + '</span>';
+    + '<span style="flex:1;word-break:break-all">' + esc(relLabel(f.rel_path)) + '</span>';
   if(isCapped){
     html += '<button type="button" class="tv-btn tv-btn-primary" data-pg-file="' + esc(f.id)
       + '" data-pg-space="' + esc(spaceId) + '">手动识字</button>';
@@ -102,20 +140,18 @@ async function filesByStatus(spaceId, status){
     return (res && (res.files || res.items)) || [];
   }catch(e){ return []; }
 }
-async function renderDrawer(spaces, prog){
+async function renderDrawer(spaces, prog, jobRes){
   var body = $('tv-progress-body');
   if(!body) return;
   var html = '';
   if(isAdmin()){
-    try{
-      var settings = await TV.api('GET','/api/settings');
-      html += budgetHtml(settings || {});
-    }catch(e){ html += ''; }
+    try{ var settings = await TV.api('GET','/api/settings'); html += budgetHtml(settings || {}); }catch(e){}
   }
   html += '<div class="tv-drawer-section"><h4>资料空间同步进度</h4>';
   if(!spaces.length) html += '<p class="tv-muted">还没有可访问的资料空间，请管理员先在「资料与知识库」里新增。</p>';
   for(var i=0;i<spaces.length;i++) html += spaceHtml(spaces[i], prog);
   html += '</div>';
+  html += jobsSectionHtml(jobRes || {});
 
   html += '<div class="tv-drawer-section"><h4>需要人工处理的文件</h4>';
   var issueCount = 0;
@@ -136,26 +172,57 @@ async function renderDrawer(spaces, prog){
   body.innerHTML = html;
 
   body.onclick = function(ev){
-    var btn = ev.target && ev.target.closest ? ev.target.closest('[data-pg-file]') : null;
-    if(!btn || btn.disabled) return;
-    var spaceId = btn.getAttribute('data-pg-space');
-    var fileId = btn.getAttribute('data-pg-file');
-    btn.disabled = true; btn.textContent = '识别中…';
+    var t = ev.target;
+    if(!t || !t.closest) return;
+    var ocrBtn = t.closest('[data-job-ocr]');
+    if(ocrBtn){ confirmJobOcr(ocrBtn); return; }
+    var cancelBtn = t.closest('[data-job-cancel]');
+    if(cancelBtn){ cancelJob(cancelBtn); return; }
+    var fileBtn = t.closest('[data-pg-file]');
+    if(!fileBtn || fileBtn.disabled) return;
+    var spaceId = fileBtn.getAttribute('data-pg-space');
+    var fileId = fileBtn.getAttribute('data-pg-file');
+    fileBtn.disabled = true; fileBtn.textContent = '识别中…';
     TV.api('POST','/api/spaces/' + spaceId + '/files/' + fileId + '/reindex', {}).then(function(){
       TV.toast('已重新解析该文件','ok');
       if(openFlag) loadDrawer();
     }).catch(function(e){
-      btn.disabled = false; btn.textContent = '手动识字';
+      fileBtn.disabled = false; fileBtn.textContent = '手动识字';
       TV.toast((e && e.message) || '重新解析失败','err');
     });
   };
+}
+function confirmJobOcr(btn){
+  var id = btn.getAttribute('data-job-ocr');
+  if(!id || btn.disabled) return;
+  btn.disabled = true; btn.textContent = '确认中…';
+  TV.api('POST','/api/ingest/jobs/' + id + '/confirm-ocr', {}).then(function(){
+    TV.toast('已确认继续识字，任务重新排队','ok');
+    if(openFlag) loadDrawer();
+  }).catch(function(e){
+    btn.disabled = false; btn.textContent = '确认识字';
+    TV.toast((e && e.message) || '确认失败，请稍后重试','err');
+  });
+}
+function cancelJob(btn){
+  var id = btn.getAttribute('data-job-cancel');
+  if(!id || btn.disabled) return;
+  btn.disabled = true;
+  TV.api('POST','/api/ingest/jobs/' + id + '/cancel', {}).then(function(){
+    TV.toast('已取消该任务','ok');
+    if(openFlag) loadDrawer();
+  }).catch(function(e){
+    btn.disabled = false;
+    TV.toast((e && e.message) || '取消失败，请稍后重试','err');
+  });
 }
 async function loadDrawer(){
   var body = $('tv-progress-body');
   if(body) body.innerHTML = '<p class="tv-muted">正在加载同步进度…</p>';
   var spaces = await fetchSpaces();
   var prog = await fetchProgress(spaces);
-  await renderDrawer(spaces, prog);
+  var jobRes = await fetchJobs();
+  await renderDrawer(spaces, prog, jobRes);
 }
 function openDrawer(){
   openFlag = true;
@@ -180,7 +247,6 @@ function start(){
   refresh();
   timer = setInterval(refresh, 8000);
 }
-
 TV.progress = { start:start, refresh:refresh, open:openDrawer, close:closeDrawer };
 })();
 `

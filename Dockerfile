@@ -25,7 +25,7 @@ ENV NODE_ENV=production \
 
 # 文档解析系统轻工具：7z 解压压缩包、pdftoppm 渲染扫描件
 RUN apt-get update \
-  && apt-get install -y --no-install-recommends p7zip-full poppler-utils tzdata ca-certificates \
+  && apt-get install -y --no-install-recommends p7zip-full poppler-utils smbclient tzdata ca-certificates \
   && apt-get clean \
   && find /var/lib/apt/lists -mindepth 1 -delete
 

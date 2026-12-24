@@ -142,14 +142,90 @@ export const componentsCss = String.raw`
 .tv-alert-kpi.is-warn b{color:var(--amber)}
 .tv-alert-kpi.is-danger b{color:var(--red)}
 .tv-alert-kpi span{font-size:12px;color:var(--muted)}
-/* 多通道模型设置折叠行 */
-.tv-mp-group{display:flex;flex-direction:column;gap:8px;padding:12px;margin-bottom:12px;background:var(--surface-2);border:1px solid var(--border);border-radius:var(--radius)}
-.tv-mp-row{background:var(--card);border:1px solid var(--border);border-radius:var(--radius-sm);padding:8px 12px;transition:all 150ms cubic-bezier(0.2,0,0,1)}
-.tv-mp-row summary{display:flex;align-items:center;gap:8px;cursor:pointer;list-style:none;font-size:13px;font-weight:500}
-.tv-mp-row summary::-webkit-details-marker{display:none}
-.tv-mp-sum{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--muted);font-size:12px}
-.tv-mp-body{display:flex;flex-direction:column;gap:8px;padding-top:10px;margin-top:8px;border-top:1px solid var(--border)}
-.tv-mp-fb{display:flex;align-items:center;gap:6px;font-size:12px;color:var(--muted)}
+/* OMC 风格多通道模型设置：分组 / 折叠行 / 能力标签 / 降级队列 / URL 帮助 */
+.model-topbar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px}
+.model-reindex-tip{display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:8px 10px;margin:6px 0 8px;border:1px solid var(--amber);border-radius:var(--radius-sm);background:var(--amber-soft);color:var(--amber);font-size:12.5px}
+.model-reindex-tip[hidden]{display:none}
+.model-reindex-btn{border-color:var(--amber);color:var(--amber);background:var(--card)}
+.model-form-group{display:flex;flex-direction:column;gap:8px;padding:12px;margin-bottom:12px;background:var(--surface-2);border:1px solid var(--border);border-radius:var(--radius)}
+.model-form-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.model-form-head b{font-size:13.5px}
+.model-group-hint{flex:1;min-width:160px}
+.model-row{background:var(--card);border:1px solid var(--border);border-radius:var(--radius-sm);padding:8px 12px;transition:all 150ms cubic-bezier(0.2,0,0,1)}
+.model-row[open]{border-color:var(--border-strong);box-shadow:var(--shadow-sm)}
+.model-row-sum{display:flex;align-items:center;gap:7px;flex-wrap:wrap;cursor:pointer;list-style:none;font-size:13px}
+.model-row-sum::-webkit-details-marker,.model-fold>summary::-webkit-details-marker{display:none}
+.model-fold-tri{width:0;height:0;flex:0 0 auto;border-left:5px solid var(--muted);border-top:4px solid transparent;border-bottom:4px solid transparent;transition:transform 150ms ease}
+.model-row[open]>.model-row-sum .model-fold-tri{transform:rotate(90deg)}
+.model-badge{display:inline-flex;align-items:center;padding:1px 8px;border-radius:999px;font-size:11.5px;font-weight:600;background:var(--surface-2);color:var(--muted);white-space:nowrap}
+.model-badge.is-main{background:var(--primary-soft);color:var(--primary)}
+.model-row-title{min-width:0;max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:500;color:var(--text)}
+.model-chip{display:inline-flex;align-items:center;padding:1px 7px;border:1px solid var(--border);border-radius:999px;background:var(--surface-2);color:var(--muted);font-size:11px;white-space:nowrap}
+.model-enable{display:inline-flex;align-items:center;gap:4px;margin-left:auto;font-size:12px;color:var(--muted);cursor:pointer;white-space:nowrap}
+.model-row-body{padding-top:10px;margin-top:8px;border-top:1px solid var(--border)}
+.model-form-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px 10px}
+.model-form-grid .tv-model-row{min-width:0}
+.model-form-grid .tv-model-row .tv-input,.model-form-grid .tv-select{width:100%;box-sizing:border-box}
+.model-form-grid input[data-mpf="endpointUrl"]{min-width:0}
+.model-hint{grid-column:1/-1;font-size:11.5px;line-height:1.5}
+.model-inline{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.model-inline .tv-input,.model-inline .tv-select{flex:1;min-width:120px;width:auto;box-sizing:border-box}
+.model-topn{flex:0 0 auto}
+.model-topn input{width:78px;flex:0 0 78px}
+.model-gb-proxy{flex:1;min-width:180px}
+.model-check{display:inline-flex;align-items:center;gap:5px;font-size:12.5px;color:var(--text);cursor:pointer;white-space:nowrap}
+.model-check-wrap{display:flex;align-items:flex-end;gap:12px;flex-wrap:wrap;padding-bottom:2px}
+.model-fb-box{display:flex;flex-direction:column;gap:6px;margin-top:8px;padding:8px 10px;border:1px dashed var(--border);border-radius:var(--radius-sm);background:var(--surface-2)}
+.model-fb-head{display:flex;align-items:center;gap:8px;font-size:12.5px;color:var(--muted)}
+.model-fb-head b{color:var(--text)}
+.model-fb-list{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.model-fb-item{display:inline-flex;align-items:center;gap:4px;padding:2px 5px;border:1px solid var(--border);border-radius:999px;background:var(--card)}
+.model-fb-add{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.model-fb-add .tv-input{flex:1;min-width:130px;max-width:240px}
+.model-row-actions{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-top:10px}
+.model-test-result{margin-top:8px}
+.model-url-help{margin-top:10px;padding:8px 10px;border:1px solid var(--border);border-radius:var(--radius-sm);background:var(--surface-2);color:var(--muted);font-size:12.5px}
+.model-url-help summary{cursor:pointer;color:var(--text);font-weight:600}
+.model-url-help ul{margin:6px 0 0;padding-left:18px;line-height:1.7}
+.model-url-help li{font-family:var(--font-mono);font-size:12px;word-break:break-all}
+.tv-user-space-borrow{margin-top:8px;padding:6px 10px;border:1px solid var(--border);border-radius:var(--radius-sm);background:var(--surface-2)}
+.tv-user-space-borrow summary{cursor:pointer;font-size:12.5px;color:var(--muted);font-weight:600}
+/* 目录树浏览（文件夹与文件行） */
+.tv-tree-crumbs{display:flex;align-items:center;gap:4px;flex-wrap:wrap;margin-bottom:8px;font-size:12.5px;color:var(--muted)}
+.tv-tree-crumb{border:none;background:transparent;color:var(--primary);cursor:pointer;padding:2px 5px;border-radius:4px;font-size:12.5px}
+.tv-tree-crumb:hover{background:var(--primary-soft)}
+.tv-tree-list{display:flex;flex-direction:column;gap:4px}
+.tv-tree-item{display:flex;align-items:center;gap:8px;padding:7px 9px;border:1px solid var(--border);border-radius:var(--radius-sm);background:var(--card);color:var(--text);cursor:pointer;font-size:13px}
+.tv-tree-item:hover{border-color:var(--border-strong);background:var(--surface-2)}
+.tv-tree-folder{color:var(--primary);display:inline-flex;flex:0 0 auto}
+.tv-tree-file{color:var(--muted);display:inline-flex;flex:0 0 auto}
+.tv-tree-name{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.tv-tree-meta{font-size:12px;color:var(--muted);white-space:nowrap}
+.tv-tree-empty{padding:12px;color:var(--muted);font-size:13px;text-align:center}
+/* Ctrl+K 全局搜索弹窗 */
+.tv-search-mask{position:fixed;inset:0;z-index:60;display:flex;align-items:flex-start;justify-content:center;padding-top:12vh;background:var(--scrim)}
+.tv-search-modal{display:flex;flex-direction:column;width:min(680px,94vw);max-height:74vh;overflow:hidden;background:var(--card);border:1px solid var(--border);border-radius:var(--radius);box-shadow:var(--shadow)}
+.tv-search-head{display:flex;align-items:center;gap:8px;padding:10px 12px;border-bottom:1px solid var(--border)}
+.tv-search-input{flex:1;min-width:0;padding:4px 2px;border:none;background:transparent;color:var(--text);font-size:15px;outline:none}
+.tv-search-list{flex:1;display:flex;flex-direction:column;gap:4px;overflow-y:auto;padding:8px}
+.tv-search-group{padding:6px 6px 2px;font-size:11.5px;font-weight:600;letter-spacing:.04em;color:var(--muted)}
+.tv-search-item{display:flex;align-items:center;gap:8px;padding:8px 10px;border:1px solid transparent;border-radius:var(--radius-sm);color:var(--text);font-size:13px;cursor:pointer}
+.tv-search-item:hover,.tv-search-item.active{background:var(--surface-2);border-color:var(--border)}
+.tv-search-title{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.tv-search-sub{font-size:12px;color:var(--muted)}
+.tv-search-empty{padding:18px;text-align:center;color:var(--muted);font-size:13px}
+.tv-search-foot{display:flex;align-items:center;gap:8px;padding:8px 12px;border-top:1px solid var(--border);font-size:12px;color:var(--muted)}
+/* 原件预览查看器（PDF / 图片 / 表格 / 文本 / 二进制） */
+.tv-preview-wrap{display:flex;flex-direction:column;gap:10px}
+.tv-preview-frame{width:100%;height:72vh;border:1px solid var(--border);border-radius:var(--radius-sm);background:var(--surface-2)}
+.tv-preview-img{display:block;max-width:100%;max-height:72vh;margin:0 auto;border:1px solid var(--border);border-radius:var(--radius-sm)}
+.tv-preview-table-wrap{max-height:68vh;overflow:auto;border:1px solid var(--border);border-radius:var(--radius-sm)}
+.tv-preview-table{width:100%;border-collapse:collapse;font-size:12.5px}
+.tv-preview-table th,.tv-preview-table td{padding:6px 8px;border-bottom:1px solid var(--border);text-align:left;white-space:nowrap}
+.tv-preview-table th{position:sticky;top:0;background:var(--surface-2);color:var(--muted)}
+.tv-preview-pre{margin:0;padding:12px;max-height:68vh;overflow:auto;background:var(--surface-2);border:1px solid var(--border);border-radius:var(--radius-sm);white-space:pre-wrap;word-break:break-word;font-family:var(--font-mono);font-size:12.5px;line-height:1.65}
+.tv-preview-info{display:flex;flex-direction:column;align-items:flex-start;gap:8px;padding:14px;border:1px solid var(--border);border-radius:var(--radius-sm);background:var(--surface-2)}
+.tv-preview-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 /* 帮助入口与使用说明抽屉 */
 .tv-help-mask{position:fixed;inset:0;background:var(--scrim);z-index:55}
 .tv-help-drawer{width:min(460px,94vw)}

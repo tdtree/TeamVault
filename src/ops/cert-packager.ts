@@ -17,6 +17,7 @@ export interface PackCertsInput {
   companyCertIds?: number[]
   registeredStaffIds?: number[]
   watermarkText?: string
+  includeHistorical?: boolean
 }
 
 export interface PackCertsResult {
@@ -123,13 +124,30 @@ async function resolveSourceRef(
       missingRefs.push(ref)
       return null
     }
+    let data: Buffer
     try {
-      const data = await readFile(filePath)
-      return { data, name: `blob-${hash.slice(0, 8)}.bin` }
+      data = await readFile(filePath)
     } catch {
       missingRefs.push(ref)
       return null
     }
+    const blobMeta = db
+      .prepare(`SELECT original_name, file_ext FROM file_blobs WHERE hash = ?`)
+      .get(hash) as { original_name?: string; file_ext?: string } | undefined
+    const orig = blobMeta?.original_name
+      ? basename(String(blobMeta.original_name).replace(/\\/g, '/'))
+      : ''
+    let ext = orig && /\.[A-Za-z0-9]+$/.test(orig) ? orig.slice(orig.lastIndexOf('.')) : ''
+    if (!ext && blobMeta?.file_ext) {
+      const raw = String(blobMeta.file_ext).trim()
+      ext = raw ? (raw.startsWith('.') ? raw : `.${raw}`) : ''
+    }
+    if (!ext) {
+      const sniffed = sniffImageExt(data)
+      if (sniffed) ext = `.${sniffed === 'jpg' ? 'jpg' : sniffed}`
+    }
+    const name = orig || `blob-${hash.slice(0, 8)}${ext || '.bin'}`
+    return { data, name }
   }
   if (ref.startsWith('nas:')) {
     const rest = ref.slice(4)
@@ -173,6 +191,74 @@ async function resolveSourceRef(
   return null
 }
 
+function sniffImageExt(data: Buffer): 'png' | 'jpg' | 'webp' | null {
+  if (data.length >= 8 && data[0] === 0x89 && data[1] === 0x50 && data[2] === 0x4e && data[3] === 0x47) {
+    return 'png'
+  }
+  if (data.length >= 3 && data[0] === 0xff && data[1] === 0xd8 && data[2] === 0xff) return 'jpg'
+  if (
+    data.length >= 12 &&
+    data.toString('ascii', 0, 4) === 'RIFF' &&
+    data.toString('ascii', 8, 12) === 'WEBP'
+  ) {
+    return 'webp'
+  }
+  return null
+}
+
+const WATERMARK_IMAGE_MIME: Record<string, string> = {
+  png: 'image/png',
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  webp: 'image/webp',
+}
+
+function imageExtForAttachment(name: string, data: Buffer): string | null {
+  const m = /\.([A-Za-z0-9]+)$/.exec(name)
+  const ext = m ? m[1].toLowerCase() : ''
+  if (WATERMARK_IMAGE_MIME[ext]) return ext
+  return sniffImageExt(data)
+}
+
+function xmlEscape(text: string): string {
+  return String(text ?? '')
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g, '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;')
+}
+
+function buildWatermarkedSvg(data: Buffer, ext: string, watermarkText: string): Buffer {
+  let width = 800
+  let height = 1130
+  if (ext === 'png' && data.length >= 24) {
+    const w = data.readUInt32BE(16)
+    const h = data.readUInt32BE(20)
+    if (w > 0 && h > 0 && w <= 20000 && h <= 20000) {
+      width = w
+      height = h
+    }
+  }
+  const mime = WATERMARK_IMAGE_MIME[ext] ?? 'image/png'
+  const b64 = data.toString('base64')
+  const text = xmlEscape(watermarkText)
+  const fontSize = Math.max(18, Math.round(Math.min(width, height) / 26))
+  const tileW = Math.max(240, Math.round(width / 2))
+  const tileH = Math.max(150, Math.round(height / 4))
+  const svg =
+    `<?xml version="1.0" encoding="UTF-8"?>\n` +
+    `<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}">\n` +
+    `<defs><pattern id="tv-watermark" width="${tileW}" height="${tileH}" patternUnits="userSpaceOnUse" patternTransform="rotate(-28)">` +
+    `<text x="0" y="${Math.round(tileH * 0.62)}" font-size="${fontSize}" font-family="Microsoft YaHei, SimHei, Noto Sans CJK SC, sans-serif" font-weight="bold" fill="#c0392b" fill-opacity="0.18">${text}</text>` +
+    `</pattern></defs>\n` +
+    `<image href="data:${mime};base64,${b64}" xlink:href="data:${mime};base64,${b64}" x="0" y="0" width="${width}" height="${height}" preserveAspectRatio="xMidYMid meet"/>\n` +
+    `<rect x="0" y="0" width="${width}" height="${height}" fill="url(#tv-watermark)"/>\n` +
+    `</svg>\n`
+  return Buffer.from(svg, 'utf8')
+}
+
 function normalizeIdList(value: unknown): number[] | undefined {
   if (!Array.isArray(value)) return undefined
   const out: number[] = []
@@ -201,6 +287,7 @@ export async function packCertsZip(
   const entries: ZipEntryInput[] = []
   const usedNames = new Set<string>()
   const fileManifest: Array<{ name: string; size: number; ref: string }> = []
+  const svgManifest: Array<{ name: string; size: number; source: string }> = []
 
   const certIds = normalizeIdList(input.companyCertIds)
   const staffIds = normalizeIdList(input.registeredStaffIds)
@@ -208,21 +295,36 @@ export async function packCertsZip(
 
   const certs: CompanyCertRow[] = []
   const staff: RegisteredStaffRow[] = []
+  const includeHistorical = input.includeHistorical === true
   if (selectAll) {
-    certs.push(...(db.prepare(`SELECT * FROM company_certs ORDER BY id ASC`).all() as CompanyCertRow[]))
+    certs.push(
+      ...(db
+        .prepare(
+          includeHistorical
+            ? `SELECT * FROM company_certs ORDER BY id ASC`
+            : `SELECT * FROM company_certs WHERE is_latest = 1 ORDER BY id ASC`,
+        )
+        .all() as CompanyCertRow[]),
+    )
     staff.push(
-      ...(db.prepare(`SELECT * FROM registered_staff ORDER BY id ASC`).all() as RegisteredStaffRow[]),
+      ...(db
+        .prepare(
+          includeHistorical
+            ? `SELECT * FROM registered_staff ORDER BY id ASC`
+            : `SELECT * FROM registered_staff WHERE is_latest = 1 ORDER BY id ASC`,
+        )
+        .all() as RegisteredStaffRow[]),
     )
   } else {
     for (const id of certIds ?? []) {
       const row = getCompanyCert(db, id)
-      if (row) certs.push(row)
-      else missingRefs.push(`company_cert:${id}`)
+      if (!row) missingRefs.push(`company_cert:${id}`)
+      else if (includeHistorical || Number(row.is_latest ?? 1) === 1) certs.push(row)
     }
     for (const id of staffIds ?? []) {
       const row = getRegisteredStaff(db, id)
-      if (row) staff.push(row)
-      else missingRefs.push(`registered_staff:${id}`)
+      if (!row) missingRefs.push(`registered_staff:${id}`)
+      else if (includeHistorical || Number(row.is_latest ?? 1) === 1) staff.push(row)
     }
   }
 
@@ -238,6 +340,16 @@ export async function packCertsZip(
     const entryName = uniqueEntryName(`${folder}/${tagged}`, usedNames)
     entries.push({ name: entryName, data: resolved.data, method: 'deflate' })
     fileManifest.push({ name: entryName, size: resolved.data.length, ref })
+    if (watermarkText) {
+      const ext = imageExtForAttachment(tagged, resolved.data)
+      if (ext) {
+        const stem = tagged.replace(/\.[^.]+$/, '')
+        const svgName = uniqueEntryName(`已盖章水印/${stem}.svg`, usedNames)
+        const svgData = buildWatermarkedSvg(resolved.data, ext, watermarkText)
+        entries.push({ name: svgName, data: svgData, method: 'deflate' })
+        svgManifest.push({ name: svgName, size: svgData.length, source: entryName })
+      }
+    }
   }
 
   for (const cert of certs) {
@@ -286,6 +398,13 @@ export async function packCertsZip(
   manifestLines.push(`四、缺失或无法解析的引用（${missingRefs.length}）`)
   if (missingRefs.length === 0) manifestLines.push('- （无）')
   for (const ref of missingRefs) manifestLines.push(`- ${ref}`)
+  if (svgManifest.length > 0) {
+    manifestLines.push('')
+    manifestLines.push(`五、水印预览 SVG 文件（${svgManifest.length}）`)
+    for (const f of svgManifest) {
+      manifestLines.push(`- ${f.name}（${f.size} 字节，来源 ${f.source}，可直接用浏览器打开打印 PDF）`)
+    }
+  }
 
   const manifestName = 'README-水印与清单.txt'
   entries.unshift({

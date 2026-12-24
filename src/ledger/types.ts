@@ -47,6 +47,12 @@ export interface MountSpaceRow {
   enabled: number
   last_scan_at: number
   created_at: number
+  source_type?: 'local' | 'smb' | string
+  remote_host?: string
+  remote_share?: string
+  remote_subpath?: string
+  remote_user?: string
+  remote_pass_enc?: string
 }
 
 export interface UserSpaceRow {
@@ -92,6 +98,9 @@ export interface KbDocumentRow {
   enabled: number
   created_by: string
   updated_at: number
+  version_group_id?: string
+  version_label?: string
+  is_latest?: number
 }
 
 export interface KbChunkRow {
@@ -346,6 +355,7 @@ export interface UserDepartmentRow {
   user_id: number
   department_id: number
   can_edit_memory: number
+  role?: DepartmentRole | ''
 }
 
 export type DepartmentMemorySource = 'manual' | 'chat_iteration' | 'rollback'
@@ -407,6 +417,9 @@ export interface CompanyCertRow {
   last_reminded_date: string
   created_by: string
   created_at: number
+  version_group_id?: string
+  version_label?: string
+  is_latest?: number
 }
 
 export interface RegisteredStaffRow {
@@ -427,6 +440,9 @@ export interface RegisteredStaffRow {
   last_reminded_date: string
   created_by: string
   created_at: number
+  version_group_id?: string
+  version_label?: string
+  is_latest?: number
 }
 
 export interface EmployeeRow {
@@ -476,6 +492,83 @@ export interface ContractCandidate {
   contract_id: number
   score: number
   reasons: string[]
+}
+
+// ==================== V1.2 新增：部门角色、文件库、入库任务、版本链与成果库 ====================
+
+export type DepartmentRole = 'none' | 'read' | 'write' | 'lead'
+
+export interface FileBlobRow {
+  hash: string
+  original_name: string
+  file_ext: string
+  mime_type: string
+  byte_size: number
+  space_id: number | null
+  department_id: number | null
+  origin: 'upload' | 'chat' | 'generated'
+  created_by: string
+  created_at: number
+}
+
+export type IngestJobType = 'blob_import' | 'space_scan' | 'file_reindex'
+export type IngestJobStatus = 'queued' | 'running' | 'done' | 'ocr_held' | 'failed' | 'cancelled'
+
+export interface IngestJobRow {
+  id: number
+  job_type: IngestJobType
+  space_id: number | null
+  department_id: number | null
+  blob_hash: string
+  rel_path: string
+  original_name: string
+  ingest_mode: string
+  version_group_id: string
+  version_label: string
+  status: IngestJobStatus
+  priority: number
+  est_ocr_pages: number
+  error_msg: string
+  result_doc_id: number | null
+  result_draft_id: number | null
+  created_by: string
+  created_at: number
+  updated_at: number
+}
+
+export type AssetVersionTargetType = 'company_cert' | 'registered_staff' | 'kb_doc' | 'output_file'
+
+export interface AssetVersionRow {
+  id: number
+  target_type: AssetVersionTargetType
+  version_group_id: string
+  record_id: number
+  version_no: number
+  version_label: string
+  source_ref: string
+  effective_date: string
+  is_latest: number
+  note: string
+  created_by: string
+  created_at: number
+}
+
+export interface WorkspaceFileRow {
+  id: number
+  department_id: number
+  file_name: string
+  rel_path: string
+  file_ext: string
+  mime_type: string
+  byte_size: number
+  source_inputs_json: string
+  version_group_id: string
+  version_no: number
+  is_latest: number
+  description: string
+  created_by: string
+  updated_at: number
+  created_at: number
 }
 
 // 草稿字段通用类型

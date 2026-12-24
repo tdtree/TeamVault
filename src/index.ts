@@ -7,6 +7,7 @@ import { createNasLedgerCallback } from './ai/ingest.js'
 import { loadOrCreateSecretKey } from './auth/crypto.js'
 import { hashPassword } from './auth/password.js'
 import { ensureDefaultDepartmentMemories } from './departments/service.js'
+import { startIngestJobLoop } from './ingest-fs/job-queue.js'
 import { startScanLoop } from './ingest-fs/scanner.js'
 import { ensureInitialAdmin, openDatabase } from './ledger/db.js'
 import { startBackupLoop } from './ops/backup.js'
@@ -60,6 +61,12 @@ export async function start(): Promise<RunningApp> {
     )
     stopTimers.push(startReminderLoop(db, { dataDir, secretKey }))
     stopTimers.push(startBackupLoop(db, dataDir))
+    stopTimers.push(
+      startIngestJobLoop(db, {
+        dataDir,
+        secretKey,
+      }),
+    )
   } catch (err) {
     // 定时任务启动失败时不阻断服务，但需清理已启动的定时器
     for (const stop of stopTimers) {

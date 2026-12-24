@@ -684,11 +684,13 @@ export async function executeTool(
         const limit = argInt(safeArgs, ['limit'], 1, 20) ?? 6
         const notices: string[] = []
         // 异步混合检索：已开启「检索精排模型」时先精排，失败/超时自动回退原排序
+        const includeHistorical = argBool(safeArgs, ['includeHistorical', 'include_historical']) === true || /(旧版|老版|历史|历年|换证前|上一版|以往|201[89]|202[0-5])/.test(query)
         const hits = await hybridSearchAsync(db, {
           query,
           allowedSpaceIds,
           limit,
           queryVector,
+          includeHistorical,
           fetchImpl: opts?.fetchImpl,
           secretKey: opts?.secretKey ?? null,
           onNotice: (message) => {
@@ -904,12 +906,16 @@ export async function executeTool(
           where.push(`expire_date != '' AND julianday(expire_date) - julianday(?) <= ?`)
           params.push(today, withinDays)
         }
+        const includeHistCert = argBool(safeArgs, ['includeHistorical', 'include_historical']) === true || /(旧版|老版|历史|历年|换证前|上一版)/.test(search ?? '')
+        if (!includeHistCert) {
+          where.push(`COALESCE(is_latest, 1) = 1`)
+        }
         const limit = argInt(safeArgs, ['limit'], 1, 100) ?? 50
         const whereSql = where.length > 0 ? `WHERE ${where.join(' AND ')}` : ''
         const rawRows = db
           .prepare(
             `SELECT id, cert_name, cert_category, cert_no, holder_entity, issue_date, expire_date,
-                    remind_days, status, note
+                    remind_days, status, version_group_id, version_label, is_latest, note
              FROM company_certs ${whereSql}
              ORDER BY (expire_date = '') ASC, expire_date ASC, id ASC LIMIT ?`,
           )
@@ -954,13 +960,18 @@ export async function executeTool(
           where.push(`status = ?`)
           params.push(status)
         }
+        const includeHistStaff = argBool(safeArgs, ['includeHistorical', 'include_historical']) === true || /(旧版|老版|历史|历年|换证前|上一版)/.test(search ?? '')
+        if (!includeHistStaff) {
+          where.push(`COALESCE(is_latest, 1) = 1`)
+        }
         const limit = argInt(safeArgs, ['limit'], 1, 100) ?? 50
         const whereSql = where.length > 0 ? `WHERE ${where.join(' AND ')}` : ''
         // 只选出脱敏字段：绝不查询、不返回完整身份证号
         const rawRows = db
           .prepare(
             `SELECT id, person_name, id_card_masked, specialty, cert_no, reg_unit,
-                    social_security_status, contract_start, contract_end, continuing_edu_due, status, note
+                    social_security_status, contract_start, contract_end, continuing_edu_due, status,
+                    version_group_id, version_label, is_latest, note
              FROM registered_staff ${whereSql}
              ORDER BY (contract_end = '') ASC, contract_end ASC, id ASC LIMIT ?`,
           )

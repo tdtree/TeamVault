@@ -23,6 +23,10 @@ services:
     volumes:
       # 主数据目录：SQLite 库、blobs、backups、.secret.key 全部落在这里，务必持久化
       - ./data:/app/data
+      # 可选：整盘 NAS 根目录只读挂载到 /mnt/nas_root，供目录浏览器发现子文件夹（ZBJY / 推广部 等）
+      # - /volume1:/mnt/nas_root:ro
+      # 可选：部门成果库输出目录（可写），用于 Workspace 成果文件落盘
+      # - /volume1/TeamVault成果库:/app/data/outputs:rw
       # ===== NAS 只读挂载示例（按实际宿主机路径修改，容器内一律 :ro 只读） =====
       # 同步扫描的共享目录必须在「资料与知识库 → NAS 挂载空间」中按容器内路径登记，
       # 例如 host_mount_path 填 /mnt/nas/public 等；不登记则不会被索引。

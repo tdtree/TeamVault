@@ -19,7 +19,8 @@ export interface IgnoreRules {
 
 export const IGNORE_FILE_NAME = '.vaultignore'
 
-// 默认忽略：Office 临时锁文件 / 系统垃圾文件 / 依赖与版本库目录 / 规则文件自身
+// 默认忽略：Office/CAD 临时锁文件 / 系统垃圾文件 / NAS 系统目录 / 依赖与版本库目录 / 规则文件自身
+// 注意：`.dwg` 是工程设计图纸，绝不可忽略（仅忽略 .dwl/.dwl2 等 CAD 临时锁文件）
 export const DEFAULT_IGNORE_PATTERNS = [
   '~$*',
   '.DS_Store',
@@ -27,6 +28,28 @@ export const DEFAULT_IGNORE_PATTERNS = [
   'node_modules/',
   '.git/',
   '.vaultignore',
+  // NAS（群晖/威联通/铁威马）系统与缩略图目录
+  '@eaDir/',
+  '@thumbnail/',
+  '@appstore/',
+  '@docker/',
+  '@exif/',
+  '@FileManager/',
+  '@search/',
+  '@tmp/',
+  '@uninstall/',
+  '@upload/',
+  '@version_explorer_cache/',
+  '@video/',
+  '@video_web/',
+  '#recycle/',
+  '.Trash*/',
+  'lost+found/',
+  // CAD / Office 临时锁与备份文件
+  '*.dwl',
+  '*.dwl2',
+  '*.bak',
+  '*.tmp',
 ]
 
 function globToRegexSource(glob: string): string {
@@ -113,7 +136,8 @@ export function parseIgnoreRulesText(text: string): IgnoreRule[] {
 function defaultRules(): IgnoreRule[] {
   const out: IgnoreRule[] = []
   for (const p of DEFAULT_IGNORE_PATTERNS) {
-    const rule = parseIgnoreLine(p)
+    // '#' 开头的 NAS 回收站目录不能被当作注释行，转义后解析
+    const rule = parseIgnoreLine(p.startsWith('#') ? `\\${p}` : p)
     if (rule) out.push(rule)
   }
   return out
