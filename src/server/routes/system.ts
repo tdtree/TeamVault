@@ -92,12 +92,13 @@ function loadSettings(ctx: ApiContext): AppSettingsRow {
          chat_base_url, chat_api_key_enc, vision_same_as_chat, vision_base_url, vision_api_key_enc,
          embed_same_as_chat, embed_base_url, embed_api_key_enc,
          similarity_threshold, max_ocr_pages_per_file, daily_ocr_page_budget,
+         max_ledger_ingest_per_scan, ocr_concurrency,
          ar_aging_alert_days, scan_interval_min, webhook_type, webhook_url_enc, remind_hour, updated_at)
        VALUES (1, 'https://api.siliconflow.cn/v1', '', 'Qwen/Qwen2.5-32B-Instruct',
          'Qwen/Qwen2.5-VL-72B-Instruct', 'BAAI/bge-m3',
          'https://api.siliconflow.cn/v1', '', 1, '', '',
          1, '', '',
-         0.52, 20, 200, 60, 3, 'none', '', 9, ?)`,
+         0.52, 20, 2000, 0, 3, 60, 3, 'none', '', 9, ?)`,
     )
     .run(now)
   return ctx.db.prepare(`SELECT * FROM app_settings WHERE id = 1`).get() as AppSettingsRow
@@ -471,6 +472,13 @@ function serializeSettings(ctx: ApiContext, row: AppSettingsRow): Record<string,
     daily_ocr_page_budget: r.daily_ocr_page_budget,
     ocr_pages_today: r.ocr_pages_today,
     ocr_budget_date: r.ocr_budget_date,
+    max_ledger_ingest_per_scan: Number.isFinite(Number(r.max_ledger_ingest_per_scan))
+      ? Number(r.max_ledger_ingest_per_scan)
+      : 0,
+    ocr_concurrency:
+      Number.isFinite(Number(r.ocr_concurrency)) && Number(r.ocr_concurrency) >= 1
+        ? Number(r.ocr_concurrency)
+        : 3,
     ar_aging_alert_days: r.ar_aging_alert_days,
     scan_interval_min: r.scan_interval_min,
     webhook_type: r.webhook_type,
@@ -1449,6 +1457,23 @@ export function registerSystemRoutes(router: Router, _appCtx: AppContext): void 
         next.daily_ocr_page_budget = Math.floor(v)
         mark('daily_ocr_page_budget')
       }
+      if (hasOwn(body, 'max_ledger_ingest_per_scan') || hasOwn(body, 'maxLedgerIngestPerScan')) {
+        const v = parseNumberField(
+          body.max_ledger_ingest_per_scan ?? body.maxLedgerIngestPerScan,
+          '单次同步入账上限',
+        )
+        if (!Number.isInteger(v)) throw new Error('单次同步入账上限必须为整数')
+        if (v < 0) throw new Error('单次同步入账上限不能为负数')
+        next.max_ledger_ingest_per_scan = v
+        mark('max_ledger_ingest_per_scan')
+      }
+      if (hasOwn(body, 'ocr_concurrency') || hasOwn(body, 'ocrConcurrency')) {
+        const v = parseNumberField(body.ocr_concurrency ?? body.ocrConcurrency, '识字并发数')
+        if (!Number.isInteger(v)) throw new Error('识字并发数必须为整数')
+        if (v < 1 || v > 10) throw new Error('识字并发数应在 1 到 10 之间')
+        next.ocr_concurrency = v
+        mark('ocr_concurrency')
+      }
       if (hasOwn(body, 'ar_aging_alert_days') || hasOwn(body, 'arAgingAlertDays')) {
         const v = parseNumberField(
           body.ar_aging_alert_days ?? body.arAgingAlertDays,
@@ -1522,6 +1547,17 @@ export function registerSystemRoutes(router: Router, _appCtx: AppContext): void 
       next.api_key_enc = next.chat_api_key_enc
       next.updated_at = now
 
+      // 新列兜底：旧库缺列时用默认值（0=不限制 / 并发 3）
+      const maxLedgerIngest = Number.isFinite(Number(next.max_ledger_ingest_per_scan))
+        ? Math.max(0, Math.floor(Number(next.max_ledger_ingest_per_scan)))
+        : 0
+      const ocrConcurrencyRaw = Number(next.ocr_concurrency)
+      const ocrConcurrency = Number.isFinite(ocrConcurrencyRaw)
+        ? Math.min(10, Math.max(1, Math.floor(ocrConcurrencyRaw)))
+        : 3
+      next.max_ledger_ingest_per_scan = maxLedgerIngest
+      next.ocr_concurrency = ocrConcurrency
+
       ctx.db
         .prepare(
           `UPDATE app_settings SET
@@ -1532,6 +1568,7 @@ export function registerSystemRoutes(router: Router, _appCtx: AppContext): void 
              rerank_enabled = ?, rerank_same_as_embed = ?, rerank_base_url = ?,
              rerank_api_key_enc = ?, rerank_model = ?, rerank_top_n = ?,
              similarity_threshold = ?, max_ocr_pages_per_file = ?, daily_ocr_page_budget = ?,
+             max_ledger_ingest_per_scan = ?, ocr_concurrency = ?,
              ar_aging_alert_days = ?, scan_interval_min = ?, webhook_type = ?,
              webhook_url_enc = ?, remind_hour = ?, model_config_v2_json = '', updated_at = ?
            WHERE id = 1`,
@@ -1559,6 +1596,8 @@ export function registerSystemRoutes(router: Router, _appCtx: AppContext): void 
           next.similarity_threshold,
           next.max_ocr_pages_per_file,
           next.daily_ocr_page_budget,
+          maxLedgerIngest,
+          ocrConcurrency,
           next.ar_aging_alert_days,
           next.scan_interval_min,
           next.webhook_type,

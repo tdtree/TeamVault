@@ -68,7 +68,7 @@ const IMAGE_EXTS = new Set(['jpg', 'jpeg', 'png', 'webp'])
 
 const MAX_IMAGE_BYTES_DEFAULT = 6 * 1024 * 1024
 const DEFAULT_MAX_OCR_PAGES_PER_FILE = 20
-const DEFAULT_DAILY_OCR_BUDGET = 200
+const DEFAULT_DAILY_OCR_BUDGET = 2000
 
 const VISION_PDF_PAGE_PROMPT =
   '请识别这一页图片中的全部文字，按原有阅读顺序输出为 Markdown（保留标题层级，表格输出为 Markdown 表格），不要添加任何解释或额外说明。'
@@ -274,11 +274,17 @@ function writeParseCache(
 // ==================== OCR 预算设置 ====================
 
 interface OcrSettings {
+  // Infinity 表示不限制（数据库配置为 0 时）
   maxPerFile: number
   dailyBudget: number
   usedToday: number
   today: string
   nowMs: number
+}
+
+// 配置语义：0 表示不限制；负数/非法值同样视为不限制
+function unlimitedWhenZero(value: number): number {
+  return value > 0 ? value : Number.POSITIVE_INFINITY
 }
 
 function loadOcrSettings(opts: ParseOptions): OcrSettings {
@@ -299,19 +305,24 @@ function loadOcrSettings(opts: ParseOptions): OcrSettings {
           }
         | undefined
       if (row) {
-        if (Number.isFinite(Number(row.max_ocr_pages_per_file))) maxPerFile = Number(row.max_ocr_pages_per_file)
-        if (Number.isFinite(Number(row.daily_ocr_page_budget))) dailyBudget = Number(row.daily_ocr_page_budget)
+        if (Number.isFinite(Number(row.max_ocr_pages_per_file))) {
+          maxPerFile = unlimitedWhenZero(Number(row.max_ocr_pages_per_file))
+        }
+        if (Number.isFinite(Number(row.daily_ocr_page_budget))) {
+          dailyBudget = unlimitedWhenZero(Number(row.daily_ocr_page_budget))
+        }
         if (row.ocr_budget_date === today) usedToday = Math.max(0, Number(row.ocr_pages_today) || 0)
       }
     } catch {
       /* 无 app_settings 表时退回默认值 */
     }
   }
+  // 显式传参：maxOcrPagesPerFile=0 保持旧语义（上限 0 页），dailyOcrBudget=0 表示不限制
   if (opts.maxOcrPagesPerFile !== undefined && Number.isFinite(Number(opts.maxOcrPagesPerFile))) {
     maxPerFile = Math.max(0, Number(opts.maxOcrPagesPerFile))
   }
   if (opts.dailyOcrBudget !== undefined && Number.isFinite(Number(opts.dailyOcrBudget))) {
-    dailyBudget = Math.max(0, Number(opts.dailyOcrBudget))
+    dailyBudget = unlimitedWhenZero(Math.max(0, Number(opts.dailyOcrBudget)))
   }
   return { maxPerFile, dailyBudget, usedToday, today, nowMs }
 }

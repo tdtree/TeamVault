@@ -25,6 +25,7 @@ CREATE TABLE IF NOT EXISTS users (
   can_manage_kb INTEGER NOT NULL DEFAULT 1,
   active INTEGER NOT NULL DEFAULT 1,
   must_change_pwd INTEGER NOT NULL DEFAULT 0,
+  primary_department_id INTEGER,
   created_at INTEGER NOT NULL
 );
 
@@ -336,9 +337,11 @@ CREATE TABLE IF NOT EXISTS app_settings (
   rerank_top_n INTEGER NOT NULL DEFAULT 6,
   similarity_threshold REAL NOT NULL DEFAULT 0.52,
   max_ocr_pages_per_file INTEGER NOT NULL DEFAULT 20,
-  daily_ocr_page_budget INTEGER NOT NULL DEFAULT 200,
+  daily_ocr_page_budget INTEGER NOT NULL DEFAULT 2000,
   ocr_pages_today INTEGER NOT NULL DEFAULT 0,
   ocr_budget_date TEXT NOT NULL DEFAULT '',
+  max_ledger_ingest_per_scan INTEGER NOT NULL DEFAULT 0,
+  ocr_concurrency INTEGER NOT NULL DEFAULT 3,
   ar_aging_alert_days INTEGER NOT NULL DEFAULT 60,
   scan_interval_min INTEGER NOT NULL DEFAULT 3,
   webhook_type TEXT NOT NULL DEFAULT 'none' CHECK(webhook_type IN ('none','wecom','feishu','dingtalk','custom')),
@@ -587,6 +590,13 @@ const APP_SETTINGS_MIGRATE_COLUMNS: Array<[string, string]> = [
   ['rerank_model', `TEXT NOT NULL DEFAULT 'BAAI/bge-reranker-v2-m3'`],
   ['rerank_top_n', `INTEGER NOT NULL DEFAULT 6`],
   ['model_config_v2_json', `TEXT NOT NULL DEFAULT ''`],
+  ['max_ledger_ingest_per_scan', `INTEGER NOT NULL DEFAULT 0`],
+  ['ocr_concurrency', `INTEGER NOT NULL DEFAULT 3`],
+]
+
+// V6：用户主部门（可空）
+const USERS_MIGRATE_COLUMNS: Array<[string, string]> = [
+  ['primary_department_id', `INTEGER`],
 ]
 
 const SESSIONS_MIGRATE_COLUMNS: Array<[string, string]> = [
@@ -656,6 +666,7 @@ function migrateLegacySettings(db: Db): void {
 export function initSchema(db: Db, now: number = Date.now()): void {
   db.exec(SCHEMA_DDL)
   ensureColumns(db, 'app_settings', APP_SETTINGS_MIGRATE_COLUMNS)
+  ensureColumns(db, 'users', USERS_MIGRATE_COLUMNS)
   ensureColumns(db, 'sessions', SESSIONS_MIGRATE_COLUMNS)
   ensureColumns(db, 'chat_sessions', CHAT_SESSIONS_MIGRATE_COLUMNS)
   ensureColumns(db, 'mount_spaces', MOUNT_SPACES_MIGRATE_COLUMNS)
@@ -684,6 +695,7 @@ export function seedDefaults(db: Db, now: number = Date.now()): void {
        rerank_enabled, rerank_same_as_embed, rerank_base_url, rerank_api_key_enc,
        rerank_model, rerank_top_n, similarity_threshold,
        max_ocr_pages_per_file, daily_ocr_page_budget, ar_aging_alert_days, scan_interval_min,
+       max_ledger_ingest_per_scan, ocr_concurrency,
        webhook_type, webhook_url_enc, remind_hour, updated_at
      ) VALUES (
        1, 'https://api.siliconflow.cn/v1', '', 'Qwen/Qwen2.5-32B-Instruct', 'Qwen/Qwen2.5-VL-72B-Instruct', 'BAAI/bge-m3',
@@ -691,7 +703,9 @@ export function seedDefaults(db: Db, now: number = Date.now()): void {
        1, '', '',
        0, 1, '', '',
        'BAAI/bge-reranker-v2-m3', 6, 0.52,
-       20, 200, 60, 3, 'none', '', 9, ?
+       20, 2000, 60, 3,
+       0, 3,
+       'none', '', 9, ?
      )`,
   ).run(now)
 

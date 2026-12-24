@@ -1,6 +1,6 @@
 /**
  * 资料视图附：NAS 挂载空间卡片（直接使用接口返回的 file_stats 统计）、立即同步、
- * 手动识字、空间表单、目录树浏览（可进入子目录、预览/下载原件）与状态筛选文件清单。
+ * 手动识字、空间表单、弹窗文件浏览入口（TV.openFileExplorer）与状态清单文件列表。
  * 与 kb.ts 拼进同一个闭包。
  */
 export const kbSpacesJs = String.raw`
@@ -19,7 +19,9 @@ function kbSpaceCardHtml(s){
   var html='<div class="tv-card" data-space-card="'+esc(s.id)+'">';
   html+='<div class="tv-row" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><b>'+esc(s.name||'')+'</b>'+kbModeBadge(s.ingest_mode);
   html+='<span class="tv-badge '+(Number(s.enabled)?'green':'red')+'">'+(Number(s.enabled)?'已启用':'已停用')+'</span><span class="tv-badge">'+(Number(s[F_ALLOW_OCR])?'允许云端识字':'仅解析文本层')+'</span><span style="flex:1"></span>';
-  html+='<button type="button" class="tv-btn tv-btn-primary" data-sp-scan="'+esc(s.id)+'">立即同步</button><button type="button" class="tv-btn tv-btn-ghost" data-sp-files="'+esc(s.id)+'">浏览文件</button>';
+  html+='<button type="button" class="tv-btn tv-btn-primary" data-sp-scan="'+esc(s.id)+'">立即同步</button>'
+   +'<button type="button" class="tv-btn tv-btn-ghost" data-sp-explore="'+esc(s.id)+'">浏览文件</button>'
+   +'<button type="button" class="tv-btn tv-btn-ghost" data-sp-files="'+esc(s.id)+'">状态清单</button>';
   if(can('is_admin'))html+='<button type="button" class="tv-btn tv-btn-ghost" data-sp-edit="'+esc(s.id)+'">编辑</button>';
   html+='</div><div class="tv-muted" style="display:flex;gap:12px;flex-wrap:wrap;margin-top:6px"><span>编码：'+esc(s.code||'')+'</span><span>路径：'+esc(s.host_mount_path||'（网页文档空间）')+'</span>'
    +(s.lan_path_prefix?('<span>局域网前缀：'+esc(s.lan_path_prefix)+'</span>'):'')
@@ -99,68 +101,13 @@ function kbFileRowHtml(spaceId,f){
   html+='</td></tr>';
   return html;
 }
-function kbTreeCrumbsHtml(path){
-  var html='<button type="button" class="tv-btn tv-btn-ghost" data-tree-dir="">根目录</button>';
-  var segs=String(path||'').split('/').filter(Boolean);
-  var acc='';
-  for(var i=0;i<segs.length;i++){
-    acc=acc?(acc+'/'+segs[i]):segs[i];
-    html+='<span class="tv-muted">/</span><button type="button" class="tv-btn tv-btn-ghost" data-tree-dir="'+esc(acc)+'">'+esc(segs[i])+'</button>';
-  }
-  return html;
-}
-function kbTreeFileRowHtml(spaceId,f){
-  var name=f.name||f.relPath||'';
-  var ext=String(f.file_ext||f.ext||'').toLowerCase();
-  var isCad=ext==='dwg'||/\.dwg$/i.test(name);
-  var ref=f.source_ref||('nas:'+String(spaceId)+':'+String(f.relPath||''));
-  var html='<tr><td>'+esc(name)+(isCad?' <span class="tv-badge blue">.dwg CAD</span>':'')+'</td>';
-  var kind=isCad?'<span class="tv-badge">CAD 图纸</span>':((ext==='xlsx'||ext==='xls'||ext==='csv')?'<span class="tv-badge blue">表格</span>':(ext?'<span class="tv-badge">'+esc(ext)+'</span>':''));
-  html+='<td>'+kind+'</td>';
-  if(f.version_label)html+='<td>'+(f.is_latest===false?'<span class="tv-badge amber">历史归档 '+esc(f.version_label)+'</span>':'<span class="tv-badge green">最新版 '+esc(f.version_label)+'</span>')+'</td>';
-  else html+='<td class="tv-muted">-</td>';
-  html+='<td style="white-space:nowrap"><button type="button" class="tv-btn tv-btn-ghost" data-tree-preview="'+esc(ref)+'" data-tree-title="'+esc(name)+'">预览</button> '
-    +'<a class="tv-btn tv-btn-ghost" href="/api/files/preview?source_ref='+encodeURIComponent(ref)+'&download=1" target="_blank" rel="noopener" download>下载</a></td></tr>';
-  return html;
-}
-async function kbRenderTree(spaceId,st,box){
-  var body=box.querySelector('[data-tree-body="'+spaceId+'"]');
-  var crumbs=box.querySelector('[data-tree-crumbs="'+spaceId+'"]');
-  if(crumbs)crumbs.innerHTML=kbTreeCrumbsHtml(st.path||'');
-  if(body)body.innerHTML='<tr><td colspan="4" class="tv-muted">正在加载目录…</td></tr>';
-  try{
-    var res=await TV.api('GET','/api/spaces/'+spaceId+'/tree?path='+encodeURIComponent(st.path||''));
-    var dirs=(res&&res.dirs)||[];var files=(res&&res.files)||[];
-    var html='';
-    for(var i=0;i<dirs.length;i++){
-      var d=dirs[i]||{};
-      html+='<tr><td colspan="4"><button type="button" class="tv-btn tv-btn-ghost" data-tree-dir="'+esc(d.relPath||d.path||'')+'" style="display:inline-flex;gap:6px;align-items:center">'
-        +((typeof TV.icon==='function')?TV.icon('folder',16):'')+' <b>'+esc(d.name||'')+'</b></button></td></tr>';
-    }
-    for(var j=0;j<files.length;j++)html+=kbTreeFileRowHtml(spaceId,files[j]);
-    if(!dirs.length&&!files.length)html='<tr><td colspan="4" class="tv-muted">当前目录为空</td></tr>';
-    if(body)body.innerHTML=html;
-  }catch(e){if(body)body.innerHTML='<tr><td colspan="4" class="tv-error">'+esc(e.message||'目录加载失败')+'</td></tr>'}
-}
 async function kbRenderFiles(spaceId){
   var box=$('[data-sp-files-box="'+spaceId+'"]');if(!box)return;
-  var st=kbState.files[spaceId]||{status:'',offset:0,limit:20,total:0,items:[],open:false,mode:'tree',path:''};
+  var st=kbState.files[spaceId]||{status:'',offset:0,limit:20,total:0,items:[],open:false};
   if(!st.open){box.innerHTML='';return}
-  var mode=st.mode||'tree';
   var html='<div class="tv-card" style="margin-top:8px"><div class="tv-row" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">'
-   +'<b>文件浏览</b>'
-   +'<button type="button" class="tv-btn '+(mode==='tree'?'tv-btn-primary':'tv-btn-ghost')+'" data-sp-mode="tree" data-sp-mode-space="'+esc(spaceId)+'">目录树浏览</button>'
-   +'<button type="button" class="tv-btn '+(mode==='list'?'tv-btn-primary':'tv-btn-ghost')+'" data-sp-mode="list" data-sp-mode-space="'+esc(spaceId)+'">状态筛选列表</button>';
-  if(mode==='tree'){
-    html+='<span style="flex:1"></span><button type="button" class="tv-btn tv-btn-ghost" data-file-close="'+esc(spaceId)+'">收起</button></div>';
-    html+='<div class="tv-row" style="display:flex;gap:4px;align-items:center;flex-wrap:wrap;margin-top:6px" data-tree-crumbs="'+esc(spaceId)+'">'+kbTreeCrumbsHtml(st.path||'')+'</div>';
-    html+='<div style="overflow-x:auto;margin-top:6px"><table class="tv-table"><thead><tr><th>名称</th><th>类型</th><th>版本</th><th>操作</th></tr></thead>'
-      +'<tbody data-tree-body="'+esc(spaceId)+'"><tr><td colspan="4" class="tv-muted">正在加载目录…</td></tr></tbody></table></div></div>';
-    box.innerHTML=html;
-    await kbRenderTree(spaceId,st,box);
-    return;
-  }
-  html+='<select class="tv-select" data-file-status="'+esc(spaceId)+'">'
+   +'<b>状态清单</b>'
+   +'<select class="tv-select" data-file-status="'+esc(spaceId)+'">'
    +'<option value="">全部状态</option>';
   ['indexed',ST_ENCRYPTED,ST_CAPPED,'error','skipped'].forEach(function(v){
     html+='<option value="'+esc(v)+'"'+(st.status===v?' selected':'')+'>'+esc(FILE_STATUS_LABEL[v]||v)+'</option>';

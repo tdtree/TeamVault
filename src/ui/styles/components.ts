@@ -3,7 +3,7 @@
  * 一律使用语义令牌，浅色与深色主题共用一套规则；视图里只使用这些约定类名。
  */
 export const componentsCss = String.raw`
-.tv-card{background:var(--card);border:1px solid var(--border);border-radius:var(--radius);padding:14px;box-shadow:var(--shadow-sm)}
+.tv-card{background:var(--card);border:1px solid var(--border);border-radius:var(--radius);padding:12px 14px;box-shadow:var(--shadow-sm)}
 .tv-brand{display:inline-flex;align-items:center;gap:8px}
 .tv-brand-logo{width:26px;height:26px;border-radius:7px;object-fit:cover;flex-shrink:0;display:block}
 .tv-section-title{font-weight:650;font-size:15px;margin:0 0 8px}
@@ -11,24 +11,24 @@ export const componentsCss = String.raw`
 .tv-grid{display:grid;gap:12px}
 .tv-muted{color:var(--muted);font-size:12.5px}
 .tv-error{color:var(--red);font-size:13px}
-.tv-btn{display:inline-flex;align-items:center;justify-content:center;gap:5px;border:1px solid var(--border);background:var(--card);color:var(--text);border-radius:var(--radius-sm);padding:6px 12px;font-size:13px;cursor:pointer;line-height:1.4;white-space:nowrap;text-decoration:none;vertical-align:middle;transition:all 150ms cubic-bezier(0.2,0,0,1)}
-.tv-btn:hover{background:var(--surface-2);border-color:var(--border-strong);text-decoration:none}
+.tv-btn{display:inline-flex;align-items:center;justify-content:center;gap:5px;border:1px solid var(--border-strong);background:var(--card);color:var(--text);border-radius:var(--radius-sm);padding:6px 12px;font-size:13px;cursor:pointer;line-height:1.4;white-space:nowrap;text-decoration:none;vertical-align:middle;transition:all 150ms cubic-bezier(0.2,0,0,1)}
+.tv-btn:hover{background:var(--surface-2);border-color:var(--primary);color:var(--primary);box-shadow:var(--shadow-sm);text-decoration:none}
 .tv-btn:disabled{opacity:.55;cursor:not-allowed}
 .tv-btn svg{flex:0 0 auto}
-.tv-btn-primary{background:var(--primary);border-color:var(--primary);color:var(--on-primary)}
+.tv-btn-primary{background:var(--primary);border-color:var(--primary);color:var(--on-primary);font-weight:600}
 .tv-btn-primary:hover{background:var(--primary-hover);border-color:var(--primary-hover);color:var(--on-primary)}
-.tv-btn-ghost{background:transparent;border-color:var(--border);color:var(--text)}
-.tv-btn-ghost:hover{background:var(--surface-2)}
+.tv-btn-ghost{background:var(--card);border-color:var(--border-strong);color:var(--text)}
+.tv-btn-ghost:hover{background:var(--primary-soft);border-color:var(--primary);color:var(--primary)}
 .tv-btn-ghost.active{border-color:var(--primary);color:var(--primary);background:var(--primary-soft)}
-.tv-btn-danger{background:var(--red);border-color:var(--red);color:var(--on-primary)}
-.tv-btn-danger:hover{background:var(--red);border-color:var(--red);opacity:.9}
+.tv-btn-danger{background:var(--red-soft);border-color:var(--red);color:var(--red);font-weight:600}
+.tv-btn-danger:hover{background:var(--red);border-color:var(--red);color:var(--on-primary)}
 .tv-btn-sm{padding:3px 8px;font-size:12px;border-radius:6px}
-.tv-input,.tv-textarea,.tv-select{border:1px solid var(--border);border-radius:var(--radius-sm);padding:6px 9px;font-size:13px;background:var(--card);color:var(--text);font-family:inherit;transition:all 150ms cubic-bezier(0.2,0,0,1)}
+.tv-input,.tv-textarea,.tv-select{border:1px solid var(--border-strong);border-radius:var(--radius-sm);padding:5px 8px;font-size:13px;line-height:1.45;background:var(--card);color:var(--text);font-family:inherit;transition:all 150ms cubic-bezier(0.2,0,0,1)}
 .tv-input:focus,.tv-textarea:focus,.tv-select:focus{outline:2px solid var(--ring);border-color:var(--primary)}
 .tv-input::placeholder,.tv-textarea::placeholder{color:var(--muted)}
 .tv-textarea{resize:vertical;min-height:64px}
 .tv-table{width:100%;border-collapse:collapse;font-size:13px}
-.tv-table th,.tv-table td{padding:8px 10px;border-bottom:1px solid var(--border);text-align:left;vertical-align:top}
+.tv-table th,.tv-table td{padding:6px 8px;border-bottom:1px solid var(--border);text-align:left;vertical-align:top}
 .tv-table th{background:var(--surface-2);font-weight:600;white-space:nowrap;color:var(--muted);font-size:12px}
 .tv-table tbody tr:hover{background:var(--surface-2)}
 .tv-badge{display:inline-flex;align-items:center;gap:4px;padding:1px 8px;border-radius:999px;font-size:12px;background:var(--surface-2);color:var(--muted);white-space:nowrap}
@@ -212,7 +212,8 @@ export const componentsCss = String.raw`
 .tv-search-list{flex:1;display:flex;flex-direction:column;gap:4px;overflow-y:auto;padding:8px}
 .tv-search-group{padding:6px 6px 2px;font-size:11.5px;font-weight:600;letter-spacing:.04em;color:var(--muted)}
 .tv-search-item{display:flex;align-items:center;gap:8px;padding:8px 10px;border:1px solid transparent;border-radius:var(--radius-sm);color:var(--text);font-size:13px;cursor:pointer}
-.tv-search-item:hover,.tv-search-item.active{background:var(--surface-2);border-color:var(--border)}
+.tv-search-item:hover{background:var(--surface-2);border-color:var(--border)}
+.tv-search-item.active{background:var(--primary-soft);border-color:var(--primary);color:var(--primary);font-weight:600}
 .tv-search-title{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .tv-search-sub{font-size:12px;color:var(--muted)}
 .tv-search-empty{padding:18px;text-align:center;color:var(--muted);font-size:13px}

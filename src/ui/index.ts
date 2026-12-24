@@ -12,7 +12,9 @@ import { drawerJs } from './kit/drawer.js'
 import { citationJs } from './kit/citation.js'
 import { helpDrawerJs } from './kit/help-drawer.js'
 import { searchModalJs } from './kit/search-modal.js'
+import { filePreviewExtJs } from './kit/file-preview-ext.js'
 import { filePreviewJs } from './kit/file-preview.js'
+import { fileExplorerJs } from './kit/file-explorer.js'
 import { homeViewJs } from './views/home.js'
 import { alertsViewJs } from './views/alerts.js'
 import { deptViewJs } from './views/dept.js'
@@ -96,8 +98,10 @@ export function renderAppHtml(): string {
     drawerJs,
     citationJs,
     helpDrawerJs,
-    searchModalJs,
+    filePreviewExtJs,
     filePreviewJs,
+    fileExplorerJs,
+    searchModalJs,
     homeViewJs,
     alertsViewJs,
     deptViewJs,

@@ -308,7 +308,7 @@ function assertSchemaAndDefaults(db: Db): void {
   expect(s.webhook_type).toBe('none')
   expect(s.ar_aging_alert_days).toBe(60)
   expect(s.max_ocr_pages_per_file).toBe(20)
-  expect(s.daily_ocr_page_budget).toBe(200)
+  expect(s.daily_ocr_page_budget).toBe(2000)
   expect(s.scan_interval_min).toBe(3)
   expect(s.remind_hour).toBe(9)
   expect(s.similarity_threshold).toBeCloseTo(0.52, 4)

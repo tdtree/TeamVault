@@ -24,6 +24,7 @@ export interface UserRow {
   can_manage_kb: number
   active: number
   must_change_pwd: number
+  primary_department_id?: number | null
   created_at: number
 }
 
@@ -326,6 +327,8 @@ export interface AppSettingsRow {
   daily_ocr_page_budget: number
   ocr_pages_today: number
   ocr_budget_date: string
+  max_ledger_ingest_per_scan?: number
+  ocr_concurrency?: number
   ar_aging_alert_days: number
   scan_interval_min: number
   webhook_type: WebhookType

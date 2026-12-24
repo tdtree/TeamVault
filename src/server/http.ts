@@ -29,8 +29,8 @@ import {
 import { resolveBlobPath } from '../perf/stream-blob.js'
 import { extractEntryToBuffer } from '../ingest-fs/archive.js'
 import { canAccessDepartment } from '../departments/service.js'
-import { getOutputFile, readTableFromSourceRef, resolveOutputFilePath } from '../ledger/workspace-outputs.js'
-import { toMarkdownBytes, formatFromExtension } from '@firecrawl/anydoc'
+import { getOutputFile, resolveStoredOutputPath } from '../ledger/workspace-outputs.js'
+import { buildArchiveTree, buildStructuredPreview, extractArchiveEntryBuffer } from './file-preview-ext.js'
 import { registerAuthRoutes } from './routes/auth.js'
 import { registerCertsRoutes } from './routes/certs.js'
 import { registerChatRoutes } from './routes/chat.js'
@@ -377,7 +377,10 @@ async function handleFilePreview(ctx: ApiContext): Promise<void> {
   const disposition: 'inline' | 'attachment' = download ? 'attachment' : 'inline'
 
   if (sourceRef.startsWith('blob:')) {
-    const hash = sourceRef.slice(5).trim()
+    const blobRest = sourceRef.slice(5)
+    const innerSplit = blobRest.indexOf('::')
+    const hash = (innerSplit >= 0 ? blobRest.slice(0, innerSplit) : blobRest).trim()
+    const innerPath = innerSplit >= 0 ? blobRest.slice(innerSplit + 2) : ''
     let blobMeta: { original_name: string; mime_type: string; space_id: number | null; department_id: number | null } | undefined
     try {
       blobMeta = ctx.db
@@ -400,6 +403,36 @@ async function handleFilePreview(ctx: ApiContext): Promise<void> {
       throw ctx.fail(400, String(err?.message ?? '非法文件引用'))
     }
     if (!(await pathIsFile(filePath))) throw ctx.fail(404, '文件不存在或已清理')
+    if (innerSplit >= 0) {
+      if (!innerPath) throw ctx.fail(400, '缺少压缩包内文件路径')
+      try {
+        assertSafeArchiveEntryPath(innerPath)
+      } catch {
+        throw ctx.fail(403, '路径非法或越权访问')
+      }
+      let data: Buffer
+      try {
+        data = await extractArchiveEntryBuffer(
+          filePath,
+          innerPath,
+          blobMeta?.original_name || 'archive.zip',
+          20 * 1024 * 1024,
+        )
+      } catch (err: any) {
+        const msg = String(err?.message ?? err)
+        if (/7Z_UNAVAILABLE/i.test(msg)) throw ctx.fail(400, '当前环境缺少解压工具，无法读取该压缩包内文件')
+        if (/encrypt|password/i.test(msg)) throw ctx.fail(400, '压缩包已加密，无法读取')
+        throw ctx.fail(400, `提取压缩包内文件失败：${msg}`)
+      }
+      const innerName = basename(innerPath.replace(/\\/g, '/')) || 'file.bin'
+      ctx.res.statusCode = 200
+      ctx.res.setHeader('Content-Type', mimeOf(innerName))
+      ctx.res.setHeader('Content-Length', String(data.length))
+      ctx.res.setHeader('Content-Disposition', contentDisposition(disposition, innerName))
+      ctx.res.setHeader('X-Content-Type-Options', 'nosniff')
+      ctx.res.end(data)
+      return
+    }
     const info = await stat(filePath)
     const filename = blobMeta?.original_name || `blob-${hash.slice(0, 8)}.bin`
     const contentType = blobMeta?.mime_type && blobMeta.mime_type !== 'application/octet-stream'
@@ -430,7 +463,7 @@ async function handleFilePreview(ctx: ApiContext): Promise<void> {
     if (!dept) throw ctx.fail(404, '所属部门不存在')
     let filePath: string
     try {
-      filePath = resolveOutputFilePath(ctx.dataDir, dept.code, row.rel_path)
+      filePath = resolveStoredOutputPath(ctx.dataDir, row)
     } catch {
       throw ctx.fail(403, '路径非法或越权访问')
     }
@@ -582,79 +615,29 @@ export function createApp(ctx: AppContext): { server: Server; handler: (req: Inc
   registerSpacesRoutes(router, appCtx)
   registerSystemRoutes(router, appCtx)
   router.add('GET', '/api/files/preview', handleFilePreview)
+  router.add('GET', '/api/files/archive-tree', async (ctx) => {
+    const user = ctx.requireUser()
+    const sourceRef = (ctx.query.get('source_ref') ?? ctx.query.get('ref') ?? '').trim()
+    if (!sourceRef) throw ctx.fail(400, '缺少 source_ref 参数')
+    try {
+      ctx.ok(await buildArchiveTree(ctx.db, ctx.dataDir, user, sourceRef))
+    } catch (err: any) {
+      const status = Number(err?.status)
+      if (status >= 400 && status < 600) throw ctx.fail(status, String(err?.message ?? '读取压缩包目录失败'))
+      throw ctx.fail(400, String(err?.message ?? '读取压缩包目录失败'))
+    }
+  })
   router.add('GET', '/api/files/structured-preview', async (ctx) => {
     const user = ctx.requireUser()
     const sourceRef = (ctx.query.get('source_ref') ?? ctx.query.get('ref') ?? '').trim()
     if (!sourceRef) throw ctx.fail(400, '缺少 source_ref 参数')
-    const lower = sourceRef.toLowerCase()
-    if (lower.endsWith('.csv') || lower.endsWith('.xlsx') || lower.endsWith('.xls') || sourceRef.startsWith('output:')) {
-      try {
-        const tbl = await readTableFromSourceRef(ctx.db, ctx.dataDir, user, sourceRef)
-        ctx.ok({
-          kind: 'table',
-          sourceRef,
-          fileName: tbl.sourceLabel,
-          columns: tbl.columns,
-          rows: tbl.rows.slice(0, 200),
-          totalRows: tbl.rows.length,
-        })
-        return
-      } catch (err: any) {
-        const status = Number(err?.status) || 400
-        if (status === 403 || status === 404) throw ctx.fail(status, String(err?.message ?? '无法读取源文件'))
-        throw ctx.fail(400, String(err?.message ?? '表格预览失败'))
-      }
+    try {
+      ctx.ok(await buildStructuredPreview(ctx.db, ctx.dataDir, user, sourceRef))
+    } catch (err: any) {
+      const status = Number(err?.status)
+      if (status >= 400 && status < 600) throw ctx.fail(status, String(err?.message ?? '预览失败'))
+      throw ctx.fail(400, String(err?.message ?? '预览失败'))
     }
-    if (sourceRef.startsWith('blob:')) {
-      const hash = sourceRef.slice(5).trim().toLowerCase()
-      const meta = ctx.db
-        .prepare(`SELECT original_name, file_ext, mime_type, space_id, department_id FROM file_blobs WHERE hash = ?`)
-        .get(hash) as any
-      const canRead =
-        Number(user.is_admin) === 1 ||
-        hasFeature(user, 'can_view_finance') ||
-        hasFeature(user, 'can_edit_ledger') ||
-        Boolean(meta?.space_id && canAccessSpace(ctx.db, user, Number(meta.space_id))) ||
-        Boolean(meta?.department_id && canAccessDepartment(ctx.db, user, Number(meta.department_id)))
-      if (!canRead) throw ctx.fail(403, PERMISSION_DENIED_ERROR)
-      const fileName = String(meta?.original_name || hash.slice(0, 8))
-      const ext = String(meta?.file_ext || extname(fileName).replace(/^\./, '')).toLowerCase()
-      if (['csv', 'xlsx', 'xls'].includes(ext)) {
-        const tbl = await readTableFromSourceRef(ctx.db, ctx.dataDir, user, sourceRef)
-        ctx.ok({ kind: 'table', sourceRef, fileName, columns: tbl.columns, rows: tbl.rows.slice(0, 200), totalRows: tbl.rows.length })
-        return
-      }
-      if (['doc', 'docx', 'ppt', 'pptx', 'txt', 'md'].includes(ext)) {
-        const { readFile } = await import('node:fs/promises')
-        const data = await readFile(resolveBlobPath(ctx.dataDir, hash))
-        const fmt = formatFromExtension(ext)
-        const text = fmt ? String(await toMarkdownBytes(data, fmt)).slice(0, 20000) : data.toString('utf8').slice(0, 20000)
-        ctx.ok({ kind: 'text', sourceRef, fileName, mimeType: meta?.mime_type || mimeOf(fileName), text })
-        return
-      }
-      ctx.ok({ kind: 'binary', sourceRef, fileName, mimeType: meta?.mime_type || mimeOf(fileName) })
-      return
-    }
-    if (sourceRef.startsWith('nas:')) {
-      const rest = sourceRef.slice(4)
-      const sepIdx = rest.indexOf(':')
-      if (sepIdx <= 0) throw ctx.fail(400, '非法 NAS 文件引用')
-      const spaceId = Number(rest.slice(0, sepIdx))
-      const relPath = rest.slice(sepIdx + 1)
-      if (!canAccessSpace(ctx.db, user, spaceId)) throw ctx.fail(403, PERMISSION_DENIED_ERROR)
-      const fileName = basename(relPath.replace(/\\/g, '/'))
-      const ext = extname(fileName).replace(/^\./, '').toLowerCase()
-      const doc = ctx.db
-        .prepare(`SELECT content_md FROM kb_documents WHERE space_id = ? AND source_path = ? ORDER BY is_latest DESC, id DESC LIMIT 1`)
-        .get(spaceId, relPath) as { content_md?: string } | undefined
-      if (doc?.content_md) {
-        ctx.ok({ kind: 'text', sourceRef, fileName, mimeType: mimeOf(fileName), text: String(doc.content_md).slice(0, 20000) })
-        return
-      }
-      ctx.ok({ kind: 'binary', sourceRef, fileName, mimeType: mimeOf(fileName) })
-      return
-    }
-    throw ctx.fail(400, '不支持的 source_ref 格式')
   })
 
   const handleApiRequest = async (

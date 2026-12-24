@@ -71,9 +71,10 @@ function budgetHtml(settings){
   var used = Number(settings && settings.ocr_pages_today || 0);
   var budget = Number(settings && settings.daily_ocr_page_budget || 0);
   var pct = budget > 0 ? Math.min(100, Math.round(used * 100 / budget)) : 0;
+  var quota = budget > 0 ? ('已用 ' + used + ' / ' + budget + ' 页') : ('已用 ' + used + ' 页 · 每日预算不限制');
   return '<div class="tv-drawer-section"><h4>今日扫描识字页数</h4>'
     + '<div class="tv-mini-bar"><span style="width:' + pct + '%"></span></div>'
-    + '<div class="tv-muted" style="margin-top:4px">已用 ' + used + ' / ' + budget + ' 页</div></div>';
+    + '<div class="tv-muted" style="margin-top:4px">' + quota + '</div></div>';
 }
 function spaceHtml(sp, prog){
   var scanning = Boolean(prog && prog.scanning && Number(prog.spaceId) === Number(sp.id));

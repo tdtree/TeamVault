@@ -42,7 +42,103 @@ function hasOwnKey(obj: any, key: string): boolean {
 
 function publicUser(row: UserRow | SessionUserRow | Record<string, any>): Record<string, any> {
   const { password_hash: _passwordHash, __default_member: _defaultMember, ...rest } = row as any
+  if (rest.primary_department_id === undefined) rest.primary_department_id = null
   return rest
+}
+
+// ==================== 成员部门角色（4 档）与主部门 ====================
+
+type UserDepartmentRole = 'none' | 'read' | 'write' | 'lead'
+interface DepartmentRoleEntry {
+  deptId: number
+  role: UserDepartmentRole
+}
+
+function normalizeUserDeptRole(rawRole: unknown, canEditMemory: unknown): 'read' | 'write' | 'lead' {
+  const role = String(rawRole ?? '')
+  if (role === 'read' || role === 'write' || role === 'lead') return role
+  // 旧库缺 role 值：按 can_edit_memory 回退
+  return Number(canEditMemory) === 1 ? 'lead' : 'write'
+}
+
+// 已授权部门的角色映射（未授权的部门不出现，即 none）
+function listUserDepartmentRoles(
+  db: ApiContext['db'],
+  userId: number,
+): Record<string, UserDepartmentRole> {
+  const rows = db
+    .prepare(
+      `SELECT department_id, role, can_edit_memory FROM user_departments
+       WHERE user_id = ? ORDER BY department_id ASC`,
+    )
+    .all(userId) as Array<{ department_id: number; role?: string; can_edit_memory?: number }>
+  const out: Record<string, UserDepartmentRole> = {}
+  for (const row of rows) {
+    out[String(row.department_id)] = normalizeUserDeptRole(row.role, row.can_edit_memory)
+  }
+  return out
+}
+
+// 校验 department_roles 入参（部门存在 + 角色合法），非法值抛错由路由转 400
+function parseUserDepartmentRoles(
+  db: ApiContext['db'],
+  raw: unknown,
+): DepartmentRoleEntry[] | null {
+  if (raw === undefined || raw === null) return null
+  if (typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error('部门角色必须是 { 部门编号: 角色 } 对象')
+  }
+  const entries: DepartmentRoleEntry[] = []
+  for (const [deptIdRaw, roleRaw] of Object.entries(raw as Record<string, unknown>)) {
+    const deptId = Number(deptIdRaw)
+    if (!Number.isInteger(deptId) || deptId <= 0) throw new Error(`无效的部门编号：${deptIdRaw}`)
+    const role = String(roleRaw ?? '')
+    if (role !== 'none' && role !== 'read' && role !== 'write' && role !== 'lead') {
+      throw new Error(`无效的部门角色：${String(roleRaw)}`)
+    }
+    const exists = db.prepare(`SELECT id FROM departments WHERE id = ?`).get(deptId)
+    if (!exists) throw new Error(`部门不存在：${deptId}`)
+    entries.push({ deptId, role: role as UserDepartmentRole })
+  }
+  return entries
+}
+
+// 写入成员部门角色：none 删行，read/write/lead upsert 并同步 can_edit_memory（调用方负责事务）
+function saveUserDepartmentRoles(
+  db: ApiContext['db'],
+  userId: number,
+  entries: DepartmentRoleEntry[],
+): void {
+  const del = db.prepare(`DELETE FROM user_departments WHERE user_id = ? AND department_id = ?`)
+  const upsert = db.prepare(
+    `INSERT INTO user_departments (user_id, department_id, can_edit_memory, role)
+     VALUES (?, ?, ?, ?)
+     ON CONFLICT(user_id, department_id) DO UPDATE SET
+       can_edit_memory = excluded.can_edit_memory, role = excluded.role`,
+  )
+  for (const e of entries) {
+    if (e.role === 'none') del.run(userId, e.deptId)
+    else upsert.run(userId, e.deptId, e.role === 'lead' ? 1 : 0, e.role)
+  }
+}
+
+// primary_department_id 入参：未传 => undefined（不改）；null/''/0 => 清空；正整数需部门存在
+function parsePrimaryDepartmentId(db: ApiContext['db'], raw: unknown): number | null | undefined {
+  if (raw === undefined) return undefined
+  if (raw === null || raw === '' || raw === 0 || raw === '0') return null
+  if (typeof raw !== 'number' && typeof raw !== 'string') throw new Error('无效的主部门编号')
+  const n = Number(typeof raw === 'string' ? raw.trim() : raw)
+  if (!Number.isInteger(n) || n <= 0) throw new Error('无效的主部门编号')
+  const exists = db.prepare(`SELECT id FROM departments WHERE id = ?`).get(n)
+  if (!exists) throw new Error(`主部门不存在：${n}`)
+  return n
+}
+
+// 兼容 snake_case / camelCase 入参
+function pickBodyField(body: any, snake: string, camel: string): { found: boolean; value: unknown } {
+  if (hasOwnKey(body, snake)) return { found: true, value: body[snake] }
+  if (hasOwnKey(body, camel)) return { found: true, value: body[camel] }
+  return { found: false, value: undefined }
 }
 
 // GET /api/auth/me 与 POST /api/auth/view-as 共用：按生效视角组装响应
@@ -86,6 +182,7 @@ function buildMePayload(ctx: ApiContext): Record<string, any> {
     .get() as { c: number } | undefined
 
   return {
+    // user 中的 primary_department_id 由 publicUser 统一兜底透出
     user: publicUser(row),
     permissions: {
       is_admin: Number(row.is_admin) === 1,
@@ -336,6 +433,8 @@ export function registerAuthRoutes(router: Router, _appCtx: AppContext): void {
     const rows = ctx.db.prepare(`SELECT * FROM users ORDER BY id ASC`).all() as UserRow[]
     const users = rows.map((row) => ({
       ...publicUser(row),
+      primary_department_id: (row as any).primary_department_id ?? null,
+      department_roles: listUserDepartmentRoles(ctx.db, Number(row.id)),
       space_ids: listUserSpaceIds(ctx.db, Number(row.id)),
     }))
     ctx.ok(users)
@@ -361,13 +460,31 @@ export function registerAuthRoutes(router: Router, _appCtx: AppContext): void {
     const canManageKb = asFlag(body?.can_manage_kb ?? body?.canManageKb, 1)
     const mustChange = asFlag(body?.must_change_pwd ?? body?.mustChangePwd, 1)
 
+    const primaryField = pickBodyField(body, 'primary_department_id', 'primaryDepartmentId')
+    const rolesField = pickBodyField(body, 'department_roles', 'departmentRoles')
+    let primaryDeptId: number | null
+    let deptRoleEntries: DepartmentRoleEntry[] | null
+    try {
+      const parsedPrimary = primaryField.found
+        ? parsePrimaryDepartmentId(ctx.db, primaryField.value)
+        : undefined
+      primaryDeptId = parsedPrimary === undefined ? null : parsedPrimary
+      deptRoleEntries = parseUserDepartmentRoles(
+        ctx.db,
+        rolesField.found ? rolesField.value : undefined,
+      )
+    } catch (err: any) {
+      throw ctx.fail(400, String(err?.message ?? err))
+    }
+
     const now = ctx.nowMs()
     const tx = ctx.db.transaction(() => {
       const info = ctx.db
         .prepare(
           `INSERT INTO users (username, display_name, password_hash, is_admin, can_view_finance,
-             can_view_all_quotes, can_edit_ledger, can_manage_kb, active, must_change_pwd, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+             can_view_all_quotes, can_edit_ledger, can_manage_kb, active, must_change_pwd,
+             primary_department_id, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           username,
@@ -380,11 +497,13 @@ export function registerAuthRoutes(router: Router, _appCtx: AppContext): void {
           canManageKb,
           active,
           mustChange,
+          primaryDeptId,
           now,
         )
       const userId = Number(info.lastInsertRowid)
       const spaceIds = spaceIdsFromBody(body)
       if (spaceIds !== null) saveUserSpaces(ctx.db, userId, spaceIds)
+      if (deptRoleEntries) saveUserDepartmentRoles(ctx.db, userId, deptRoleEntries)
       writeAuditLog(
         ctx.db,
         {
@@ -401,15 +520,29 @@ export function registerAuthRoutes(router: Router, _appCtx: AppContext): void {
             can_view_all_quotes: canViewAllQuotes,
             can_edit_ledger: canEditLedger,
             can_manage_kb: canManageKb,
+            primary_department_id: primaryDeptId,
+            department_roles: deptRoleEntries
+              ? Object.fromEntries(deptRoleEntries.map((e) => [String(e.deptId), e.role]))
+              : {},
           },
         },
         now,
       )
       return userId
     })
-    const userId = tx()
+    let userId: number
+    try {
+      userId = tx()
+    } catch (err: any) {
+      throw ctx.fail(400, String(err?.message ?? err))
+    }
     const row = ctx.db.prepare(`SELECT * FROM users WHERE id = ?`).get(userId) as UserRow
-    ctx.ok({ ...publicUser(row), space_ids: listUserSpaceIds(ctx.db, userId) })
+    ctx.ok({
+      ...publicUser(row),
+      primary_department_id: (row as any).primary_department_id ?? null,
+      department_roles: listUserDepartmentRoles(ctx.db, userId),
+      space_ids: listUserSpaceIds(ctx.db, userId),
+    })
   })
 
   router.add('PUT', '/api/users/:id', async (ctx) => {
@@ -453,13 +586,32 @@ export function registerAuthRoutes(router: Router, _appCtx: AppContext): void {
     const now = ctx.nowMs()
     const spaceIds = spaceIdsFromBody(body)
 
+    const primaryField = pickBodyField(body, 'primary_department_id', 'primaryDepartmentId')
+    const rolesField = pickBodyField(body, 'department_roles', 'departmentRoles')
+    let primaryDeptId: number | null | undefined
+    let deptRoleEntries: DepartmentRoleEntry[] | null
+    try {
+      primaryDeptId = primaryField.found
+        ? parsePrimaryDepartmentId(ctx.db, primaryField.value)
+        : undefined
+      deptRoleEntries = parseUserDepartmentRoles(
+        ctx.db,
+        rolesField.found ? rolesField.value : undefined,
+      )
+    } catch (err: any) {
+      throw ctx.fail(400, String(err?.message ?? err))
+    }
+    const primaryBefore = (row as any).primary_department_id ?? null
+    const primaryAfter = primaryDeptId === undefined ? primaryBefore : primaryDeptId
+    const rolesBefore = listUserDepartmentRoles(ctx.db, userId)
+
     const tx = ctx.db.transaction(() => {
       ctx.db
         .prepare(
           `UPDATE users SET
              display_name = ?, password_hash = ?, is_admin = ?, can_view_finance = ?,
              can_view_all_quotes = ?, can_edit_ledger = ?, can_manage_kb = ?, active = ?,
-             must_change_pwd = ?
+             must_change_pwd = ?, primary_department_id = ?
            WHERE id = ?`,
         )
         .run(
@@ -472,6 +624,7 @@ export function registerAuthRoutes(router: Router, _appCtx: AppContext): void {
           canManageKb,
           active,
           mustChangePwd,
+          primaryAfter,
           userId,
         )
       if (resetPassword) {
@@ -480,6 +633,7 @@ export function registerAuthRoutes(router: Router, _appCtx: AppContext): void {
           .run(userId, ctx.token || '')
       }
       if (spaceIds !== null) saveUserSpaces(ctx.db, userId, spaceIds)
+      if (deptRoleEntries) saveUserDepartmentRoles(ctx.db, userId, deptRoleEntries)
       writeAuditLog(
         ctx.db,
         {
@@ -498,6 +652,8 @@ export function registerAuthRoutes(router: Router, _appCtx: AppContext): void {
               can_edit_ledger: row.can_edit_ledger,
               can_manage_kb: row.can_manage_kb,
               display_name: row.display_name,
+              primary_department_id: primaryBefore,
+              department_roles: rolesBefore,
             },
             after: {
               is_admin: isAdmin,
@@ -508,15 +664,26 @@ export function registerAuthRoutes(router: Router, _appCtx: AppContext): void {
               can_manage_kb: canManageKb,
               display_name: displayName,
               password_reset: resetPassword,
+              primary_department_id: primaryAfter,
+              department_roles: listUserDepartmentRoles(ctx.db, userId),
             },
           },
         },
         now,
       )
     })
-    tx()
+    try {
+      tx()
+    } catch (err: any) {
+      throw ctx.fail(400, String(err?.message ?? err))
+    }
     const updated = ctx.db.prepare(`SELECT * FROM users WHERE id = ?`).get(userId) as UserRow
-    ctx.ok({ ...publicUser(updated), space_ids: listUserSpaceIds(ctx.db, userId) })
+    ctx.ok({
+      ...publicUser(updated),
+      primary_department_id: (updated as any).primary_department_id ?? null,
+      department_roles: listUserDepartmentRoles(ctx.db, userId),
+      space_ids: listUserSpaceIds(ctx.db, userId),
+    })
   })
 
   router.add('DELETE', '/api/users/:id', async (ctx) => {

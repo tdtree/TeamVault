@@ -7,6 +7,7 @@ import { settingsAdminJs } from './settings-admin.js'
 import { settingsModelsJs } from './settings-models.js'
 import { settingsMonitorJs } from './settings-monitor.js'
 import { settingsDeptsJs } from './settings-depts.js'
+import { settingsUserDeptsJs } from './settings-user-depts.js'
 
 const settingsCoreJs = String.raw`
 (function(){
@@ -92,9 +93,10 @@ async function stLoadUsers(){
     body.innerHTML=stState.users.map(stUserRowHtml).join('');
   }catch(e){body.innerHTML='<tr><td colspan="6" class="tv-error">'+esc(e.message||'加载失败')+'</td></tr>'}
 }
-function stUserModal(user){
+async function stUserModal(user){
   var isEdit=Boolean(user&&user.id);
   var u=user||{active:1,can_edit_ledger:1,can_manage_kb:1,space_ids:[]};
+  await sudEnsureDepts(user);
   var html='<div class="tv-grid" style="display:grid;gap:8px">'
    +'<label class="tv-row"><span class="tv-muted">用户名</span><input class="tv-input" id="stFUsername" value="'+esc(u.username||'')+'"'+(isEdit?' disabled':'')+'></label>'
    +'<label class="tv-row"><span class="tv-muted">显示姓名</span><input class="tv-input" id="stFDisplay" value="'+esc(u.display_name||'')+'"></label>'
@@ -111,9 +113,10 @@ function stUserModal(user){
     var on=(u.space_ids||[]).map(Number).indexOf(Number(s.id))>=0;
     html+='<label class="tv-row" style="display:inline-flex;gap:4px;align-items:center;margin-right:10px"><input type="checkbox" data-space="'+esc(s.id)+'"'+(on?' checked':'')+'> '+esc(s.name||s.code||('空间 #'+s.id))+'</label>';
   });
-  html+='</div></details></div><div class="tv-row" style="margin-top:10px"><button type="button" class="tv-btn tv-btn-primary" id="stUserSave">保存成员</button></div>';
+  html+='</div></details>'+sudUserDeptsHtml(u)+'</div><div class="tv-row" style="margin-top:10px"><button type="button" class="tv-btn tv-btn-primary" id="stUserSave">保存成员</button></div>';
   var content=TV.modal(isEdit?'编辑成员':'新增成员',html);
   if(!content)return;
+  sudWireDepts(content);
   var btn=content.querySelector('#stUserSave');
   if(!btn)return;
   btn.onclick=function(){
@@ -132,12 +135,17 @@ function stUserModal(user){
     else if(!isEdit){TV.toast('请填写初始密码','warn');return}
     $$('[data-flag]',content).forEach(function(inp){payload[inp.getAttribute('data-flag')]=inp.checked?1:0});
     $$('[data-space]',content).forEach(function(inp){if(inp.checked)payload.space_ids.push(Number(inp.getAttribute('data-space')))});
+    var deptCfg=sudReadUserDepts(content,u);
+    payload.primary_department_id=deptCfg.primary_department_id;
+    payload.department_roles=deptCfg.department_roles;
     btn.disabled=true;
     var req=isEdit?TV.api('PUT','/api/users/'+user.id,payload):TV.api('POST','/api/users',payload);
     req.then(function(){
       TV.toast('成员已保存','ok');TV.closeModal();
       if(typeof TV.refreshMe==='function'){try{TV.refreshMe()}catch(e){}}
       stLoadUsers();
+      if(typeof sdLoadMatrix==='function'){try{sdLoadMatrix()}catch(e){}}
+      if(typeof TV.refreshDepartments==='function'){try{TV.refreshDepartments()}catch(e){}}
     }).catch(function(e){btn.disabled=false;TV.toast(e.message||'保存失败','err')});
   };
 }
@@ -209,4 +217,4 @@ async function stRender(root){
 TV.registerView('settings',{render:function(root){return stRender(root)}});
 `
 
-export const settingsViewJs = [settingsCoreJs, settingsAdminJs, settingsModelsJs, settingsMonitorJs, settingsDeptsJs, '\n})();\n'].join('\n')
+export const settingsViewJs = [settingsCoreJs, settingsAdminJs, settingsModelsJs, settingsMonitorJs, settingsDeptsJs, settingsUserDeptsJs, '\n})();\n'].join('\n')

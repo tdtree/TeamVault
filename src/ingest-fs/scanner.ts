@@ -3,7 +3,7 @@ import { readdirSync, realpathSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import type Database from 'better-sqlite3'
 import { isInsideRoot } from '../auth/permissions.js'
-import { parseSemaphore } from '../perf/concurrency.js'
+import { createSemaphore } from '../perf/concurrency.js'
 import type { IndexedFileRow, MountSpaceRow } from '../ledger/types.js'
 import {
   deleteDocument,
@@ -103,6 +103,9 @@ export interface ScanOptions {
   ) => Promise<{ skipped?: boolean; draftId?: number } | void>
   parserOptions?: Partial<ParseOptions>
   nowMs?: number
+  // 以下两项默认取自 app_settings，可用于测试/调用方覆盖
+  maxLedgerIngestPerScan?: number
+  ocrConcurrency?: number
 }
 
 export interface ScanLoopOptions extends ScanOptions {
@@ -425,6 +428,42 @@ function deleteKbDocsForFile(
   }
 }
 
+// 扫描限流参数：单次同步入账识别上限（0=不限制）与解析并发度（1..10）
+function readScanLimits(
+  db: Database.Database,
+  opts: ScanOptions,
+): { maxLedgerIngestPerScan: number; ocrConcurrency: number } {
+  let maxLedgerIngestPerScan = 0
+  let ocrConcurrency = 3
+  try {
+    const row = db.prepare(`SELECT * FROM app_settings WHERE id = 1`).get() as
+      | Record<string, unknown>
+      | undefined
+    const maxIngest = Number(row?.max_ledger_ingest_per_scan)
+    if (Number.isFinite(maxIngest) && maxIngest > 0) maxLedgerIngestPerScan = Math.floor(maxIngest)
+    const conc = Number(row?.ocr_concurrency)
+    if (Number.isFinite(conc) && conc >= 1) ocrConcurrency = Math.floor(conc)
+  } catch {
+    /* 缺表/缺列时使用默认值 */
+  }
+  if (
+    opts.maxLedgerIngestPerScan !== undefined &&
+    Number.isFinite(Number(opts.maxLedgerIngestPerScan)) &&
+    Number(opts.maxLedgerIngestPerScan) >= 0
+  ) {
+    maxLedgerIngestPerScan = Math.floor(Number(opts.maxLedgerIngestPerScan))
+  }
+  if (
+    opts.ocrConcurrency !== undefined &&
+    Number.isFinite(Number(opts.ocrConcurrency)) &&
+    Number(opts.ocrConcurrency) >= 1
+  ) {
+    ocrConcurrency = Math.floor(Number(opts.ocrConcurrency))
+  }
+  ocrConcurrency = Math.min(10, Math.max(1, ocrConcurrency))
+  return { maxLedgerIngestPerScan, ocrConcurrency }
+}
+
 // ==================== 单空间扫描 ====================
 
 const EMPTY_RESULT: ScanSpaceResult = { processed: 0, indexed: 0, skipped: 0, encrypted: 0, capped: 0, errors: 0 }
@@ -480,6 +519,38 @@ export async function scanSpace(
 
     const mode = space.ingest_mode
     const baseAllowCloudOcr = opts.parserOptions?.allowCloudOcr ?? Number(space.allow_cloud_ocr) === 1
+    const limits = readScanLimits(db, opts)
+    const parseSlots = createSemaphore(limits.ocrConcurrency)
+
+    interface ScanJob {
+      item: ScanItem
+      runParse: () => Promise<ParseResult>
+      finish: (parseResult: ParseResult) => Promise<void>
+    }
+    const jobs: ScanJob[] = []
+    let ledgerIngestCount = 0
+
+    const recordItemError = (item: ScanItem, err: any): void => {
+      result.errors++
+      pushProgressError(`${item.relPath}: ${String(err?.message ?? err)}`)
+      try {
+        upsertIndexedFile(db, {
+          space_id: spaceId,
+          rel_path: item.relPath,
+          archive_parent: item.archiveParent,
+          file_ext: item.fileExt,
+          mtime_ms: item.mtimeMs,
+          file_size: item.size,
+          content_hash: '',
+          ocr_pages_used: 0,
+          status: 'error',
+          error_msg: String(err?.message ?? err),
+          updated_at: nowMs,
+        })
+      } catch {
+        /* ignore */
+      }
+    }
 
     for (const item of items) {
       progressState.processed++
@@ -595,147 +666,166 @@ export async function scanSpace(
           nowMs,
         }
 
-        let parseResult: ParseResult
-        try {
-          if (item.isArchiveInner && typeof item.extract === 'function') {
-            const buffer = await item.extract()
-            parseResult = await parseSemaphore.run(() => parseBufferToMarkdown(buffer, parseOpts))
-          } else if (item.physicalPath) {
-            parseResult = await parseSemaphore.run(() => parseFileToMarkdown(item.physicalPath as string, parseOpts))
-          } else {
-            parseResult = {
-              contentHash: '',
-              markdown: '',
-              ocrPagesUsed: 0,
-              pagesNeedingOcr: [],
-              fromCache: false,
-              status: 'error',
-              chunks: [],
-              errorMsg: '文件源缺失',
+        jobs.push({
+          item,
+          runParse: () =>
+            parseSlots.run(async (): Promise<ParseResult> => {
+              try {
+                if (item.isArchiveInner && typeof item.extract === 'function') {
+                  const buffer = await item.extract()
+                  return await parseBufferToMarkdown(buffer, parseOpts)
+                }
+                if (item.physicalPath) {
+                  return await parseFileToMarkdown(item.physicalPath, parseOpts)
+                }
+                return {
+                  contentHash: '',
+                  markdown: '',
+                  ocrPagesUsed: 0,
+                  pagesNeedingOcr: [],
+                  fromCache: false,
+                  status: 'error',
+                  chunks: [],
+                  errorMsg: '文件源缺失',
+                }
+              } catch (err: any) {
+                return {
+                  contentHash: '',
+                  markdown: '',
+                  ocrPagesUsed: 0,
+                  pagesNeedingOcr: [],
+                  fromCache: false,
+                  status: 'error',
+                  chunks: [],
+                  errorMsg: String(err?.message ?? err),
+                }
+              }
+            }),
+          finish: async (parseResult: ParseResult) => {
+            const status =
+              parseResult.status === 'error'
+                ? 'error'
+                : parseResult.status === 'ocr_capped'
+                  ? 'ocr_capped'
+                  : 'indexed'
+
+            const indexedFileId = upsertIndexedFile(db, {
+              space_id: spaceId,
+              rel_path: item.relPath,
+              archive_parent: item.archiveParent,
+              file_ext: item.fileExt,
+              mtime_ms: item.mtimeMs,
+              file_size: item.size,
+              content_hash: parseResult.contentHash,
+              ocr_pages_used: parseResult.ocrPagesUsed,
+              status,
+              error_msg: parseResult.errorMsg ?? '',
+              updated_at: nowMs,
+            })
+
+            if (status === 'error') {
+              result.errors++
+              if (parseResult.errorMsg) pushProgressError(`${item.relPath}: ${parseResult.errorMsg}`)
+              deleteKbDocsForFile(db, indexedFileId > 0 ? indexedFileId : null, spaceId, item.relPath)
+              return
             }
-          }
-        } catch (err: any) {
-          parseResult = {
-            contentHash: '',
-            markdown: '',
-            ocrPagesUsed: 0,
-            pagesNeedingOcr: [],
-            fromCache: false,
-            status: 'error',
-            chunks: [],
-            errorMsg: String(err?.message ?? err),
-          }
-        }
+            if (status === 'ocr_capped') result.capped++
 
-        const status =
-          parseResult.status === 'error'
-            ? 'error'
-            : parseResult.status === 'ocr_capped'
-              ? 'ocr_capped'
-              : 'indexed'
+            const chunksForDb = mapChunksForDb(parseResult.chunks)
 
-        const indexedFileId = upsertIndexedFile(db, {
-          space_id: spaceId,
-          rel_path: item.relPath,
-          archive_parent: item.archiveParent,
-          file_ext: item.fileExt,
-          mtime_ms: item.mtimeMs,
-          file_size: item.size,
-          content_hash: parseResult.contentHash,
-          ocr_pages_used: parseResult.ocrPagesUsed,
-          status,
-          error_msg: parseResult.errorMsg ?? '',
-          updated_at: nowMs,
+            // 知识库写入：kb_only / both
+            if (mode === 'kb_only' || mode === 'both') {
+              const existingDoc = db
+                .prepare(
+                  `SELECT id FROM kb_documents
+                   WHERE indexed_file_id = ? OR (space_id = ? AND source_path = ?)
+                   ORDER BY id ASC LIMIT 1`,
+                )
+                .get(indexedFileId, spaceId, item.relPath) as { id: number } | undefined
+              const docInput = {
+                space_id: spaceId,
+                indexed_file_id: indexedFileId > 0 ? indexedFileId : null,
+                title: docTitle,
+                category: '通用',
+                source_path: item.relPath,
+                file_mtime_date: mtimeDate,
+                content_md: parseResult.markdown,
+                content_hash: parseResult.contentHash,
+                created_by: 'system',
+                enabled: 1,
+                chunks: chunksForDb,
+              }
+              if (existingDoc) {
+                updateDocumentWithChunks(db, Number(existingDoc.id), docInput)
+              } else {
+                insertDocumentWithChunks(db, docInput)
+              }
+            } else {
+              // ledger_inbox 模式不写知识库；若此前是 kb 模式留下的文档则清理
+              deleteKbDocsForFile(db, indexedFileId > 0 ? indexedFileId : null, spaceId, item.relPath)
+            }
+
+            // 台账收件箱回调：ledger_inbox / both（部门成果库不回灌台账，避免自生成草稿循环）
+            // 单次同步入账识别数上限：0 表示不限制，达到上限后仅停回调，知识库索引照常完成
+            let skippedByLedger = false
+            const ledgerQuotaReached =
+              limits.maxLedgerIngestPerScan > 0 &&
+              ledgerIngestCount >= limits.maxLedgerIngestPerScan
+            if (
+              (mode === 'ledger_inbox' || mode === 'both') &&
+              String(space.source_type ?? 'local') !== 'output_workspace' &&
+              typeof opts.onLedgerCandidate === 'function' &&
+              !ledgerQuotaReached
+            ) {
+              const cbResult = await opts.onLedgerCandidate({
+                spaceId: Number(space.id),
+                spaceName: space.name,
+                relPath: item.relPath,
+                virtualPath: item.relPath,
+                sourceRef: item.relPath,
+                markdown: parseResult.markdown,
+                contentHash: parseResult.contentHash,
+                fileHash: parseResult.contentHash,
+                mtimeMs: item.mtimeMs,
+                fileExt: item.fileExt,
+                ingestMode: mode,
+              })
+              if (cbResult && cbResult.skipped) skippedByLedger = true
+              else ledgerIngestCount++
+            }
+
+            if (skippedByLedger) result.skipped++
+            else result.indexed++
+          },
         })
-
-        if (status === 'error') {
-          result.errors++
-          if (parseResult.errorMsg) pushProgressError(`${item.relPath}: ${parseResult.errorMsg}`)
-          deleteKbDocsForFile(db, indexedFileId > 0 ? indexedFileId : null, spaceId, item.relPath)
-          continue
-        }
-        if (status === 'ocr_capped') result.capped++
-
-        const chunksForDb = mapChunksForDb(parseResult.chunks)
-
-        // 知识库写入：kb_only / both
-        if (mode === 'kb_only' || mode === 'both') {
-          const existingDoc = db
-            .prepare(
-              `SELECT id FROM kb_documents
-               WHERE indexed_file_id = ? OR (space_id = ? AND source_path = ?)
-               ORDER BY id ASC LIMIT 1`,
-            )
-            .get(indexedFileId, spaceId, item.relPath) as { id: number } | undefined
-          const docInput = {
-            space_id: spaceId,
-            indexed_file_id: indexedFileId > 0 ? indexedFileId : null,
-            title: docTitle,
-            category: '通用',
-            source_path: item.relPath,
-            file_mtime_date: mtimeDate,
-            content_md: parseResult.markdown,
-            content_hash: parseResult.contentHash,
-            created_by: 'system',
-            enabled: 1,
-            chunks: chunksForDb,
-          }
-          if (existingDoc) {
-            updateDocumentWithChunks(db, Number(existingDoc.id), docInput)
-          } else {
-            insertDocumentWithChunks(db, docInput)
-          }
-        } else {
-          // ledger_inbox 模式不写知识库；若此前是 kb 模式留下的文档则清理
-          deleteKbDocsForFile(db, indexedFileId > 0 ? indexedFileId : null, spaceId, item.relPath)
-        }
-
-        // 台账收件箱回调：ledger_inbox / both（部门成果库不回灌台账，避免自生成草稿循环）
-        let skippedByLedger = false
-        if (
-          (mode === 'ledger_inbox' || mode === 'both') &&
-          String(space.source_type ?? 'local') !== 'output_workspace' &&
-          typeof opts.onLedgerCandidate === 'function'
-        ) {
-          const cbResult = await opts.onLedgerCandidate({
-            spaceId: Number(space.id),
-            spaceName: space.name,
-            relPath: item.relPath,
-            virtualPath: item.relPath,
-            sourceRef: item.relPath,
-            markdown: parseResult.markdown,
-            contentHash: parseResult.contentHash,
-            fileHash: parseResult.contentHash,
-            mtimeMs: item.mtimeMs,
-            fileExt: item.fileExt,
-            ingestMode: mode,
-          })
-          if (cbResult && cbResult.skipped) skippedByLedger = true
-        }
-
-        if (skippedByLedger) result.skipped++
-        else result.indexed++
       } catch (err: any) {
-        result.errors++
-        pushProgressError(`${item.relPath}: ${String(err?.message ?? err)}`)
-        try {
-          upsertIndexedFile(db, {
-            space_id: spaceId,
-            rel_path: item.relPath,
-            archive_parent: item.archiveParent,
-            file_ext: item.fileExt,
-            mtime_ms: item.mtimeMs,
-            file_size: item.size,
-            content_hash: '',
-            ocr_pages_used: 0,
-            status: 'error',
-            error_msg: String(err?.message ?? err),
-            updated_at: nowMs,
-          })
-        } catch {
-          /* ignore */
-        }
+        recordItemError(item, err)
       }
+    }
+
+    // 解析调度：并发度来自 app_settings.ocr_concurrency（1..10）；在途结果不超过并发度，按原顺序落库
+    const inFlight = new Map<number, Promise<ParseResult>>()
+    let nextToStart = 0
+    let nextToFinish = 0
+    const pump = (): void => {
+      while (inFlight.size < limits.ocrConcurrency && nextToStart < jobs.length) {
+        const idx = nextToStart
+        nextToStart++
+        inFlight.set(idx, jobs[idx].runParse())
+      }
+    }
+    pump()
+    while (nextToFinish < jobs.length) {
+      const job = jobs[nextToFinish]
+      const parsed = await (inFlight.get(nextToFinish) as Promise<ParseResult>)
+      inFlight.delete(nextToFinish)
+      try {
+        await job.finish(parsed)
+      } catch (err: any) {
+        recordItemError(job.item, err)
+      }
+      nextToFinish++
+      pump()
     }
 
     // 清理已消失文件：删除 kb 文档（含 FTS）与索引行

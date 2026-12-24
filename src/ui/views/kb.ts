@@ -1,6 +1,6 @@
 /**
  * 视图 4：资料与知识库（#/kb）。
- * 两个 Tab：NAS 挂载空间（模式胶囊 / 批量挂载向导 / 拖拽批量入队 / 同步 / 目录树与文件清单）
+ * 两个 Tab：NAS 挂载空间（模式胶囊 / 批量挂载向导 / 拖拽批量入队 / 同步 / 弹窗浏览与状态清单）
  * 与网页知识文档（在 kb-docs.ts）。拼进同一个闭包：kb.ts 提供页面骨架、公共辅助与空间逻辑。
  */
 import { kbDocsJs } from './kb-docs.js'
@@ -110,32 +110,19 @@ function kbWire(){
     }
     var re=t&&t.closest?t.closest('[data-reindex]'):null;
     if(re){kbReindex(Number(re.getAttribute('data-reindex-space')),Number(re.getAttribute('data-reindex')),re);return}
+    var ex=t&&t.closest?t.closest('[data-sp-explore]'):null;
+    if(ex){
+      var xsid=Number(ex.getAttribute('data-sp-explore'));
+      var spx=kbState.spaces.filter(function(x){return Number(x.id)===xsid})[0];
+      if(TV.openFileExplorer)TV.openFileExplorer(xsid,{spaceName:spx?String(spx.name||''):'',lanPathPrefix:spx?String(spx.lan_path_prefix||''):''});
+      return;
+    }
     var fl=t&&t.closest?t.closest('[data-sp-files]'):null;
     if(fl){
       var fid=Number(fl.getAttribute('data-sp-files'));
-      var st=kbState.files[fid]||{status:'',offset:0,limit:20,total:0,items:[],open:false,mode:'tree',path:''};
-      st.open=!st.open;if(st.open){st.offset=0;st.status='';if(!st.mode)st.mode='tree'}
+      var st=kbState.files[fid]||{status:'',offset:0,limit:20,total:0,items:[],open:false};
+      st.open=!st.open;if(st.open){st.offset=0;st.status=''}
       kbState.files[fid]=st;kbRenderFiles(fid);return;
-    }
-    var modeBtn=t&&t.closest?t.closest('[data-sp-mode]'):null;
-    if(modeBtn){
-      var mid=Number(modeBtn.getAttribute('data-sp-mode-space'));
-      var ms=kbState.files[mid]||{open:true,mode:'tree',path:'',status:'',offset:0,limit:20,total:0,items:[]};
-      ms.mode=modeBtn.getAttribute('data-sp-mode')||'tree';ms.open=true;kbState.files[mid]=ms;
-      kbRenderFiles(mid);return;
-    }
-    var treeDir=t&&t.closest?t.closest('[data-tree-dir]'):null;
-    if(treeDir){
-      var card=treeDir.closest('[data-space-card]');
-      var tsid=card?Number(card.getAttribute('data-space-card')):0;if(!tsid)return;
-      var ts=kbState.files[tsid]||{open:true,mode:'tree',path:'',status:'',offset:0,limit:20,total:0,items:[]};
-      ts.mode='tree';ts.path=treeDir.getAttribute('data-tree-dir')||'';ts.open=true;kbState.files[tsid]=ts;
-      kbRenderFiles(tsid);return;
-    }
-    var treePv=t&&t.closest?t.closest('[data-tree-preview]'):null;
-    if(treePv){
-      if(TV.previewFile)TV.previewFile(treePv.getAttribute('data-tree-preview'),treePv.getAttribute('data-tree-title')||'原件预览');
-      return;
     }
     var closeBtn=t&&t.closest?t.closest('[data-file-close]'):null;
     if(closeBtn){
@@ -157,8 +144,8 @@ function kbWire(){
     var sel=ev.target&&ev.target.closest?ev.target.closest('[data-file-status]'):null;
     if(!sel)return;
     var sid=Number(sel.getAttribute('data-file-status'));
-    var s=kbState.files[sid]||{offset:0,limit:20,total:0,open:true,mode:'list'};
-    s.status=sel.value;s.offset=0;s.mode='list';kbState.files[sid]=s;
+    var s=kbState.files[sid]||{offset:0,limit:20,total:0,open:true};
+    s.status=sel.value;s.offset=0;kbState.files[sid]=s;
     kbRenderFiles(sid);
   });
   kbWireDocs();

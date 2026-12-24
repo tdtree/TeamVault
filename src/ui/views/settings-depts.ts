@@ -109,7 +109,7 @@ async function sdSaveMatrix(btn){
   try{
     var m=await TV.api('PUT','/api/departments/matrix',{roles:roles});
     sdState.matrix=m||{users:(sdState.matrix&&sdState.matrix.users)||[],departments:(sdState.matrix&&sdState.matrix.departments)||[],roles:roles};
-    TV.toast('权限矩阵已保存','ok');sdMatrixRender();
+    TV.toast('权限矩阵已保存','ok');sdMatrixRender();sdAfterChange();
   }catch(e){btn.disabled=false;btn.textContent='保存权限矩阵';TV.toast(e.message||'保存失败','err')}
 }
 function sdFindDept(id){return (sdState.depts||[]).filter(function(d){return Number(d.id)===Number(id)})[0]||null}
@@ -151,7 +151,7 @@ function sdDeptModal(dept){
     $$('[data-sd-space]',body).forEach(function(inp){if(inp.checked)payload.nasSpaceIds.push(Number(inp.getAttribute('data-sd-space')))});
     btn.disabled=true;
     var req=isEdit?TV.api('PUT','/api/departments/'+dept.id,payload):TV.api('POST','/api/departments',payload);
-    req.then(function(){TV.closeModal();TV.toast('部门板块已保存','ok');sdLoad()}).catch(function(e){btn.disabled=false;TV.toast(e.message||'保存失败','err')});
+    req.then(function(){TV.closeModal();TV.toast('部门板块已保存','ok');sdLoad();sdAfterChange()}).catch(function(e){btn.disabled=false;TV.toast(e.message||'保存失败','err')});
   };
 }
 async function sdUsersModal(dept){
@@ -188,10 +188,26 @@ async function sdUsersModal(dept){
       });
       btn.disabled=true;
       TV.api('PUT','/api/departments/'+Number(dept.id)+'/users',{users:list}).then(function(){
-        TV.closeModal();TV.toast('成员授权已保存','ok');sdLoad();
+        TV.closeModal();TV.toast('成员授权已保存','ok');sdLoad();sdAfterChange();
       }).catch(function(e){btn.disabled=false;TV.toast(e.message||'保存失败','err')});
     };
   }catch(e){TV.toast('成员列表加载失败：'+(e.message||'请稍后重试'),'err')}
+}
+function sdAfterChange(){
+  try{if(typeof TV.refreshDepartments==='function')TV.refreshDepartments()}catch(e){}
+}
+var sdQueryDone=false;
+var sdHashWired=false;
+/* 读取路由参数：tab=dept/depts 直接切到部门板块；action=create 数据加载后自动弹出新建弹窗（只触发一次并温和清理地址） */
+function sdQueryIntent(){
+  var q=(TV.state&&TV.state.query)||{};
+  var tab=String(q.tab||'');
+  if(tab!=='dept'&&tab!=='depts')return '';
+  sdShowTab('dept');
+  if(String(q.action||'')!=='create'||sdQueryDone)return '';
+  sdQueryDone=true;
+  try{if(typeof history!=='undefined'&&history.replaceState)history.replaceState(null,'','#/settings?tab=dept')}catch(e){}
+  return 'create';
 }
 function sdShowTab(name){
   var tab=name==='dept'?'dept':'general';
@@ -233,12 +249,15 @@ function sdInit(root){
       TV.confirmDialog('删除部门板块','删除后该部门入口与成员授权将不可用（被模板引用时改为停用并保留数据），确定继续吗？').then(function(yes){
         if(!yes)return;
         TV.api('DELETE','/api/departments/'+did).then(function(res){
-          TV.toast(res&&res.disabled?'部门仍被引用，已改为停用':'部门板块已删除','ok');sdLoad();
+          TV.toast(res&&res.disabled?'部门仍被引用，已改为停用':'部门板块已删除','ok');sdLoad();sdAfterChange();
         }).catch(function(e){TV.toast(e.message||'删除失败','err')});
       });
     }
   };
-  sdShowTab('general');
-  sdLoad();
+  var intent=sdQueryIntent();
+  if(!intent)sdShowTab('general');
+  var p=sdLoad();
+  if(intent==='create'&&p&&typeof p.then==='function')p.then(function(){sdDeptModal(null)});
+  if(!sdHashWired){sdHashWired=true;window.addEventListener('hashchange',function(){if(TV.state&&TV.state.route==='settings')sdQueryIntent()})}
 }
 `

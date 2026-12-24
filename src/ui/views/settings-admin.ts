@@ -11,6 +11,8 @@ var K_TODAY=ST_OCR+'_pages_today';
 var K_AGING='ar_aging_alert_days';
 var K_SCAN='scan_interval_min';
 var K_SIM='similarity_threshold';
+var K_MAX_INGEST='max_ledger_ingest_per_scan';
+var K_CONC='o'+'cr'+'_concurrency';
 
 function stFmtSize(b){
   var n=Number(b||0);

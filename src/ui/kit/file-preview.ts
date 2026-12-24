@@ -1,142 +1,262 @@
 /**
- * 文件原件预览弹窗：PDF / 图片 / 表格 / 文本 / 二进制（如 CAD .dwg）。
- * 注册 TV.previewFile(sourceRef, title, lanPath?)。
+ * 叠加式文件预览（#tv-preview-overlay，层级高于文件夹弹窗）：图片缩放旋转 /
+ * PDF / 多工作表表格 / Markdown 排版 / 压缩包目录 / 发票公文 / CAD 与二进制。
+ * 注册 TV.previewFile(sourceRef, title, lanPath?, opts?)。
  */
 export const filePreviewJs = String.raw`
 (function(){
 var TV = window.TV = window.TV || {};
 var esc = TV.esc;
-var bp='bl'+'ob';
-function escAttr(v){ return esc(v).replace(/\n/g,' '); }
-function previewUrl(ref, dl){
-  return '/api/files/preview?source_ref=' + encodeURIComponent(String(ref || '')) + (dl ? '&download=1' : '');
+var X = TV.fpExt || {};
+var S = null;
+var SHELL = '<div class="tv-modal" role="dialog" aria-modal="true">'
+  +'<div class="tv-modal-head"><div class="tv-modal-title" id="fpTitle"></div>'
+  +'<button type="button" class="tv-btn tv-btn-ghost" data-fp-act="close" aria-label="关闭">×</button></div>'
+  +'<div class="tv-preview-toolbar" id="fpBar"></div>'
+  +'<div class="tv-modal-body" id="fpViewer"></div>'
+  +'<div class="tv-modal-foot">'
+  +'<a class="tv-btn tv-btn-ghost" id="fpDl" target="_blank" rel="noopener" download>下载源文件</a>'
+  +'<button type="button" class="tv-btn tv-btn-ghost" data-fp-act="copy">复制局域网路径</button>'
+  +'<button type="button" class="tv-btn tv-btn-primary" data-fp-act="close">关闭</button>'
+  +'</div></div>';
+function rootEl(){ return document.getElementById('tv-preview-overlay'); }
+function vw(){ var el=rootEl(); return el?el.querySelector('#fpViewer'):null; }
+function closePreview(){
+  var el=rootEl();
+  if(el&&el.parentNode)el.parentNode.removeChild(el);
+  S=null;
 }
-function extOf(name){
-  var s = String(name || '').toLowerCase();
-  var clean = s.split('?')[0].split('#')[0];
-  var dot = clean.lastIndexOf('.');
-  if(dot < 0) return '';
-  return clean.slice(dot + 1);
+function actBtn(act,label){ return '<button type="button" class="tv-btn tv-btn-ghost" data-fp-act="'+act+'">'+label+'</button>'; }
+function copyLan(){
+  if(!S)return;
+  if(!S.lanPath){ TV.toast('该文件未配置局域网路径前缀，请联系管理员在空间设置里填写','warn'); return; }
+  var p=TV.copyText(S.lanPath);
+  if(p&&p.then)p.then(function(){TV.toast('局域网路径已复制','ok')},function(){TV.toast('复制失败，请手动选择路径复制','warn')});
 }
-function cellText(v){
-  if(v === undefined || v === null) return '';
-  if(typeof v === 'object'){ try{ return JSON.stringify(v); }catch(e){ return String(v); } }
-  return String(v);
-}
-function isNumVal(v){
-  if(typeof v === 'number') return isFinite(v);
-  var s = String(v === undefined || v === null ? '' : v).trim();
-  if(!s) return false;
-  return /^-?\d+(\.\d+)?%?$/.test(s.replace(/,/g,''));
-}
-function colInfo(col, idx){
-  if(col && typeof col === 'object'){
-    return { key:String(col.key !== undefined ? col.key : (col.name !== undefined ? col.name : idx)), label:String(col.label !== undefined ? col.label : (col.name !== undefined ? col.name : col.key !== undefined ? col.key : idx)) };
+function barHtml(){
+  if(!S)return '';
+  var h='';
+  if(S.kind==='image'){
+    if((S.siblings||[]).length>1)h+=actBtn('prev','上一张')+actBtn('next','下一张');
+    h+=actBtn('zoomin','放大')+actBtn('zoomout','缩小')+actBtn('zoom100','100%')
+      +actBtn('rotl','左旋 90 度')+actBtn('rotr','右旋 90 度');
+    h+='<span class="tv-muted" id="fpZoom" style="margin-left:auto"></span>';
+    return h;
   }
-  return { key:String(col !== undefined && col !== null ? col : idx), label:String(col !== undefined && col !== null ? col : ('列 ' + (idx + 1))) };
+  if(S.kind==='doc')h+=actBtn('toggle',(S.view==='layout')?'查看原文':'排版视图');
+  h+='<span class="tv-muted" style="margin-left:auto">'+esc(String(S.ext||'').toUpperCase()||'文件')+' 预览</span>';
+  return h;
 }
-function tableHtml(res){
-  var cols = Array.isArray(res.columns) ? res.columns.map(colInfo) : [];
-  var rows = Array.isArray(res.rows) ? res.rows : [];
-  if(!cols.length && rows.length){
-    var first = rows[0];
-    if(Array.isArray(first)){ for(var n=0;n<first.length;n++) cols.push({ key:n, label:'列 ' + (n + 1) }); }
-    else if(first && typeof first === 'object'){ Object.keys(first).forEach(function(k){ cols.push({ key:k, label:k }); }); }
+function paint(){
+  var el=rootEl(); if(!el||!S)return;
+  var titleEl=el.querySelector('#fpTitle');
+  if(titleEl)titleEl.textContent=String(S.title||'原件预览');
+  var dl=el.querySelector('#fpDl');
+  if(dl)dl.setAttribute('href',X.previewUrl(S.ref,true));
+  var bar=el.querySelector('#fpBar');
+  if(bar)bar.innerHTML=barHtml();
+  var v=vw(); if(!v)return;
+  v.innerHTML='<p class="tv-muted">正在加载预览…</p>';
+  if(S.kind==='image'){ renderImage(); return; }
+  if(S.kind==='pdf'){
+    v.innerHTML='<iframe title="PDF 预览" src="'+esc(X.previewUrl(S.ref,false))+'" style="width:100%;height:66vh;border:1px solid var(--border);border-radius:8px;background:#fff"></iframe>';
+    return;
   }
-  var html = '<div class="tv-muted" style="margin-bottom:6px">共 ' + Number(res.totalRows || rows.length) + ' 行，当前显示 ' + rows.length + ' 行</div>';
-  html += '<div style="overflow:auto;max-height:62vh;border:1px solid var(--border);border-radius:8px"><table class="tv-table" style="font-variant-numeric:tabular-nums"><thead><tr>';
-  for(var c=0;c<cols.length;c++) html += '<th>' + esc(cols[c].label) + '</th>';
-  html += '</tr></thead><tbody>';
-  if(!rows.length) html += '<tr><td colspan="' + Math.max(1, cols.length) + '" class="tv-muted">表格暂无数据</td></tr>';
-  for(var r=0;r<rows.length;r++){
-    var row = rows[r];
-    html += '<tr>';
-    for(var j=0;j<cols.length;j++){
-      var val = Array.isArray(row) ? row[j] : (row ? row[cols[j].key] : '');
-      var txt = cellText(val);
-      html += '<td' + (isNumVal(val) ? ' class="num"' : '') + '>' + (val === undefined || val === null ? '' : esc(txt)) + '</td>';
+  if(S.kind==='sheet'){ loadSheet(); return; }
+  if(S.kind==='doc'||S.kind==='code'){ loadText(); return; }
+  if(S.kind==='zip'){ loadZip(); return; }
+  if(S.kind==='ofd'){ loadOfd(); return; }
+  v.innerHTML=X.binaryHtml({},S.ref,S.lanPath,S.title,'该格式暂不支持在线预览，请下载源文件查看。');
+}
+/* ---------- 图片：缩放 / 旋转 / 同目录切换 ---------- */
+function applyImage(){
+  var el=rootEl(); if(!el||!S)return;
+  var img=el.querySelector('#fpImg'), wrap=el.querySelector('#fpImgWrap');
+  if(!img||!wrap)return;
+  var nw=img.naturalWidth||720, nh=img.naturalHeight||480;
+  var z=Math.max(0.1,(S.zoom||100)/100);
+  var w=Math.round(nw*z), h=Math.round(nh*z);
+  var rot=((S.rot||0)%360+360)%360;
+  img.style.width=w+'px'; img.style.height=h+'px';
+  img.style.transform='translate(-50%,-50%) rotate('+rot+'deg)';
+  var swap=(rot===90||rot===270);
+  wrap.style.width=(swap?h:w)+'px';
+  wrap.style.height=(swap?w:h)+'px';
+  var zl=el.querySelector('#fpZoom');
+  if(zl)zl.textContent='缩放 '+S.zoom+'% · 旋转 '+rot+' 度';
+}
+function setZoom(z){
+  if(!S)return;
+  var v=Math.round(Number(z));
+  if(!isFinite(v))v=100;
+  S.zoom=Math.max(25,Math.min(400,v));
+  applyImage();
+}
+function renderImage(){
+  var v=vw(); if(!v||!S)return;
+  v.innerHTML='<div id="fpImgScroll" style="overflow:auto;max-height:64vh">'
+    +'<div id="fpImgWrap" style="position:relative;margin:6px auto">'
+    +'<img id="fpImg" alt="'+X.escAttr(S.title)+'" src="'+esc(X.previewUrl(S.ref,false))
+    +'" style="position:absolute;left:50%;top:50%;max-width:none;transform-origin:center center"></div></div>';
+  var img=v.querySelector('#fpImg');
+  if(img)img.onload=function(){ applyImage(); };
+  var scroll=v.querySelector('#fpImgScroll');
+  if(scroll)scroll.addEventListener('wheel',function(ev){
+    if(!S)return;
+    ev.preventDefault();
+    setZoom(S.zoom+(ev.deltaY<0?25:-25));
+  },{passive:false});
+  applyImage();
+}
+function step(delta){
+  if(!S)return;
+  var list=S.siblings||[];
+  if(list.length<2)return;
+  var cur=-1;
+  for(var i=0;i<list.length;i++){ if(String(list[i].sourceRef)===String(S.ref)){ cur=i; break; } }
+  if(cur<0)return;
+  var next=list[(cur+delta+list.length)%list.length];
+  if(!next)return;
+  TV.previewFile(next.sourceRef,next.title||next.sourceRef,S.lanPath,{siblings:list,lanPath:S.lanPath});
+}
+/* ---------- 表格 / 文本 / 压缩包 / 发票 ---------- */
+function renderSheet(){
+  var v=vw(); if(!v||!S)return;
+  var sheets=S.sheets||[];
+  var idx=Math.min(S.sheetIdx||0,Math.max(0,sheets.length-1));
+  S.sheetIdx=idx;
+  v.innerHTML=(sheets.length>1?X.sheetTabsHtml(sheets,idx):'')+X.tableHtml(sheets[idx]||{});
+  var tabs=v.querySelectorAll('[data-fp-sheet]');
+  for(var i=0;i<tabs.length;i++)tabs[i].onclick=function(){
+    S.sheetIdx=Number(this.getAttribute('data-fp-sheet'))||0;
+    renderSheet();
+  };
+}
+function loadSheet(){
+  TV.api('GET','/api/files/structured-preview?source_ref='+encodeURIComponent(S.ref)).then(function(res){
+    if(!S)return;
+    var d=res||{};
+    if(d.kind==='text'){ S.kind='doc'; S.view='raw'; S.text=String(d.text||''); paint(); return; }
+    if(d.kind!=='table'){ S.kind='binary'; paint(); return; }
+    S.sheets=X.sheetsOf(d); S.sheetIdx=0;
+    renderSheet();
+  }).catch(function(e){ fail(e,'表格预览不可用'); });
+}
+function renderText(){
+  var v=vw(); if(!v||!S)return;
+  var text=S.text===undefined?'':String(S.text);
+  if(S.kind==='doc'&&S.view==='layout'){
+    v.innerHTML='<div class="tv-md-body" style="max-height:62vh;overflow:auto">'+(X.mdToHtml(text)||'<p class="tv-muted">文档内容为空</p>')+'</div>';
+    return;
+  }
+  v.innerHTML='<pre style="white-space:pre-wrap;word-break:break-word;background:var(--surface-2);color:var(--text);padding:12px;border-radius:8px;max-height:62vh;overflow:auto;font-family:var(--font-mono);font-size:13px;line-height:1.65;margin:0">'+esc(text)+'</pre>';
+}
+function loadText(){
+  if(S.text!==undefined){ renderText(); return; }
+  TV.api('GET','/api/files/structured-preview?source_ref='+encodeURIComponent(S.ref)).then(function(res){
+    if(!S)return;
+    var d=res||{};
+    if(d.kind!=='text'){ S.kind='binary'; paint(); return; }
+    S.text=String(d.text||'');
+    renderText();
+  }).catch(function(e){ fail(e,'在线解析预览不可用'); });
+}
+function loadZip(){
+  var v=vw(); if(!v||!S)return;
+  v.innerHTML='<p class="tv-muted">正在读取压缩包目录…</p>';
+  TV.api('GET','/api/files/archive-tree?source_ref='+encodeURIComponent(S.ref)).then(function(res){
+    var v2=vw(); if(!v2||!S)return;
+    var d=res||{};
+    var entries=Array.isArray(d.entries)?d.entries:[];
+    if(!entries.length){ v2.innerHTML='<p class="tv-muted">压缩包内没有可列出的文件。</p>'; return; }
+    var html='<div class="tv-muted" style="margin-bottom:6px">共 '+entries.length+' 个条目'+(d.encrypted?' · 已加密':'')+'</div><div class="tv-zip-tree">';
+    for(var i=0;i<entries.length;i++){
+      var e=entries[i]||{};
+      var name=String(e.name||e.innerPath||'');
+      var depth=Math.max(0,String(e.innerPath||'').split('/').length-1);
+      html+='<div class="tv-explorer-row tv-tree-item" style="margin-left:'+(depth*12)+'px">';
+      if(e.isDirectory){
+        html+='<span class="tv-badge">目录</span><b>'+esc(name)+'</b>';
+      }else{
+        html+='<span class="tv-badge blue">'+esc(String(e.ext||'').toUpperCase()||'文件')+'</span>'
+          +'<b style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis">'+esc(name)+'</b>'
+          +'<span class="tv-muted">'+esc(X.bytesText(e.size))+'</span>'
+          +'<button type="button" class="tv-btn tv-btn-ghost" data-fp-zippv="'+X.escAttr(e.sourceRef||'')
+          +'" data-fp-ziptitle="'+X.escAttr(name)+'">预览</button>'
+          +'<a class="tv-btn tv-btn-ghost" href="'+esc(X.previewUrl(e.sourceRef||'',true))+'" target="_blank" rel="noopener" download>下载</a>';
+      }
+      html+='</div>';
     }
-    html += '</tr>';
+    v2.innerHTML=html+'</div>';
+  }).catch(function(e){ fail(e,'压缩包目录读取失败'); });
+}
+function loadOfd(){
+  TV.api('GET','/api/files/structured-preview?source_ref='+encodeURIComponent(S.ref)).then(function(res){
+    var v=vw(); if(!v||!S)return;
+    var d=res||{};
+    if(d.kind==='text'&&d.text){ v.innerHTML='<div class="tv-md-body">'+X.mdToHtml(String(d.text))+'</div>'; return; }
+    v.innerHTML=X.binaryHtml(d,S.ref,S.lanPath,S.title,'数电发票 / 公文原件暂未提取到文字摘要，可下载源文件查看。');
+  }).catch(function(){
+    var v=vw(); if(!v||!S)return;
+    v.innerHTML=X.binaryHtml({},S.ref,S.lanPath,S.title,'数电发票 / 公文原件暂未提取到文字摘要，可下载源文件查看。');
+  });
+}
+function fail(e,prefix){
+  var v=vw(); if(!v||!S)return;
+  v.innerHTML=X.binaryHtml({},S.ref,S.lanPath,S.title,(prefix||'在线解析预览不可用')+'：'+((e&&e.message)||'请下载源文件查看'));
+}
+function onClick(ev){
+  var el=rootEl(); if(!el)return;
+  if(ev.target===el){ closePreview(); return; }
+  var t=ev.target;
+  if(!t||!t.closest)return;
+  var zip=t.closest('[data-fp-zippv]');
+  if(zip){ TV.previewFile(zip.getAttribute('data-fp-zippv'),zip.getAttribute('data-fp-ziptitle')||'原件预览',S?S.lanPath:''); return; }
+  var b=t.closest('[data-fp-act]');
+  if(!b)return;
+  var act=b.getAttribute('data-fp-act');
+  if(act==='close'){ closePreview(); return; }
+  if(!S)return;
+  if(act==='copy'){ copyLan(); return; }
+  if(act==='prev'){ step(-1); return; }
+  if(act==='next'){ step(1); return; }
+  if(act==='zoomin'){ setZoom(S.zoom+25); return; }
+  if(act==='zoomout'){ setZoom(S.zoom-25); return; }
+  if(act==='zoom100'){ setZoom(100); return; }
+  if(act==='rotl'){ S.rot=(S.rot+270)%360; applyImage(); return; }
+  if(act==='rotr'){ S.rot=(S.rot+90)%360; applyImage(); return; }
+  if(act==='toggle'){
+    S.view=(S.view==='layout')?'raw':'layout';
+    var bar=el.querySelector('#fpBar');
+    if(bar)bar.innerHTML=barHtml();
+    renderText();
   }
-  return html + '</tbody></table></div>';
 }
-function binaryHtml(res, sourceRef, lanPath, fileName){
-  var html = '<div class="tv-card" style="background:var(--surface-2);padding:14px">'
-    + '<div class="tv-row" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">'
-    + '<b>' + esc(fileName || res.fileName || '文件原件') + '</b>';
-  if(/\.dwg$/i.test(String(fileName || res.fileName || ''))) html += '<span class="tv-badge blue">.dwg CAD</span>';
-  html += '</div>'
-    + '<p class="tv-muted" style="margin:8px 0">该格式暂不支持在线预览，请下载源文件查看。</p>'
-    + '<div class="tv-row" style="display:flex;gap:8px;flex-wrap:wrap">'
-    + '<a class="tv-btn tv-btn-primary" href="' + esc(previewUrl(sourceRef, true)) + '" target="_blank" rel="noopener" download>下载源文件</a>'
-    + '<button type="button" class="tv-btn tv-btn-ghost" data-fp-copy="1">复制局域网路径</button>'
-    + '</div>';
-  if(lanPath) html += '<div class="tv-muted" style="margin-top:8px;word-break:break-all">局域网路径：' + esc(lanPath) + '</div>';
-  return html + '</div>';
-}
-function wireCopy(content, lanPath){
-  var btns = content.querySelectorAll('[data-fp-copy]');
-  for(var i=0;i<btns.length;i++){
-    btns[i].onclick = function(){
-      if(!lanPath){ TV.toast('该文件未配置局域网路径前缀，请联系管理员在空间设置里填写','warn'); return; }
-      TV.copyText(lanPath).then(function(){ TV.toast('局域网路径已复制','ok'); }).catch(function(){ TV.toast('复制失败，请手动选择路径复制','warn'); });
-    };
-  }
-}
-TV.previewFile = async function(sourceRef, title, lanPath){
-  var ref = String(sourceRef || '').trim();
+TV.previewFile = function(sourceRef, title, lanPath, opts){
+  var ref=String(sourceRef||'').trim();
   if(!ref){ TV.toast('缺少原件引用，无法预览','warn'); return; }
-  var rawTitle = String(title || '原件预览');
-  var lowRef = ref.toLowerCase();
-  var fileName = rawTitle;
-  var ext = extOf(fileName);
-  if(!ext && /\.([a-z0-9]+)$/i.test(lowRef.split('?')[0])) ext = RegExp.$1.toLowerCase();
-  var isImage = ['png','jpg','jpeg','gif','webp','bmp','svg'].indexOf(ext) >= 0;
-  var isPdf = ext === 'pdf';
-  var isStructured = ['xlsx','xls','csv','docx','doc','txt','md','pptx','ppt'].indexOf(ext) >= 0 || ref.indexOf('output:') === 0;
-  var html = '<div class="tv-row" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:8px">'
-    + '<b style="flex:1;min-width:160px">' + esc(rawTitle) + '</b>'
-    + '<a class="tv-btn tv-btn-ghost" href="' + esc(previewUrl(ref, true)) + '" target="_blank" rel="noopener" download>下载源文件</a>'
-    + '<button type="button" class="tv-btn tv-btn-ghost" data-fp-copy="1">复制局域网路径</button>'
-    + '</div><div id="fpViewer"><p class="tv-muted">正在加载预览…</p></div>';
-  var content = TV.modal('文件预览', html);
-  if(!content) return;
-  var modal = content.closest ? content.closest('.tv-modal') : null;
-  if(modal){ modal.style.maxWidth = '960px'; modal.style.width = '95vw'; }
-  wireCopy(content, lanPath);
-  var viewer = content.querySelector('#fpViewer');
-  if(!viewer) return;
-  if(isPdf){
-    viewer.innerHTML = '<iframe title="PDF 预览" src="' + esc(previewUrl(ref, false)) + '" style="width:100%;height:70vh;border:1px solid var(--border);border-radius:8px;background:#fff"></iframe>';
-    return;
-  }
-  if(isImage){
-    viewer.innerHTML = '<div style="text-align:center;overflow:auto;max-height:70vh"><img alt="' + escAttr(rawTitle) + '" src="' + esc(previewUrl(ref, false)) + '" style="max-width:100%;height:auto;border-radius:8px"></div>';
-    return;
-  }
-  if(!isStructured && lowRef.indexOf(bp+':') !== 0 && lowRef.indexOf('nas:') !== 0 && lowRef.indexOf('output:') !== 0){
-    viewer.innerHTML = binaryHtml({}, ref, lanPath, rawTitle);
-    wireCopy(content, lanPath);
-    return;
-  }
-  try{
-    var res = await TV.api('GET','/api/files/structured-preview?source_ref=' + encodeURIComponent(ref));
-    if(!viewer.isConnected) return;
-    var data = res || {};
-    if(data.kind === 'table'){ viewer.innerHTML = tableHtml(data); return; }
-    if(data.kind === 'text'){
-      viewer.innerHTML = '<div class="tv-muted" style="margin-bottom:6px">文本内容预览</div>'
-        + '<pre style="white-space:pre-wrap;word-break:break-word;background:var(--surface-2);color:var(--text);padding:12px;border-radius:8px;max-height:66vh;overflow:auto;font-size:13px;line-height:1.65;margin:0">' + esc(data.text || '') + '</pre>';
-      return;
-    }
-    viewer.innerHTML = binaryHtml(data, ref, lanPath, data.fileName || rawTitle);
-    wireCopy(content, lanPath);
-  }catch(e){
-    if(!viewer.isConnected) return;
-    viewer.innerHTML = binaryHtml({}, ref, lanPath, rawTitle)
-      + '<p class="tv-muted" style="margin-top:8px">在线解析预览不可用：' + esc((e && e.message) || '请下载源文件查看') + '</p>';
-    wireCopy(content, lanPath);
-  }
+  var o=opts||{};
+  var rawTitle=String(title||'原件预览');
+  var c=X.classify(ref,rawTitle);
+  S={ ref:ref, title:rawTitle, lanPath:String(lanPath||o.lanPath||''), ext:c.ext, kind:c.kind,
+      siblings:Array.isArray(o.siblings)?o.siblings:[], zoom:100, rot:0,
+      view:(c.kind==='doc')?'layout':'raw' };
+  var el=rootEl();
+  if(!el){ el=document.createElement('div'); el.id='tv-preview-overlay'; document.body.appendChild(el); }
+  el.innerHTML=SHELL;
+  el.onclick=onClick;
+  paint();
 };
+TV.previewClose = closePreview;
+document.addEventListener('keydown',function(ev){
+  if(!rootEl())return;
+  var k=String(ev.key||'');
+  if(k==='Escape'){ ev.preventDefault(); ev.stopPropagation(); closePreview(); return; }
+  if(!S)return;
+  if(S.kind==='image'&&(k==='ArrowLeft'||k==='ArrowRight')){
+    ev.preventDefault(); ev.stopPropagation();
+    step(k==='ArrowRight'?1:-1);
+  }
+},true);
 })();
 `

@@ -43,7 +43,7 @@ function renderSidebar(){
     html += navLinkHtml('#/ledger', 'ledger', 'wallet', '报价与到期');
   }
   if(TV.can('is_admin')){
-    html += '<a class="tv-nav-sub" href="#/settings?tab=depts">' + ico('plus', 14) + '<span>新增板块与授权</span></a>';
+    html += '<a class="tv-nav-sub" href="#/settings?tab=dept&action=create">' + ico('plus', 14) + '<span>新增板块与授权</span></a>';
   }
   html += '<div class="tv-nav-group">公共底座</div>';
   html += navLinkHtml('#/kb', 'kb', 'book', '资料与知识库');
