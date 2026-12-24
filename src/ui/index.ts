@@ -1,15 +1,19 @@
 /**
- * 服务端内联拼装入口：把样式、底座、抽屉与 5 个视图的浏览器 JS 拼成单页 HTML。
+ * 服务端内联拼装入口：把样式、底座、图标、主题、抽屉与各视图的浏览器 JS 拼成单页 HTML。
  * http.ts 动态 import 本模块并调用 renderAppHtml() 返回完整页面。
  */
 import { tokensCss } from './styles/tokens.js'
 import { componentsCss } from './styles/components.js'
 import { coreJs } from './kit/core.js'
+import { iconsJs } from './kit/icons.js'
+import { themeNoFoucScript, themeToggleJs } from './kit/theme-toggle.js'
 import { viewAsJs } from './kit/view-as.js'
 import { drawerJs } from './kit/drawer.js'
 import { citationJs } from './kit/citation.js'
 import { helpDrawerJs } from './kit/help-drawer.js'
 import { homeViewJs } from './views/home.js'
+import { alertsViewJs } from './views/alerts.js'
+import { deptViewJs } from './views/dept.js'
 import { contractsViewJs } from './views/contracts.js'
 import { ledgerViewJs } from './views/ledger.js'
 import { kbViewJs } from './views/kb.js'
@@ -25,15 +29,18 @@ const bootJs = String.raw`
 })();
 `
 
+const MENU_SVG = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg>'
+
 const BODY_HTML = String.raw`<body>
 <div id="app">
   <header id="tv-topbar">
-    <button type="button" id="tv-menu-btn" aria-label="打开导航">☰</button>
+    <button type="button" id="tv-menu-btn" class="tv-icon-btn" aria-label="打开导航">` + MENU_SVG + String.raw`</button>
     <div class="tv-brand">TeamVault <small>企业私有知识库与智能业务台账</small></div>
     <span class="tv-topbar-spacer"></span>
     <button type="button" id="tv-progress-capsule" class="tv-capsule">索引状态</button>
     <button type="button" id="tv-help-btn" class="tv-capsule tv-help-btn" aria-label="打开使用说明">? <span class="tv-help-btn-label">帮助</span></button>
     <span id="tv-view-as-slot" class="tv-view-as-slot" hidden></span>
+    <button type="button" id="tv-theme-btn" class="tv-icon-btn" aria-label="切换外观" title="切换外观"></button>
     <span id="tv-user-chip" class="tv-muted"></span>
   </header>
   <div id="tv-view-as-banner" hidden></div>
@@ -79,11 +86,15 @@ const BODY_HTML = String.raw`<body>
 export function renderAppHtml(): string {
   const rawJs = [
     coreJs,
+    iconsJs,
+    themeToggleJs,
     viewAsJs,
     drawerJs,
     citationJs,
     helpDrawerJs,
     homeViewJs,
+    alertsViewJs,
+    deptViewJs,
     contractsViewJs,
     ledgerViewJs,
     kbViewJs,
@@ -99,8 +110,11 @@ export function renderAppHtml(): string {
     '<head>',
     '<meta charset="utf-8">',
     '<meta name="viewport" content="width=device-width,initial-scale=1">',
-    '<meta name="color-scheme" content="light">',
+    '<meta name="color-scheme" content="light dark">',
     '<title>TeamVault 企业私有知识库与智能业务台账</title>',
+    '<script>',
+    themeNoFoucScript,
+    '</script>',
     '<style>',
     css,
     '</style>',

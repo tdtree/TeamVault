@@ -417,6 +417,22 @@ describe('ui-syntax · 扩展功能（视角预览 / 三组模型 / 文档编辑
     expect(HTML).not.toMatch(/<link\b[^>]*\bhref\s*=\s*["']?https?:/i)
     expect(HTML).not.toMatch(/<script\b[^>]*\bsrc\s*=/i)
   })
+
+  it('全站 src/ui 零系统 Emoji 图标且已启用双主题与新板块路由', () => {
+    const emojiRe = /[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/u
+    const uiFiles = listUiTsFiles(join(process.cwd(), 'src', 'ui'))
+    const offenders: string[] = []
+    for (const file of uiFiles) {
+      const content = readFileSync(file, 'utf8')
+      if (emojiRe.test(content)) offenders.push(file)
+    }
+    expect(offenders, `以下 UI 文件仍含系统 Emoji：${offenders.join(', ')}`).toEqual([])
+    expect(HTML).toContain('data-theme')
+    expect(allJs).toContain('TV.icon')
+    expect(allJs).toContain('TV.theme')
+    expect(allJs).toMatch(/registerView\(['"]alerts['"]/)
+    expect(allJs).toMatch(/registerView\(['"]dept['"]/)
+  })
 })
 
 describe('ui-syntax · HTTP 服务集成', () => {

@@ -1,16 +1,21 @@
 /**
- * 前端底座第二部分：侧栏与权限隐藏、移动端汉堡菜单、登录/退出、hash 路由与启动。
+ * 前端底座第二部分：分组侧栏、移动端抽屉、登录/退出、hash 路由（含 #/alerts 与 #/dept/<code>）与启动。
  * 由 core.ts 拼进同一个闭包（共享 $、views、pendingConfirm 等）。
  */
 export const coreHelperJs = String.raw`
-/* ---------- 侧栏 / 移动端菜单 ---------- */
-var NAV_ITEMS = [
-  { hash:'#/home', name:'home', ico:'💬', label:'对话与记账' },
-  { hash:'#/contracts', name:'contracts', ico:'📑', label:'合同与收款', perm:'can_view_finance' },
-  { hash:'#/ledger', name:'ledger', ico:'📒', label:'报价与到期' },
-  { hash:'#/kb', name:'kb', ico:'📚', label:'资料与知识库' },
-  { hash:'#/settings', name:'settings', ico:'⚙️', label:'团队与设置' }
-];
+/* ---------- 侧栏（核心入口 / 部门板块 / 公共底座）/ 移动端菜单 ---------- */
+var DEPT_ICON_BY_CODE = { finance:'wallet', certs:'shield', hr:'users', ops:'layers', contracts:'briefcase', sales:'compass', quote:'compass' };
+function ico(name, size){ return (TV.icon && typeof TV.icon === 'function') ? TV.icon(name, size) : ''; }
+function navLinkHtml(hash, name, iconName, label, badge, code){
+  var active = TV.state.route === name;
+  if(code !== undefined) active = active && String(TV.state.deptCode || '') === String(code);
+  var html = '<a class="tv-nav-item' + (active ? ' active' : '') + '" href="' + hash + '">'
+    + '<span class="tv-nav-ico">' + ico(iconName, 18) + '</span>'
+    + '<span class="tv-nav-label">' + TV.esc(label) + '</span>';
+  var n = Number(badge || 0);
+  if(n > 0) html += '<span class="tv-nav-badge">' + TV.esc(n > 99 ? '99+' : String(n)) + '</span>';
+  return html + '</a>';
+}
 function updateUserChip(){
   var m = TV.state.me || {};
   var u = m.user || {};
@@ -21,20 +26,34 @@ function updateUserChip(){
 function renderSidebar(){
   var side = $('tv-sidebar');
   if(!side) return;
-  var html = '';
-  for(var i=0;i<NAV_ITEMS.length;i++){
-    var it = NAV_ITEMS[i];
-    if(it.perm && !TV.can(it.perm)) continue;
-    var active = TV.state.route === it.name;
-    html += '<a class="tv-nav-item' + (active ? ' active' : '') + '" href="' + it.hash + '">'
-      + '<span class="tv-nav-ico">' + it.ico + '</span><span>' + TV.esc(it.label) + '</span></a>';
+  var html = '<div class="tv-nav-group">核心入口</div>';
+  html += navLinkHtml('#/home', 'home', 'home', '智能工作台');
+  html += navLinkHtml('#/alerts', 'alerts', 'bell', '到期预警', TV.state.alertCount);
+  html += '<div class="tv-nav-group">部门板块</div>';
+  var depts = TV.state.departments || [];
+  if(depts.length){
+    for(var i=0;i<depts.length;i++){
+      var d = depts[i] || {};
+      var code = String(d.code || '');
+      var iconName = (TV.iconHas && TV.iconHas(d.icon)) ? d.icon : (DEPT_ICON_BY_CODE[code] || 'building');
+      html += navLinkHtml('#/dept/' + encodeURIComponent(code), 'dept', iconName, d.name || code, 0, code);
+    }
+  }else{
+    if(TV.can('can_view_finance')) html += navLinkHtml('#/contracts', 'contracts', 'briefcase', '合同与收款');
+    html += navLinkHtml('#/ledger', 'ledger', 'wallet', '报价与到期');
   }
+  if(TV.can('is_admin')){
+    html += '<a class="tv-nav-sub" href="#/settings?tab=depts">' + ico('plus', 14) + '<span>新增板块与授权</span></a>';
+  }
+  html += '<div class="tv-nav-group">公共底座</div>';
+  html += navLinkHtml('#/kb', 'kb', 'book', '资料与知识库');
+  html += navLinkHtml('#/settings', 'settings', 'settings', '团队与设置');
   html += '<div class="tv-sidebar-foot"><div class="tv-muted" id="tv-side-user" style="margin-bottom:6px"></div>'
     + '<button type="button" class="tv-btn tv-btn-ghost" id="tv-logout-btn" style="width:100%">退出登录</button></div>';
   side.innerHTML = html;
   updateUserChip();
   var logout = $('tv-logout-btn'); if(logout) logout.onclick = doLogout;
-  var links = side.querySelectorAll('a.tv-nav-item');
+  var links = side.querySelectorAll('a.tv-nav-item,a.tv-nav-sub');
   for(var j=0;j<links.length;j++) links[j].addEventListener('click', closeMobileSidebar);
 }
 function closeMobileSidebar(){
@@ -81,6 +100,7 @@ function showLogin(){
       route();
       if(TV.viewAs && typeof TV.viewAs.mount === 'function'){ try{ TV.viewAs.mount(); }catch(e){} }
       if(TV.progress && typeof TV.progress.refresh === 'function') TV.progress.refresh();
+      try{ TV.refreshDepartments(); TV.refreshAlertCount(); }catch(e){}
     }).catch(function(e){
       if(errEl) errEl.textContent = (e && e.message) || '登录失败';
       if(btn){ btn.disabled = false; btn.textContent = '登录'; }
@@ -94,16 +114,39 @@ function showLogin(){
 function doLogout(){
   TV.api('POST','/api/auth/logout',{}).then(function(){
     TV.state.me = null; TV.state.spaces = []; TV.state.route = 'home';
+    TV.state.departments = []; TV.state.alertCount = 0; TV.state.deptCode = null;
     hideLogin(); showLogin();
     if(TV.viewAs && typeof TV.viewAs.reset === 'function'){ try{ TV.viewAs.reset(); }catch(e){} }
     TV.toast('已退出登录','ok');
   }).catch(function(e){ TV.toast((e && e.message) || '退出失败','err'); });
 }
 
-/* ---------- 路由 ---------- */
+/* ---------- 路由（home / alerts / dept / contracts / ledger / kb / settings） ---------- */
+function parseQuery(qs){
+  var out = {};
+  String(qs || '').split('&').forEach(function(pair){
+    if(!pair) return;
+    var at = pair.indexOf('=');
+    var k = at >= 0 ? pair.slice(0, at) : pair;
+    var v = at >= 0 ? pair.slice(at + 1) : '';
+    try{ out[decodeURIComponent(k)] = decodeURIComponent(v.replace(/\+/g, ' ')); }catch(e){ out[k] = v; }
+  });
+  return out;
+}
 function route(){
-  var raw = String(location.hash || '').replace(/^#\/?/, '').split('?')[0].replace(/\/+$/,'');
+  var full = String(location.hash || '').replace(/^#\/?/, '');
+  var mark = full.indexOf('?');
+  var query = mark >= 0 ? full.slice(mark + 1) : '';
+  var raw = (mark >= 0 ? full.slice(0, mark) : full).replace(/\/+$/,'');
   var name = raw || 'home';
+  TV.state.deptCode = null;
+  if(name.indexOf('dept/') === 0){
+    var code = name.slice(5);
+    try{ code = decodeURIComponent(code); }catch(e){}
+    TV.state.deptCode = code;
+    name = 'dept';
+  }
+  TV.state.query = parseQuery(query);
   if(!views[name]) name = 'home';
   TV.state.route = name;
   closeMobileSidebar();
@@ -126,6 +169,7 @@ function route(){
   }catch(e){
     main.innerHTML = '<div class="tv-card"><div class="tv-error">' + TV.esc((e && e.message) || '页面加载失败') + '</div></div>';
   }
+  if(TV.refreshAlertCount) TV.refreshAlertCount();
 }
 TV.reloadView = route;
 
@@ -140,6 +184,7 @@ function wireGlobal(){
     if(modalRoot && modalRoot.classList.contains('open')){ TV.closeModal(); return; }
     if(TV.cit && typeof TV.cit.close === 'function') TV.cit.close();
     if(TV.progress && typeof TV.progress.close === 'function') TV.progress.close();
+    closeMobileSidebar();
   });
 }
 
@@ -157,6 +202,7 @@ TV.start = function(){
     renderSidebar();
     route();
     if(TV.viewAs && typeof TV.viewAs.mount === 'function'){ try{ TV.viewAs.mount(); }catch(e){} }
+    try{ TV.refreshDepartments(); TV.refreshAlertCount(); }catch(e){}
   }).catch(function(){
     renderSidebar();
     showLogin();

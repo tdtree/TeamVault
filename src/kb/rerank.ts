@@ -328,3 +328,157 @@ export async function callRerank(input: RerankCallInput): Promise<RerankCallResu
   }
   throw new Error(lastReason)
 }
+
+export interface RerankProvider {
+  id?: string
+  name?: string
+  endpointUrl: string
+  apiKey: string
+  model: string
+  enabled?: boolean
+  fallbackModels?: string[]
+  timeoutMs?: number
+}
+
+export interface RerankProvidersInput {
+  query: string
+  documents: string[]
+  topN: number
+  timeoutMs?: number
+  fetchImpl?: typeof fetch
+}
+
+/**
+ * V2 多提供商精排：严格请求 provider.endpointUrl（绝不补全/追加后缀），
+ * 同提供商内依次尝试 [model, ...fallbackModels]，失败后顺序切换下一个提供商。
+ */
+export async function callRerankProviders(
+  providers: RerankProvider[],
+  input: RerankProvidersInput,
+): Promise<RerankCallResult[] | null> {
+  const list = Array.isArray(providers) ? providers : []
+  const query = String(input?.query ?? '').trim()
+  const documents = Array.isArray(input?.documents)
+    ? input.documents.map((d) => String(d ?? ''))
+    : []
+  if (!query || documents.length === 0) return null
+  const topN = Number.isFinite(Number(input?.topN))
+    ? Math.max(1, Math.floor(Number(input.topN)))
+    : 6
+  const defaultTimeout =
+    typeof input?.timeoutMs === 'number' &&
+    Number.isFinite(input.timeoutMs) &&
+    input.timeoutMs > 0
+      ? input.timeoutMs
+      : DEFAULT_RERANK_TIMEOUT_MS
+  const fetchImpl = input?.fetchImpl ?? globalThis.fetch
+
+  for (const provider of list) {
+    if (!provider || provider.enabled === false) continue
+    const endpointUrl = String(provider.endpointUrl ?? '').trim()
+    if (!endpointUrl) continue
+    const apiKey = String(provider.apiKey ?? '').trim()
+    const models: string[] = []
+    const pushModel = (raw: unknown): void => {
+      const m = String(raw ?? '').trim()
+      if (m && !models.includes(m)) models.push(m)
+    }
+    pushModel(provider.model)
+    if (Array.isArray(provider.fallbackModels)) {
+      for (const fm of provider.fallbackModels) pushModel(fm)
+    }
+    if (models.length === 0) continue
+
+    const pTimeoutRaw = Number(provider.timeoutMs)
+    const timeoutMs =
+      Number.isFinite(pTimeoutRaw) && pTimeoutRaw > 0 ? pTimeoutRaw : defaultTimeout
+
+    const dashscope = isDashscopeNative(endpointUrl, models[0]) ||
+      endpointUrl.includes('/services/rerank/')
+    const nvidia = !dashscope && (isNvidiaRerank(endpointUrl, models[0]) ||
+      endpointUrl.includes('/retrieval/'))
+
+    for (const model of models) {
+      type Attempt = { protocol: RerankProtocol; payload: Record<string, unknown> }
+      const attempts: Attempt[] = []
+      if (dashscope) {
+        attempts.push({
+          protocol: 'dashscope',
+          payload: {
+            model,
+            input: { query, documents },
+            parameters: { return_documents: false },
+          },
+        })
+      } else if (nvidia) {
+        attempts.push({
+          protocol: 'nvidia',
+          payload: {
+            model,
+            query: { text: query },
+            passages: documents.map((text) => ({ text })),
+          },
+        })
+      } else {
+        attempts.push({
+          protocol: 'standard',
+          payload: { model, query, documents, top_n: topN },
+        })
+        attempts.push({
+          protocol: 'tei',
+          payload: { query, texts: documents, truncate: true },
+        })
+      }
+
+      for (let ai = 0; ai < attempts.length; ai++) {
+        const attempt = attempts[ai]
+        const controller = new AbortController()
+        let timedOut = false
+        const timer = setTimeout(() => {
+          timedOut = true
+          controller.abort()
+        }, timeoutMs)
+        if (typeof (timer as any).unref === 'function') (timer as any).unref()
+        let res: any
+        try {
+          const headers: Record<string, string> = { 'Content-Type': 'application/json' }
+          if (apiKey) headers.Authorization = `Bearer ${apiKey}`
+          res = await fetchImpl(endpointUrl, {
+            method: 'POST',
+            headers,
+            body: JSON.stringify(attempt.payload),
+            signal: controller.signal,
+          })
+        } catch {
+          // 网络错误 / 超时：顺序尝试下一个模型或提供商
+          void timedOut
+          break
+        } finally {
+          clearTimeout(timer)
+        }
+
+        const status = Number(res?.status) || (res?.ok === false ? 0 : 200)
+        const ok =
+          Boolean(res?.ok) || (Number.isFinite(status) && status >= 200 && status < 400)
+        if (!ok) {
+          // 仅协议不匹配类 4xx 在同 URL 尝试下一协议；429/5xx/鉴权错误直接切下一模型/提供商
+          if (canRetryRerankStatus(status) && ai < attempts.length - 1) continue
+          break
+        }
+
+        let payload: any
+        try {
+          if (typeof res.json === 'function') payload = await res.json()
+          else payload = JSON.parse(String(await res.text()))
+        } catch {
+          if (ai < attempts.length - 1) continue
+          break
+        }
+        const parsed = parseRerankPayload(attempt.protocol, payload, documents.length)
+        if (parsed && parsed.length > 0) return parsed
+        if (ai < attempts.length - 1) continue
+      }
+    }
+  }
+  return null
+}

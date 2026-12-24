@@ -14,6 +14,7 @@ function hmCellText(key,val){
   return String(val);
 }
 function hmCardHtml(card,idx){
+  if(card&&card.type==='memory_update_suggestion'&&typeof hmMemoryCardHtml==='function')return hmMemoryCardHtml(card,idx);
   var cols=card.columns||[];var rows=card.rows||[];
   var html='<div class="tv-card tv-chat-card" data-card-idx="'+idx+'">';
   html+='<div class="tv-row" style="display:flex;gap:8px;align-items:center"><b>'+esc(card.title||'查询结果')+'</b><span style="flex:1"></span>';
@@ -41,6 +42,12 @@ function hmWireCards(container,cards){
     var t=ev.target;
     var copyBtn=t&&t.closest?t.closest('[data-card-copy]'):null;
     var csvBtn=t&&t.closest?t.closest('[data-card-csv]'):null;
+    var memBtn=t&&t.closest?t.closest('[data-mem-confirm]'):null;
+    if(memBtn){
+      var cm=list[Number(memBtn.getAttribute('data-mem-confirm'))];
+      if(cm&&typeof hmConfirmMemoryCard==='function')hmConfirmMemoryCard(cm,memBtn);
+      return;
+    }
     if(copyBtn){
       var c1=list[Number(copyBtn.getAttribute('data-card-copy'))];
       if(!c1)return;
@@ -82,8 +89,8 @@ function hmWireCitations(container,citations){
 }
 function hmFeedbackHtml(messageId,rating){
   if(!messageId)return '';
-  return '<button type="button" class="tv-btn tv-btn-ghost'+(rating==='up'?' active':'')+'" data-fb="up" data-mid="'+esc(messageId)+'">👍 有用</button>'
-    +'<button type="button" class="tv-btn tv-btn-ghost'+(rating==='down'?' active':'')+'" data-fb="down" data-mid="'+esc(messageId)+'">👎 没帮助</button>';
+  return '<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm'+(rating==='up'?' active':'')+'" data-fb="up" data-mid="'+esc(messageId)+'">'+ico('check',13)+' 有用</button>'
+    +'<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm'+(rating==='down'?' active':'')+'" data-fb="down" data-mid="'+esc(messageId)+'">'+ico('alert',13)+' 没帮助</button>';
 }
 function hmWireFeedback(el){
   if(!el)return;
@@ -115,7 +122,7 @@ function hmUserMsgEl(text,fileName){
   var el=document.createElement('div');
   el.className='tv-msg tv-msg-user';
   var inner=esc(text||'');
-  if(fileName)inner+=(inner?'\n':'')+'📎 '+esc(fileName);
+  if(fileName)inner+=(inner?'\n':'')+'附件：'+esc(fileName);
   el.innerHTML='<div class="tv-msg-text" style="white-space:pre-wrap">'+inner+'</div>';
   return el;
 }
@@ -178,7 +185,7 @@ function hmSseHandleBlock(block,h){
   hmDispatchEvent(evName,data,h);
 }
 
-/* opts={sessionId, message, file}; h={status,draft,meta,delta,done,error} */
+/* opts={sessionId, message, file, chatMode, departmentId, useDeptMemory}; h={status,draft,meta,delta,done,error} */
 async function hmSendChat(opts,h){
   h=h||{};
   var headers={'Accept':'text/event-stream'};
@@ -187,11 +194,16 @@ async function hmSendChat(opts,h){
     var fd=new FormData();
     if(opts.sessionId)fd.append('sessionId',String(opts.sessionId));
     fd.append('message',opts.message||'请识别并解析该文件内容');
+    fd.append('chatMode',String(opts.chatMode||'strict_kb'));
+    fd.append('departmentId',opts.departmentId?String(opts.departmentId):'');
+    fd.append('useDeptMemory',opts.useDeptMemory?'1':'0');
     fd.append('file',opts.file,opts.file.name||'attachment');
     body=fd;
   }else{
-    var payload={message:opts.message||''};
+    var payload={message:opts.message||'',chatMode:String(opts.chatMode||'strict_kb')};
     if(opts.sessionId)payload.sessionId=opts.sessionId;
+    payload.departmentId=opts.departmentId?Number(opts.departmentId):null;
+    payload.useDeptMemory=Boolean(opts.useDeptMemory);
     headers['Content-Type']='application/json';
     body=JSON.stringify(payload);
   }

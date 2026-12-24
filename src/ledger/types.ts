@@ -265,6 +265,8 @@ export interface ChatSessionRow {
   title: string
   updated_at: number
   created_at: number
+  department_id?: number | null
+  chat_mode?: string
 }
 
 export interface ChatMessageRow {
@@ -320,6 +322,141 @@ export interface AppSettingsRow {
   webhook_type: WebhookType
   webhook_url_enc: string
   remind_hour: number
+  updated_at: number
+  model_config_v2_json?: string
+}
+
+// ==================== V1.1 新增：部门板块、部门记忆与扩展台账 ====================
+
+export interface DepartmentRow {
+  id: number
+  code: string
+  name: string
+  icon: string
+  description: string
+  enabled_plugins_json: string
+  nas_space_ids_json: string
+  memory_file_path: string
+  sort_order: number
+  enabled: number
+  updated_at: number
+}
+
+export interface UserDepartmentRow {
+  user_id: number
+  department_id: number
+  can_edit_memory: number
+}
+
+export type DepartmentMemorySource = 'manual' | 'chat_iteration' | 'rollback'
+
+export interface DepartmentMemoryHistoryRow {
+  id: number
+  department_id: number
+  content_md: string
+  change_summary: string
+  source: DepartmentMemorySource
+  edited_by: string
+  created_at: number
+}
+
+export interface BankTransactionRow {
+  id: number
+  tx_no: string | null
+  account_name: string
+  direction: 'in' | 'out'
+  amount: number
+  counterparty_name: string
+  tx_date: string
+  summary: string
+  reconcile_status: 'unmatched' | 'matched' | 'ignored'
+  reconcile_type: '' | 'contract_payment' | 'branch_fee' | 'other_expense'
+  linked_record_id: number | null
+  note: string
+  created_by: string
+  created_at: number
+}
+
+export interface BranchManagementFeeRow {
+  id: number
+  branch_name: string
+  period_label: string
+  contract_id: number | null
+  calc_rule: string
+  receivable_amount: number
+  received_amount: number
+  due_date: string
+  status: 'unpaid' | 'partial' | 'paid' | 'waived'
+  note: string
+  created_by: string
+  created_at: number
+}
+
+export interface CompanyCertRow {
+  id: number
+  cert_name: string
+  cert_category: string
+  cert_no: string
+  holder_entity: string
+  issue_date: string
+  expire_date: string
+  remind_days: number
+  status: 'active' | 'renewing' | 'expired' | 'archived'
+  source_ref: string
+  note: string
+  last_reminded_date: string
+  created_by: string
+  created_at: number
+}
+
+export interface RegisteredStaffRow {
+  id: number
+  person_name: string
+  id_card_masked: string
+  specialty: string
+  cert_no: string
+  reg_unit: string
+  social_security_status: string
+  contract_start: string
+  contract_end: string
+  continuing_edu_due: string
+  remind_days: number
+  status: 'active' | 'renewing' | 'inactive'
+  attachments_json: string
+  note: string
+  last_reminded_date: string
+  created_by: string
+  created_at: number
+}
+
+export interface EmployeeRow {
+  id: number
+  emp_name: string
+  department_code: string
+  job_title: string
+  phone: string
+  hire_date: string
+  probation_end: string
+  contract_start: string
+  contract_end: string
+  remind_days: number
+  status: 'active' | 'probation' | 'resigned'
+  attachments_json: string
+  note: string
+  last_reminded_date: string
+  created_by: string
+  created_at: number
+}
+
+export interface DocTemplateRow {
+  id: number
+  department_id: number | null
+  name: string
+  category: string
+  file_blob_path: string
+  variables_json: string
+  sample_values_json: string
+  created_by: string
   updated_at: number
 }
 

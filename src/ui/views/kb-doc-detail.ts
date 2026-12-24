@@ -63,7 +63,7 @@ function kbNasDetailHtml(d,spaceName){
   if(lan)html+='<div class="tv-muted" style="margin-top:6px;word-break:break-all">局域网路径：'+esc(lan)+'</div>';
   else html+='<div class="tv-muted" style="margin-top:6px">该空间还没有配置局域网路径前缀，复制前请先让管理员在空间设置里填写。</div>';
   html+='<div class="tv-muted" style="margin-top:10px">提取的 Markdown 原文</div>';
-  html+='<textarea class="tv-textarea" readonly rows="12" style="width:100%;margin-top:4px;background:#F8FAFC">'+esc(d.content_md||'')+'</textarea>';
+  html+='<textarea class="tv-textarea" readonly rows="18" style="width:100%;margin-top:4px;background:var(--surface-2);color:var(--text);min-height:320px;font-size:14px;line-height:1.7">'+esc(d.content_md||'')+'</textarea>';
   return html;
 }
 function kbPlainDetailHtml(d,spaceName){
@@ -73,7 +73,7 @@ function kbPlainDetailHtml(d,spaceName){
   html+='<div class="tv-row" style="display:flex;gap:12px;flex-wrap:wrap">';
   html+='<span class="tv-muted">分类：'+esc(d.category||'通用')+'</span>';
   html+='<span class="tv-muted">所属空间：'+esc(spaceName)+'</span></div>';
-  html+='<textarea class="tv-textarea" readonly rows="12" style="width:100%;margin-top:8px;background:#F8FAFC">'+esc(d.content_md||'')+'</textarea>';
+  html+='<textarea class="tv-textarea" readonly rows="18" style="width:100%;margin-top:8px;background:var(--surface-2);color:var(--text);min-height:360px;font-size:14px;line-height:1.7">'+esc(d.content_md||'')+'</textarea>';
   return html;
 }
 function kbDocEditHtml(d,spaces){
@@ -95,7 +95,7 @@ function kbDocEditHtml(d,spaces){
   html+='<label class="tv-row" style="display:flex;gap:6px;align-items:center"><span class="tv-muted" style="min-width:64px">所属空间</span>'
     +'<select class="tv-select" data-kd="space_id" style="flex:1;min-width:140px">'+kbSpaceOptionsHtml(d.space_id,spaces)+'</select></label>';
   html+='<label class="tv-row" style="display:flex;gap:6px;align-items:flex-start"><span class="tv-muted" style="min-width:64px">正文</span>'
-    +'<textarea class="tv-textarea" data-kd="content_md" rows="12" style="flex:1;width:100%;min-width:140px">'+esc(d.content_md||'')+'</textarea></label>';
+    +'<textarea class="tv-textarea" data-kd="content_md" rows="16" style="flex:1;width:100%;min-width:140px;min-height:280px;background:var(--surface-2);color:var(--text)">'+esc(d.content_md||'')+'</textarea></label>';
   html+='</div>';
   html+='<div class="tv-row" style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px">';
   html+='<button type="button" class="tv-btn tv-btn-primary" data-kd-save="'+esc(d.id)+'">保存修改</button>';
@@ -131,6 +131,7 @@ function kbResetDetail(){
   if(box)box.innerHTML='<p class="tv-muted">点击左侧文档查看正文；网页手写文档可直接在这里修改，来自 NAS 挂载的资料只能只读查看。</p>';
   var chunkBox=$('#kbChunkBox');
   if(chunkBox)chunkBox.innerHTML='<p class="tv-muted">点击左侧文档查看切片。</p>';
+  kbState.chunks=[];kbState.chunkEditing=null;
 }
 function kbDocSave(btn){
   var box=$('#kbDocDetail');if(!box)return;
@@ -175,26 +176,85 @@ function kbDocDetailClick(ev){
   var copyBtn=t&&t.closest?t.closest('[data-kd-copy]'):null;
   if(copyBtn){kbCopyLanPath();return}
 }
+function kbChunkEditing(cid){
+  return Boolean(kbState.chunkEditing&&Number(kbState.chunkEditing.id)===Number(cid));
+}
 function kbChunkHtml(c){
-  var html='<div class="tv-card" style="padding:8px">';
-  html+='<div class="tv-muted">第 '+esc(String(c.chunk_index!=null?c.chunk_index:c.id))+' 块'
-   +(c.heading_path?(' · '+esc(c.heading_path)):'')+(c.page_hint?(' · '+esc(c.page_hint)):'')+'</div>';
-  html+='<div style="white-space:pre-wrap;margin-top:4px">'+esc(c.content||'')+'</div>';
-  if(c.context_text&&c.context_text!==c.content){
-    html+='<div class="tv-muted" style="white-space:pre-wrap;margin-top:4px">检索时会带上的上下文：'+esc(c.context_text)+'</div>';
+  var cid=Number(c.id);
+  var editing=kbChunkEditing(cid);
+  var html='<div class="tv-card" data-kbc-card="'+esc(cid)+'" style="padding:8px;background:var(--surface-2);border-color:var(--border)">';
+  html+='<div class="tv-row" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">'
+    +'<div class="tv-muted">第 '+esc(String(c.chunk_index!=null?c.chunk_index:c.id))+' 块'
+    +(c.heading_path?(' · '+esc(c.heading_path)):'')+(c.page_hint?(' · '+esc(c.page_hint)):'')+'</div>'
+    +'<span style="flex:1"></span>';
+  if(can('can_manage_kb')&&!editing)html+='<button type="button" class="tv-btn tv-btn-ghost" data-kbc-edit="'+esc(cid)+'">微调本块</button>';
+  html+='</div>';
+  if(editing){
+    var ed=kbState.chunkEditing||{};
+    html+='<label class="tv-model-row" style="margin-top:6px"><span class="tv-muted">切片正文</span>'
+      +'<textarea class="tv-textarea" data-kbc-field="content" rows="6" style="width:100%;background:var(--surface-2);color:var(--text)">'+esc(ed.content||'')+'</textarea></label>'
+      +'<div class="tv-grid" style="display:grid;gap:8px;grid-template-columns:repeat(auto-fit,minmax(180px,1fr))">'
+      +'<label class="tv-model-row"><span class="tv-muted">标题路径（可选）</span><input class="tv-input" data-kbc-field="heading_path" value="'+esc(ed.heading_path||'')+'"></label>'
+      +'<label class="tv-model-row"><span class="tv-muted">页码提示（可选）</span><input class="tv-input" data-kbc-field="page_hint" value="'+esc(ed.page_hint||'')+'"></label></div>'
+      +'<div class="tv-row" style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px">'
+      +'<button type="button" class="tv-btn tv-btn-primary" data-kbc-save="'+esc(cid)+'">保存修改</button>'
+      +'<button type="button" class="tv-btn tv-btn-ghost" data-kbc-cancel="1">取消</button></div>';
+  }else{
+    html+='<div style="white-space:pre-wrap;margin-top:4px;color:var(--text)">'+esc(c.content||'')+'</div>';
+    if(c.context_text&&c.context_text!==c.content){
+      html+='<div class="tv-muted" style="white-space:pre-wrap;margin-top:4px">检索时会带上的上下文：'+esc(c.context_text)+'</div>';
+    }
   }
   return html+'</div>';
 }
+function kbRenderChunks(){
+  var box=$('#kbChunkBox');if(!box)return;
+  var chunks=kbState.chunks||[];
+  if(!chunks.length){box.innerHTML='<p class="tv-muted">这份文档还没有切片，保存正文后会自动整理出知识点。</p>';return}
+  box.innerHTML='<p class="tv-muted">共 '+chunks.length+' 块，每块是一个可被智能检索命中的知识点（长表格每一块都会带上表头行）。</p>'
+    +chunks.map(kbChunkHtml).join('');
+}
+async function kbChunkSave(btn){
+  var cid=Number(btn.getAttribute('data-kbc-save'));
+  if(!cid||!kbChunkEditing(cid))return;
+  var card=btn.closest('[data-kbc-card]');
+  var val=function(name){var el=card?card.querySelector('[data-kbc-field="'+name+'"]'):null;return el?String(el.value||''):''};
+  var content=val('content');
+  if(!content.trim()){TV.toast('切片正文不能为空','warn');return}
+  var payload={content:content,heading_path:val('heading_path').trim(),page_hint:val('page_hint').trim()};
+  btn.disabled=true;btn.textContent='正在保存…';
+  try{
+    await TV.api('PUT','/api/kb/chunks/'+cid,payload);
+    kbState.chunkEditing=null;
+    TV.toast('切片已保存','ok');
+    await kbLoadChunks(kbState.activeId);
+  }catch(e){btn.disabled=false;btn.textContent='保存修改';TV.toast('切片保存失败：'+(e.message||'请稍后重试'),'err')}
+}
+function kbChunkClick(ev){
+  var t=ev.target;if(!t||!t.closest)return;
+  var editBtn=t.closest('[data-kbc-edit]');
+  if(editBtn){
+    var cid=Number(editBtn.getAttribute('data-kbc-edit'));
+    var row=(kbState.chunks||[]).filter(function(c){return Number(c.id)===cid})[0];
+    if(!row)return;
+    kbState.chunkEditing={id:cid,docId:Number(kbState.activeId),content:row.content||'',heading_path:row.heading_path||'',page_hint:row.page_hint||''};
+    kbRenderChunks();return;
+  }
+  if(t.closest('[data-kbc-cancel]')){kbState.chunkEditing=null;kbRenderChunks();return}
+  var saveBtn=t.closest('[data-kbc-save]');
+  if(saveBtn)kbChunkSave(saveBtn);
+}
 async function kbLoadChunks(id){
   var box=$('#kbChunkBox');if(!box)return;
+  box.onclick=function(ev){kbChunkClick(ev)};
   box.innerHTML='<p class="tv-muted">正在加载切片…</p>';
   try{
     var res=await TV.api('GET','/api/kb/docs/'+id+'/chunks');
     if(Number(kbState.activeId)!==Number(id))return;
     var chunks=Array.isArray(res)?res:((res&&(res.chunks||res.items))||[]);
-    if(!chunks.length){box.innerHTML='<p class="tv-muted">这份文档还没有切片，保存正文后会自动整理出知识点。</p>';return}
-    box.innerHTML='<p class="tv-muted">共 '+chunks.length+' 块，每块是一个可被智能检索命中的知识点（长表格每一块都会带上表头行）。</p>'
-      +chunks.map(kbChunkHtml).join('');
+    kbState.chunks=chunks;
+    if(kbState.chunkEditing&&Number(kbState.chunkEditing.docId)!==Number(id))kbState.chunkEditing=null;
+    kbRenderChunks();
   }catch(e){box.innerHTML='<p class="tv-error">切片加载失败：'+esc(e.message||'')+'</p>'}
 }
 `

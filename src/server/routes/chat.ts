@@ -1,4 +1,4 @@
-import { handleChatSend } from '../../ai/chat-router.js'
+import { handleChatSend, type ChatMode } from '../../ai/chat-router.js'
 import type { SessionUserRow } from '../../auth/session.js'
 import type { ChatMessageRow, ChatSessionRow } from '../../ledger/types.js'
 import type { ApiContext, AppContext, Router } from '../http.js'
@@ -35,6 +35,30 @@ interface SendInput {
   sessionId?: number
   message: string
   file?: { buffer: Buffer; filename: string; mimeType: string } | null
+  chatMode: ChatMode
+  departmentId: number | null
+  useDeptMemory: boolean
+}
+
+function parseChatMode(ctx: ApiContext, raw: unknown): ChatMode {
+  const v = String(raw ?? '').trim().toLowerCase()
+  if (!v) return 'strict_kb'
+  if (v === 'strict_kb' || v === 'general_office' || v === 'auto') return v
+  throw ctx.fail(400, '无效的对话模式（仅支持 strict_kb / general_office / auto）')
+}
+
+function parseDepartmentId(ctx: ApiContext, raw: unknown): number | null {
+  if (raw === undefined || raw === null || raw === '') return null
+  const n = Number(raw)
+  if (!Number.isInteger(n) || n <= 0) throw ctx.fail(400, '无效的部门编号')
+  return n
+}
+
+function parseUseDeptMemory(raw: unknown): boolean {
+  if (raw === undefined || raw === null || raw === '') return true
+  if (typeof raw === 'boolean') return raw
+  const s = String(raw).trim().toLowerCase()
+  return !(s === '0' || s === 'false' || s === 'no' || s === 'off')
 }
 
 async function parseSendInput(ctx: ApiContext): Promise<SendInput> {
@@ -60,7 +84,10 @@ async function parseSendInput(ctx: ApiContext): Promise<SendInput> {
       ? { buffer: fileEntry.buffer, filename: fileEntry.filename, mimeType: fileEntry.mimeType }
       : null
     if (!message && !file) throw ctx.fail(400, '请输入消息内容或上传文件')
-    return { sessionId, message: message || '请识别并解析该文件内容', file }
+    const chatMode = parseChatMode(ctx, fields.chatMode ?? fields.chat_mode)
+    const departmentId = parseDepartmentId(ctx, fields.departmentId ?? fields.department_id)
+    const useDeptMemory = parseUseDeptMemory(fields.useDeptMemory ?? fields.use_dept_memory)
+    return { sessionId, message: message || '请识别并解析该文件内容', file, chatMode, departmentId, useDeptMemory }
   }
 
   const body = await ctx.readJson()
@@ -73,7 +100,10 @@ async function parseSendInput(ctx: ApiContext): Promise<SendInput> {
     sessionId = n
   }
   if (!message) throw ctx.fail(400, '请输入消息内容')
-  return { sessionId, message, file: null }
+  const chatMode = parseChatMode(ctx, body?.chatMode ?? body?.chat_mode)
+  const departmentId = parseDepartmentId(ctx, body?.departmentId ?? body?.department_id)
+  const useDeptMemory = parseUseDeptMemory(body?.useDeptMemory ?? body?.use_dept_memory)
+  return { sessionId, message, file: null, chatMode, departmentId, useDeptMemory }
 }
 
 function writeSseEvent(ctx: ApiContext, event: string, data: unknown): boolean {
@@ -172,11 +202,28 @@ export function registerChatRoutes(router: Router, _appCtx: AppContext): void {
       fileBuffer: input.file?.buffer,
       filename: input.file?.filename,
       mimeType: input.file?.mimeType,
+      chatMode: input.chatMode,
+      departmentId: input.departmentId,
+      useDeptMemory: input.useDeptMemory,
+    }
+
+    // 会话记下本轮所选模式与部门，便于下次继续同一工作台
+    const persistSessionMeta = (sessionId: unknown): void => {
+      const id = Number(sessionId)
+      if (!Number.isInteger(id) || id <= 0) return
+      try {
+        ctx.db
+          .prepare(`UPDATE chat_sessions SET department_id = ?, chat_mode = ? WHERE id = ?`)
+          .run(input.departmentId, input.chatMode, id)
+      } catch {
+        /* 旧库缺列时忽略（不影响对话） */
+      }
     }
 
     if (!wantSse) {
       try {
         const result: any = await handleChatSend(sendArgs as any)
+        persistSessionMeta(result?.sessionId ?? result?.session_id ?? input.sessionId)
         ctx.ok(result)
       } catch (err: any) {
         const status = typeof err?.status === 'number' ? err.status : 400
@@ -214,6 +261,7 @@ export function registerChatRoutes(router: Router, _appCtx: AppContext): void {
 
     try {
       const result: any = await handleChatSend(sendArgs as any)
+      persistSessionMeta(result?.sessionId ?? result?.session_id ?? input.sessionId)
       // 兼容：若实现只返回 events 而未回调 onEvent，则补发事件
       if (eventCount === 0 && result && Array.isArray(result.events)) {
         for (const raw of result.events) {

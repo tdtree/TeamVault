@@ -19,10 +19,10 @@ var KEY_INV_UNPAID='invoiced'+'_unpaid';
 var ctState={rows:[],details:{},expanded:{},overdue:{},msEdit:0};
 
 var CT_HTML='<div class="tv-grid" style="display:grid;gap:10px;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));margin-bottom:10px">'
- +'<div class="tv-card"><div class="tv-muted">合同总额</div><b id="ctMTotal" style="font-size:20px">¥0.00</b></div>'
- +'<div class="tv-card"><div class="tv-muted">累计已回款</div><b id="ctMPaid" style="font-size:20px;color:#16A34A">¥0.00</b></div>'
- +'<div class="tv-card"><div class="tv-muted">待收尾款</div><b id="ctMUnpaid" style="font-size:20px;color:#D97706">¥0.00</b></div>'
- +'<div class="tv-card"><div class="tv-muted">已开票未回款</div><b id="ctMInvUnpaid" style="font-size:20px;color:#DC2626">¥0.00</b></div>'
+ +'<div class="tv-card"><div class="tv-muted">合同总额</div><b class="num" id="ctMTotal" style="font-size:20px">¥0.00</b></div>'
+ +'<div class="tv-card"><div class="tv-muted">累计已回款</div><b class="num" id="ctMPaid" style="font-size:20px;color:var(--green)">¥0.00</b></div>'
+ +'<div class="tv-card"><div class="tv-muted">待收尾款</div><b class="num" id="ctMUnpaid" style="font-size:20px;color:var(--amber)">¥0.00</b></div>'
+ +'<div class="tv-card"><div class="tv-muted">已开票未回款</div><b class="num" id="ctMInvUnpaid" style="font-size:20px;color:var(--red)">¥0.00</b></div>'
  +'</div>'
  +'<div class="tv-card" style="margin-bottom:10px"><div class="tv-row" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">'
  +'<input class="tv-input" id="ctSearch" placeholder="搜索合同编号、客户、项目…" style="flex:1;min-width:160px">'
@@ -34,7 +34,7 @@ var CT_HTML='<div class="tv-grid" style="display:grid;gap:10px;grid-template-col
  +'<a class="tv-btn tv-btn-ghost" href="/api/contracts/export.csv" download>导出对账 CSV</a>'
  +'</div></div>'
  +'<div class="tv-card" id="ctDropZone" style="margin-bottom:10px;border:1px dashed #93C5FD;text-align:center;padding:14px">'
- +'<span>📥 把多份电子发票拖到这里（或 <button type="button" class="tv-btn tv-btn-ghost" id="ctPickBtn">选择文件</button>），自动识别并生成待确认草稿，不会直接入账</span>'
+ +'<span>'+((TV.icon&&TV.icon('upload',15))||'')+' 把多份电子发票拖到这里（或 <button type="button" class="tv-btn tv-btn-ghost" id="ctPickBtn">选择文件</button>），自动识别并生成待确认草稿，不会直接入账</span>'
  +'<input type="file" id="ctFile" multiple hidden accept="image/*,.pdf,.txt,.csv,.xlsx,.xls"></div>'
  +'<div class="tv-card" style="overflow-x:auto"><table class="tv-table" id="ctTable"><thead><tr>'
  +'<th>合同编号</th><th>客户</th><th>项目</th><th>签约主体</th><th>合同总额</th><th>已开票</th><th>已回款</th><th>未收尾款</th><th>进度</th><th>操作</th>'

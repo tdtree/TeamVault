@@ -28,11 +28,15 @@ import {
 import { resolveBlobPath } from '../perf/stream-blob.js'
 import { extractEntryToBuffer } from '../ingest-fs/archive.js'
 import { registerAuthRoutes } from './routes/auth.js'
+import { registerCertsRoutes } from './routes/certs.js'
 import { registerChatRoutes } from './routes/chat.js'
+import { registerDepartmentsRoutes } from './routes/departments.js'
 import { registerDraftsRoutes } from './routes/drafts.js'
+import { registerFinanceExtRoutes } from './routes/finance-ext.js'
 import { registerLedgerRoutes } from './routes/ledger.js'
 import { registerSpacesRoutes } from './routes/spaces.js'
 import { registerSystemRoutes } from './routes/system.js'
+import { registerTemplatesRoutes } from './routes/templates.js'
 
 export interface AppContext {
   db: Database.Database
@@ -462,9 +466,13 @@ export function createApp(ctx: AppContext): { server: Server; handler: (req: Inc
     c.ok({ status: 'ok', name: 'TeamVault', time: c.nowMs() })
   }, { public: true })
   registerAuthRoutes(router, appCtx)
+  registerDepartmentsRoutes(router, appCtx)
   registerChatRoutes(router, appCtx)
   registerDraftsRoutes(router, appCtx)
   registerLedgerRoutes(router, appCtx)
+  registerFinanceExtRoutes(router, appCtx)
+  registerCertsRoutes(router, appCtx)
+  registerTemplatesRoutes(router, appCtx)
   registerSpacesRoutes(router, appCtx)
   registerSystemRoutes(router, appCtx)
   router.add('GET', '/api/files/preview', handleFilePreview)

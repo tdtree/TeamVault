@@ -1,6 +1,7 @@
 import { join, resolve } from 'node:path'
 import { loadOrCreateSecretKey, decryptSecret } from '../auth/crypto.js'
 import { writeAuditLog, type Db } from '../ledger/db.js'
+import { listAllExpirations, type FiveCategoryAlerts } from '../ledger/certs-staff.js'
 import type { WebhookType } from '../ledger/types.js'
 
 // ==================== 本地日期工具（纯 YYYY-MM-DD，无 UTC 偏移） ====================
@@ -49,6 +50,7 @@ export interface ReminderData {
   milestones: any[]
   overdueInvoices: any[]
   totalAlerts: number
+  fiveCategories?: FiveCategoryAlerts
 }
 
 export function buildReminderData(db: Db, today?: string): ReminderData {
@@ -115,13 +117,25 @@ export function buildReminderData(db: Db, today?: string): ReminderData {
     ar_aging_alert_days: alertDays,
   }))
 
+  const fiveCategories = listAllExpirations(db, day)
+  const newTableAlerts =
+    fiveCategories.categories.registeredStaff.length +
+    fiveCategories.categories.companyCerts.length +
+    fiveCategories.categories.employees.length
   const totalAlerts =
     overdue.length +
     within7.length +
     within30.length +
     milestones.length +
-    overdueInvoices.length
-  return { expirations: { overdue, within7, within30 }, milestones, overdueInvoices, totalAlerts }
+    overdueInvoices.length +
+    newTableAlerts
+  return {
+    expirations: { overdue, within7, within30 },
+    milestones,
+    overdueInvoices,
+    totalAlerts,
+    fiveCategories,
+  }
 }
 
 // ==================== 文案拼装 ====================
@@ -204,6 +218,43 @@ export function buildReminderText(data: ReminderData): ReminderContent {
     appendCapped(lines, data.overdueInvoices, (r) => {
       const entity = r.signing_entity ? `，签约主体 ${r.signing_entity}` : ''
       return `- ${contractLabel(r)}：已开票未回款 ${money(r.invoiced_unpaid)}，最早开票已 ${r.oldest_invoice_days} 天${entity}`
+    })
+  }
+
+  const fc = data.fiveCategories?.categories
+  if (fc && fc.registeredStaff.length > 0) {
+    lines.push(`## 注册人员到期预警（${fc.registeredStaff.length}）`)
+    appendCapped(lines, fc.registeredStaff, (r) => {
+      const dueLabel = r.due_field === 'continuing_edu_due' ? '继续教育到期' : '合同到期'
+      const timing =
+        Number(r.overdue_days ?? 0) > 0
+          ? `已过期 ${r.overdue_days} 天`
+          : `剩余 ${Math.max(0, Number(r.days_left ?? 0))} 天`
+      const specialty = r.specialty ? `（${r.specialty}）` : ''
+      return `- ${r.person_name}${specialty}${dueLabel}日 ${r.due_date}，${timing}`
+    })
+  }
+  if (fc && fc.companyCerts.length > 0) {
+    lines.push(`## 企业证照到期预警（${fc.companyCerts.length}）`)
+    appendCapped(lines, fc.companyCerts, (r) => {
+      const timing =
+        Number(r.overdue_days ?? 0) > 0
+          ? `已过期 ${r.overdue_days} 天`
+          : `剩余 ${Math.max(0, Number(r.days_left ?? 0))} 天`
+      const category = r.cert_category ? `（${r.cert_category}）` : ''
+      return `- ${r.cert_name}${category}到期日 ${r.expire_date}，${timing}`
+    })
+  }
+  if (fc && fc.employees.length > 0) {
+    lines.push(`## 员工合同/试用期预警（${fc.employees.length}）`)
+    appendCapped(lines, fc.employees, (r) => {
+      const dueLabel = r.due_field === 'probation_end' ? '试用期结束' : '劳动合同到期'
+      const timing =
+        Number(r.overdue_days ?? 0) > 0
+          ? `已过期 ${r.overdue_days} 天`
+          : `剩余 ${Math.max(0, Number(r.days_left ?? 0))} 天`
+      const title = r.job_title || r.department_code || ''
+      return `- ${r.emp_name}${title ? `（${title}）` : ''}${dueLabel}日 ${r.due_date}，${timing}`
     })
   }
 
@@ -365,12 +416,27 @@ export async function sendReminderWebhook(
     ),
   ]
   const msIds = [...new Set(data.milestones.map((r) => Number(r.id)))]
+  const staffIds = [
+    ...new Set((data.fiveCategories?.categories.registeredStaff ?? []).map((r) => Number(r.id))),
+  ]
+  const certIds = [
+    ...new Set((data.fiveCategories?.categories.companyCerts ?? []).map((r) => Number(r.id))),
+  ]
+  const empIds = [
+    ...new Set((data.fiveCategories?.categories.employees ?? []).map((r) => Number(r.id))),
+  ]
   const nowMs = Date.now()
   const updExp = db.prepare(`UPDATE expirations SET last_reminded_date = ? WHERE id = ?`)
   const updMs = db.prepare(`UPDATE contract_milestones SET last_reminded_date = ? WHERE id = ?`)
+  const updStaff = db.prepare(`UPDATE registered_staff SET last_reminded_date = ? WHERE id = ?`)
+  const updCert = db.prepare(`UPDATE company_certs SET last_reminded_date = ? WHERE id = ?`)
+  const updEmp = db.prepare(`UPDATE employees SET last_reminded_date = ? WHERE id = ?`)
   const commit = db.transaction(() => {
     for (const id of expIds) updExp.run(today, id)
     for (const id of msIds) updMs.run(today, id)
+    for (const id of staffIds) updStaff.run(today, id)
+    for (const id of certIds) updCert.run(today, id)
+    for (const id of empIds) updEmp.run(today, id)
     writeAuditLog(
       db,
       {
@@ -378,12 +444,15 @@ export async function sendReminderWebhook(
         action: 'reminder_sent',
         target_type: 'reminder',
         target_id: today,
-        summary: `每日 Webhook 预警已推送（${today}）：共 ${data.totalAlerts} 项（到期/资质 ${expIds.length}，逾期/临期节点 ${msIds.length}，超期未回款合同 ${data.overdueInvoices.length}）`,
+        summary: `每日 Webhook 预警已推送（${today}）：共 ${data.totalAlerts} 项（到期/资质 ${expIds.length}，逾期/临期节点 ${msIds.length}，超期未回款合同 ${data.overdueInvoices.length}${staffIds.length + certIds.length + empIds.length > 0 ? `，注册人员/证照/员工 ${staffIds.length + certIds.length + empIds.length}` : ''}）`,
         snapshot: {
           date: today,
           expirations: expIds.length,
           milestones: msIds.length,
           overdueInvoices: data.overdueInvoices.length,
+          registeredStaff: staffIds.length,
+          companyCerts: certIds.length,
+          employees: empIds.length,
           webhook_type: type,
         },
       },

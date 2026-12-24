@@ -1,7 +1,12 @@
 // 知识库向量索引重建：使用当前向量模型端点重算全部 kb_chunks 的归一化向量
 import { performance } from 'node:perf_hooks'
 import type Database from 'better-sqlite3'
-import { buildModelUrl, loadModelConfigs } from '../ai/llm-client.js'
+import {
+  buildModelUrl,
+  createLlmClient,
+  loadModelConfigs,
+} from '../ai/llm-client.js'
+import { loadModelConfigV2, type RuntimeProviderEntry } from '../ai/model-config.js'
 import { loadOrCreateSecretKey } from '../auth/crypto.js'
 import { clearHybridVectorCache } from './hybrid-search.js'
 import { float32ToBase64, toFloat32Normalized } from './vector.js'
@@ -72,8 +77,42 @@ export async function reindexKnowledgeBase(
     }
   }
 
+  let v2EmbedProviders: RuntimeProviderEntry[] = []
+  let v2Client: ReturnType<typeof createLlmClient> | null = null
+  let v2EmbedModel = ''
+  const row = db.prepare(`SELECT model_config_v2_json FROM app_settings WHERE id = 1`).get() as
+    | { model_config_v2_json?: string | null }
+    | undefined
+  if (String(row?.model_config_v2_json ?? '').trim()) {
+    try {
+      const v2 = loadModelConfigV2(db, secretKey)
+      v2EmbedProviders = (v2.embed ?? []).filter(
+        (p) => p && p.enabled !== false && String(p.endpointUrl ?? '').trim(),
+      )
+      if (v2EmbedProviders.length > 0) {
+        v2EmbedModel = String(v2EmbedProviders[0].model ?? '').trim()
+        v2Client = createLlmClient(
+          {
+            baseUrl: '',
+            apiKey: '',
+            chatModel: '',
+            visionModel: '',
+            embedModel: v2EmbedModel,
+            modelConfigV2: v2,
+          },
+          { fetchImpl, secretKey, modelConfigV2: v2 },
+        )
+      }
+    } catch {
+      v2Client = null
+      v2EmbedProviders = []
+    }
+  }
+
   const { embed } = loadModelConfigs(db, secretKey)
-  if (!embed.baseUrl || !embed.apiKey) {
+  if (v2Client && v2EmbedModel) {
+    // V2 配置：严格请求 provider.endpointUrl 并支持多提供商 / fallbackModels 顺序回退
+  } else if (!embed.baseUrl || !embed.apiKey) {
     throw new Error('向量模型未配置：请先在设置页填写接口地址与 API Key')
   }
 
@@ -147,30 +186,39 @@ export async function reindexKnowledgeBase(
       return ''
     }
 
-    let res: any = await postEmbed({ model: embed.model, input: texts })
-    if (!isOkRes(res)) {
-      const snippet = await snippetOf(res)
-      // NVIDIA 等非对称向量模型要求 input_type：仅针对该错误自动重试一次
-      if (/input_type|asymmetric/i.test(snippet)) {
-        res = await postEmbed({ model: embed.model, input: texts, input_type: 'passage' })
+    let vectors: number[][]
+    if (v2Client) {
+      try {
+        vectors = await v2Client.embed(texts, { inputType: 'passage' })
+      } catch (err: any) {
+        throw new Error(`向量模型请求失败：${String(err?.message ?? err)}`)
       }
-    }
-    if (!isOkRes(res)) {
-      const statusNum = Number(res?.status)
-      const statusLabel = Number.isFinite(statusNum) && statusNum > 0 ? `（HTTP ${statusNum}）` : ''
-      const snippet = await snippetOf(res).catch(() => '')
-      throw new Error(
-        `向量模型请求失败${statusLabel}${snippet ? `：${snippet.slice(0, 160)}` : ''}`,
-      )
-    }
+    } else {
+      let res: any = await postEmbed({ model: embed.model, input: texts })
+      if (!isOkRes(res)) {
+        const snippet = await snippetOf(res)
+        // NVIDIA 等非对称向量模型要求 input_type：仅针对该错误自动重试一次
+        if (/input_type|asymmetric/i.test(snippet)) {
+          res = await postEmbed({ model: embed.model, input: texts, input_type: 'passage' })
+        }
+      }
+      if (!isOkRes(res)) {
+        const statusNum = Number(res?.status)
+        const statusLabel = Number.isFinite(statusNum) && statusNum > 0 ? `（HTTP ${statusNum}）` : ''
+        const snippet = await snippetOf(res).catch(() => '')
+        throw new Error(
+          `向量模型请求失败${statusLabel}${snippet ? `：${snippet.slice(0, 160)}` : ''}`,
+        )
+      }
 
-    let payload: any
-    try {
-      payload = await readJsonPayload(res)
-    } catch {
-      throw new Error('向量模型响应解析失败')
+      let payload: any
+      try {
+        payload = await readJsonPayload(res)
+      } catch {
+        throw new Error('向量模型响应解析失败')
+      }
+      vectors = resolveEmbeddingPayload(payload, texts.length)
     }
-    const vectors = resolveEmbeddingPayload(payload, texts.length)
     const normalizedVectors = vectors.map((vec) => toFloat32Normalized(vec))
     if (batches === 0) dimension = normalizedVectors[0]?.length ?? 0
 
@@ -192,10 +240,11 @@ export async function reindexKnowledgeBase(
   }
 
   // 旧缓存向量来自旧模型：清空 chunks_json 防止新模型复用旧向量，保留 parsed_md 免重新解析
-  db.prepare(`UPDATE parse_cache SET embed_model = ?, chunks_json = '[]'`).run(embed.model)
+  const effectiveModel = v2Client ? v2EmbedModel : embed.model
+  db.prepare(`UPDATE parse_cache SET embed_model = ?, chunks_json = '[]'`).run(effectiveModel)
   clearHybridVectorCache()
 
   const diff = performance.now() - started
   const ms = Number.isFinite(diff) && diff >= 0 ? Math.round(diff * 1000) / 1000 : 0
-  return { totalChunks, updatedChunks, batches, dimension, model: embed.model, ms }
+  return { totalChunks, updatedChunks, batches, dimension, model: effectiveModel, ms }
 }

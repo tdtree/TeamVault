@@ -917,6 +917,23 @@ describe('model-diagnostics · parseJsonLoose 与对话路由 maxTokens/首事�
     const adminRow = w.db
       .prepare(`SELECT * FROM users WHERE username = ?`)
       .get('admin') as any
+    const pubSpace = getManualPublicSpace(w.db)
+    insertDocumentWithChunks(w.db, {
+      space_id: pubSpace.id,
+      title: '差旅报销制度',
+      content_md: '差旅报销按住宿费与交通费实报实销。',
+      content_hash: 'hash-diag-travel-001',
+      created_by: 'admin',
+      chunks: [
+        {
+          chunk_index: 0,
+          heading_path: '差旅报销',
+          page_hint: '第1页',
+          content: '差旅报销按住宿费与交通费实报实销。',
+          context_text: '差旅报销按住宿费与交通费实报实销。',
+        },
+      ],
+    })
     const emitted: any[] = []
     const observedOpts: any[] = []
     let emittedAtCall = -1

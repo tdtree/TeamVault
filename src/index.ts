@@ -6,6 +6,7 @@ import type { Server } from 'node:http'
 import { createNasLedgerCallback } from './ai/ingest.js'
 import { loadOrCreateSecretKey } from './auth/crypto.js'
 import { hashPassword } from './auth/password.js'
+import { ensureDefaultDepartmentMemories } from './departments/service.js'
 import { startScanLoop } from './ingest-fs/scanner.js'
 import { ensureInitialAdmin, openDatabase } from './ledger/db.js'
 import { startBackupLoop } from './ops/backup.js'
@@ -29,6 +30,7 @@ export async function start(): Promise<RunningApp> {
 
   const dbPath = join(dataDir, 'teamvault.sqlite')
   const db = openDatabase(dbPath)
+  ensureDefaultDepartmentMemories(db, dataDir)
   const secretKey = loadOrCreateSecretKey(dataDir)
   const initUser = (process.env.INIT_ADMIN_USER || 'admin').trim() || 'admin'
   const initPass = process.env.INIT_ADMIN_PASS || 'admin123'

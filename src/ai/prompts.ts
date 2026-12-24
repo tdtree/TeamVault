@@ -93,6 +93,12 @@ JSON 结构固定为：{"intent":"query|ingest|smalltalk|reject","tool":"白名�
 5. list_expirations：查询到期台账。args: {"withinDays"?:剩余天数,"category"?:类别}
 6. search_kb：检索企业知识库文档。args: {"query":检索关键词}
 7. list_overdue_receivables：查询逾期未收款节点与超期未回款合同。args: {}
+8. search_bank_flows：查询银行流水（收支/对账状态）。args: {"search"?:对方户名/摘要/账号关键词,"direction"?:"in"|"out","reconcileStatus"?:"unmatched"|"matched"|"ignored","dateFrom"?:"YYYY-MM-DD","dateTo"?:"YYYY-MM-DD","limit"?:数字}
+9. search_branch_fees：查询分公司管理费应收与回款。args: {"search"?:分公司名,"periodLabel"?:期间,"status"?:"unpaid"|"partial"|"paid"|"waived","limit"?:数字}
+10. search_company_certs：查询公司资质证书与到期情况。args: {"search"?:证书名称/编号/持有人,"category"?:类别,"status"?:"active"|"renewing"|"expired"|"archived","withinDays"?:剩余天数,"limit"?:数字}
+11. search_registered_staff：查询注册人员（仅返回脱敏身份证号）。args: {"search"?:姓名/专业/证书号/注册单位,"specialty"?:专业,"status"?:"active"|"renewing"|"inactive","limit"?:数字}
+12. search_employees：查询员工花名册（入职/试用期/合同到期）。args: {"search"?:姓名/岗位/部门代码,"departmentCode"?:部门代码,"status"?:"active"|"probation"|"resigned","limit"?:数字}
+13. list_all_expirations：一次汇总全部到期与逾期事项（注册人员、公司资质、员工合同、逾期收款节点、超期未回款合同、到期台账）。args: {"withinDays"?:剩余天数,"limit"?:数字}
 
 规则：金额只能来自工具结果；不要编造参数；不需要参数时 args 用 {}。`
 
@@ -129,7 +135,130 @@ export function buildRouterMessages(input: RouterPromptInput): PromptMessage[] {
   return messages
 }
 
-// ==================== 4) 带 [n] 引用的防幻觉总结 ====================
+// ==================== 4) 通用办公模式（不检索知识库，不做拒答拦截） ====================
+
+export const MEMORY_MAX_CHARS = 3000
+
+export const GENERAL_OFFICE_SYSTEM = `你是一位干净、务实的企业办公助手，直接帮用户完成日常办公任务：起草与润色文书、总结要点、翻译、改写、结构化整理、格式转换建议等。
+要求：
+1. 直接给出可用的成品或步骤，不要反问式敷衍，也不要声称“知识库没有资料”。
+2. 用户没有提供的金额、日期、编号、人名不要凭空编造，需要时用【待补充】占位并提示确认。
+3. 输出条理清楚、语言简洁，默认使用中文（用户要求其他语言时按用户要求）。
+4. 若系统提到“部门记忆”，那是部门内部约定，请在不违背用户本次要求的前提下参考。`
+
+export interface GeneralOfficePromptInput {
+  question: string
+  history?: RouterHistoryItem[]
+  today?: string
+  memoryMd?: string
+  departmentName?: string
+}
+
+export function buildGeneralOfficeMessages(input: GeneralOfficePromptInput): PromptMessage[] {
+  const today = resolveToday(input.today)
+  const memoryRaw = String(input.memoryMd ?? '').trim()
+  const memory = memoryRaw.slice(0, MEMORY_MAX_CHARS)
+  const systemParts = [GENERAL_OFFICE_SYSTEM]
+  if (memory) {
+    const deptLabel = String(input.departmentName ?? '').trim() || '当前部门'
+    systemParts.push(
+      `以下为${deptLabel}的部门记忆（MEMORY.md，已截断至 ${MEMORY_MAX_CHARS} 字以内）：\n--- 部门记忆开始 ---\n${memory}\n--- 部门记忆结束 ---`,
+    )
+  }
+  const messages: PromptMessage[] = [{ role: 'system', content: systemParts.join('\n\n') }]
+  const history = Array.isArray(input.history) ? input.history : []
+  const normalized: PromptMessage[] = []
+  for (const item of history) {
+    if (!item || typeof item !== 'object') continue
+    const roleRaw = String(item.role ?? '').trim().toLowerCase()
+    const role = roleRaw === 'assistant' ? 'assistant' : roleRaw === 'user' ? 'user' : ''
+    if (!role) continue
+    const content = String(item.content ?? item.text ?? '').trim()
+    if (!content) continue
+    normalized.push({ role, content })
+  }
+  for (const m of normalized.slice(-MAX_HISTORY_MESSAGES)) messages.push(m)
+  messages.push({
+    role: 'user',
+    content: `TODAY=${today}\n当前用户问题：${String(input.question ?? '').trim()}`,
+  })
+  return messages
+}
+
+// ==================== 5) 部门记忆对话迭代（只给建议，绝不自动写盘） ====================
+
+const MEMORY_UPDATE_PATTERNS: RegExp[] = [
+  /记住\s*[：:]\s*/,
+  /记住以后\s*[：:，,]?\s*/,
+  /更正一下\s*[：:，,]?\s*/,
+  /更新部门记忆\s*[：:，,]?\s*/,
+  /以后统一\s*[：:，,]?\s*/,
+  /约定如下\s*[：:，,]?\s*/,
+]
+
+export const MEMORY_ITERATION_HEADING = '## 对话迭代约定'
+
+export interface MemoryUpdateIntent {
+  isUpdate: boolean
+  fact: string
+}
+
+export function detectMemoryUpdateIntent(message: string): MemoryUpdateIntent {
+  const text = String(message ?? '').trim()
+  if (!text) return { isUpdate: false, fact: '' }
+  for (const re of MEMORY_UPDATE_PATTERNS) {
+    const m = re.exec(text)
+    if (!m) continue
+    const fact = text.slice(m.index + m[0].length).trim() || text
+    return { isUpdate: true, fact: fact.replace(/\s+/g, ' ').trim() }
+  }
+  return { isUpdate: false, fact: '' }
+}
+
+export interface MemoryUpdateProposal {
+  proposedMd: string
+  changeSummary: string
+}
+
+// 在「## 对话迭代约定」小节末尾追加一条约定；不存在该小节时在文末新建，绝不删除既有规则
+export function proposeMemoryUpdate(currentMd: string, fact: string): MemoryUpdateProposal {
+  const current = String(currentMd ?? '').replace(/\r\n/g, '\n').replace(/\r/g, '\n')
+  const bulletText = String(fact ?? '').replace(/\s+/g, ' ').trim()
+  const line = `- ${bulletText}`
+  const lines = current === '' ? [] : current.split('\n')
+  const headingIdx = lines.findIndex((l) => l.trim() === MEMORY_ITERATION_HEADING)
+
+  let nextLines: string[]
+  if (headingIdx >= 0) {
+    // 小节范围：从标题下一行到下一个同级标题之前
+    let sectionEnd = lines.length
+    for (let i = headingIdx + 1; i < lines.length; i++) {
+      if (/^#{1,6}\s/.test(lines[i])) {
+        sectionEnd = i
+        break
+      }
+    }
+    // 去掉小节尾部空白行后再插入，保持与下一个标题间留一个空行
+    let insertAt = sectionEnd
+    while (insertAt > headingIdx + 1 && lines[insertAt - 1].trim() === '') insertAt--
+    nextLines = [...lines.slice(0, insertAt), line, ...lines.slice(insertAt)]
+  } else {
+    const body = current.replace(/\n+$/, '')
+    nextLines = body ? [...body.split('\n'), '', MEMORY_ITERATION_HEADING, line] : [
+      MEMORY_ITERATION_HEADING,
+      line,
+    ]
+  }
+
+  const proposedMd = `${nextLines.join('\n')}\n`
+  const clipped = bulletText.length > 60 ? `${bulletText.slice(0, 60)}…` : bulletText
+  return {
+    proposedMd,
+    changeSummary: `在「对话迭代约定」下新增 1 条：${clipped}`,
+  }
+}
+
+// ==================== 6) 带 [n] 引用的防幻觉总结 ====================
 
 export const SUMMARY_SYSTEM = `你是企业台账与知识库问答助手。只能依据下面编号资料回答，禁止使用资料以外的知识或自行编造。
 强制规则：

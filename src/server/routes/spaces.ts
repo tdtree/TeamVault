@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto'
+import { createLlmClient, loadLlmConfig } from '../../ai/llm-client.js'
 import { createNasLedgerCallback } from '../../ai/ingest.js'
 import {
   assertSpaceAccess,
@@ -19,7 +20,10 @@ import {
   listDocuments,
   updateDocumentMetaOnly,
   updateDocumentWithChunks,
+  updateSingleChunk,
+  type KbChunkRow,
 } from '../../kb/db.js'
+import { float32ToBase64, toFloat32Normalized } from '../../kb/vector.js'
 import { KB_TEMPLATES } from '../../kb/templates.js'
 import { getManualPublicSpace, writeAuditLog } from '../../ledger/db.js'
 import type { IndexedFileRow, KbDocumentRow, MountSpaceRow } from '../../ledger/types.js'
@@ -136,6 +140,33 @@ function strippedChunks(ctx: ApiContext, docId: number): Record<string, any>[] {
     embed_dim: r.embed_dim,
     updated_at: r.updated_at,
   }))
+}
+
+// 单切片向量重算：注入模型优先，其次按配置创建；未配置或失败返回 null（保持原向量不变）
+async function computeChunkEmbedding(
+  ctx: ApiContext,
+  text: string,
+): Promise<{ blob: Buffer; dim: number } | null> {
+  try {
+    const injected = ctx.llm && typeof ctx.llm.embed === 'function' ? ctx.llm : null
+    const client =
+      injected ??
+      createLlmClient(loadLlmConfig(ctx.db, ctx.secretKey ?? null), { fetchImpl: ctx.fetchImpl })
+    if (typeof client.isConfigured === 'function' && !client.isConfigured()) return null
+    const vectors = await client.embed([text])
+    const vec = Array.isArray(vectors) && Array.isArray(vectors[0]) ? vectors[0] : null
+    if (!vec || vec.length === 0) return null
+    const numbers = vec.map((v: any) => Number(v))
+    if (!numbers.every((v: number) => Number.isFinite(v))) return null
+    const normalized = toFloat32Normalized(numbers)
+    const b64 = float32ToBase64(normalized)
+    if (!b64) return null
+    const blob = Buffer.from(b64, 'base64')
+    if (blob.byteLength === 0) return null
+    return { blob, dim: normalized.length }
+  } catch {
+    return null
+  }
 }
 
 export function registerSpacesRoutes(router: Router, _appCtx: AppContext): void {
@@ -601,6 +632,79 @@ export function registerSpacesRoutes(router: Router, _appCtx: AppContext): void 
       if (err?.status) throw err
       throw ctx.fail(400, String(err?.message ?? '更新知识库文档失败'))
     }
+  })
+
+  // 单切片在线编辑：需 can_manage_kb + 切片所在空间可访问，同步重建对齐的 FTS 行
+  router.add('PUT', '/api/kb/chunks/:id', async (ctx) => {
+    const user = requireKbManager(ctx)
+    const chunkId = parseId(ctx)
+    const existing = ctx.db.prepare(`SELECT * FROM kb_chunks WHERE id = ?`).get(chunkId) as
+      | KbChunkRow
+      | undefined
+    if (!existing) throw ctx.fail(404, `知识库切片 #${chunkId} 不存在`)
+    if (!canAccessSpace(ctx.db, user, Number(existing.space_id))) {
+      throw ctx.fail(403, PERMISSION_DENIED_ERROR)
+    }
+    const body = await ctx.readJson()
+    const content = String(body?.content ?? '').trim()
+    if (!content) throw ctx.fail(400, '切片内容不能为空')
+    const headingPath =
+      hasOwn(body, 'heading_path') || hasOwn(body, 'headingPath')
+        ? asText(body?.heading_path ?? body?.headingPath)
+        : existing.heading_path
+    const pageHint =
+      hasOwn(body, 'page_hint') || hasOwn(body, 'pageHint')
+        ? asText(body?.page_hint ?? body?.pageHint)
+        : existing.page_hint
+    const now = ctx.nowMs()
+
+    let embedding: Uint8Array | null | undefined
+    let embedDim: number | undefined
+    if (asFlag(body?.reembed, 1) === 1) {
+      const doc = ctx.db
+        .prepare(`SELECT title, source_path, file_mtime_date FROM kb_documents WHERE id = ?`)
+        .get(Number(existing.doc_id)) as
+        | { title: string; source_path: string; file_mtime_date: string }
+        | undefined
+      const sourceLabel = doc?.source_path || doc?.title || ''
+      const embedText = `[${sourceLabel} | ${doc?.file_mtime_date ?? ''}] ${headingPath}\n${content}`
+      const computed = await computeChunkEmbedding(ctx, embedText)
+      if (computed) {
+        embedding = computed.blob
+        embedDim = computed.dim
+      }
+    }
+
+    const updated = updateSingleChunk(
+      ctx.db,
+      chunkId,
+      { content, heading_path: headingPath, page_hint: pageHint, embedding, embed_dim: embedDim },
+      now,
+    )
+    if (!updated) throw ctx.fail(404, `知识库切片 #${chunkId} 不存在`)
+    writeAuditLog(
+      ctx.db,
+      {
+        username: user.username,
+        action: 'update_kb_chunk',
+        target_type: 'kb_chunk',
+        target_id: chunkId,
+        summary: `编辑知识库切片 #${chunkId}（文档 #${existing.doc_id}）`,
+        snapshot: {
+          doc_id: Number(existing.doc_id),
+          space_id: Number(existing.space_id),
+          before: {
+            content: existing.content,
+            heading_path: existing.heading_path,
+            page_hint: existing.page_hint,
+          },
+          after: { content, heading_path: headingPath, page_hint: pageHint },
+          reembedded: Boolean(embedding),
+        },
+      },
+      now,
+    )
+    ctx.ok(updated)
   })
 
   router.add('DELETE', '/api/kb/docs/:id', async (ctx) => {

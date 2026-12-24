@@ -358,6 +358,144 @@ CREATE TABLE IF NOT EXISTS audit_logs (
   created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_logs(created_at DESC);
+
+-- ==================== 7. 自定义部门板块、部门记忆与扩展台账（V1.1 增量） ====================
+CREATE TABLE IF NOT EXISTS departments (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  code TEXT NOT NULL UNIQUE,
+  name TEXT NOT NULL,
+  icon TEXT NOT NULL DEFAULT 'folder',
+  description TEXT NOT NULL DEFAULT '',
+  enabled_plugins_json TEXT NOT NULL DEFAULT '["kb_docs"]',
+  nas_space_ids_json TEXT NOT NULL DEFAULT '[]',
+  memory_file_path TEXT NOT NULL,
+  sort_order INTEGER NOT NULL DEFAULT 10,
+  enabled INTEGER NOT NULL DEFAULT 1,
+  updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS user_departments (
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  department_id INTEGER NOT NULL REFERENCES departments(id) ON DELETE CASCADE,
+  can_edit_memory INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (user_id, department_id)
+);
+
+CREATE TABLE IF NOT EXISTS department_memory_history (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  department_id INTEGER NOT NULL REFERENCES departments(id) ON DELETE CASCADE,
+  content_md TEXT NOT NULL,
+  change_summary TEXT NOT NULL DEFAULT '',
+  source TEXT NOT NULL DEFAULT 'manual' CHECK(source IN ('manual','chat_iteration','rollback')),
+  edited_by TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS bank_transactions (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  tx_no TEXT UNIQUE,
+  account_name TEXT NOT NULL DEFAULT '',
+  direction TEXT NOT NULL CHECK(direction IN ('in','out')),
+  amount REAL NOT NULL,
+  counterparty_name TEXT NOT NULL,
+  tx_date TEXT NOT NULL,
+  summary TEXT NOT NULL DEFAULT '',
+  reconcile_status TEXT NOT NULL DEFAULT 'unmatched'
+    CHECK(reconcile_status IN ('unmatched','matched','ignored')),
+  reconcile_type TEXT NOT NULL DEFAULT ''
+    CHECK(reconcile_type IN ('','contract_payment','branch_fee','other_expense')),
+  linked_record_id INTEGER,
+  note TEXT NOT NULL DEFAULT '',
+  created_by TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_bank_tx_status ON bank_transactions(reconcile_status, tx_date DESC);
+
+CREATE TABLE IF NOT EXISTS branch_management_fees (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  branch_name TEXT NOT NULL,
+  period_label TEXT NOT NULL,
+  contract_id INTEGER REFERENCES contracts(id) ON DELETE SET NULL,
+  calc_rule TEXT NOT NULL DEFAULT '',
+  receivable_amount REAL NOT NULL,
+  received_amount REAL NOT NULL DEFAULT 0,
+  due_date TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'unpaid' CHECK(status IN ('unpaid','partial','paid','waived')),
+  note TEXT NOT NULL DEFAULT '',
+  created_by TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_branch_fee_branch ON branch_management_fees(branch_name, status);
+
+CREATE TABLE IF NOT EXISTS company_certs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  cert_name TEXT NOT NULL,
+  cert_category TEXT NOT NULL DEFAULT '资质证书',
+  cert_no TEXT NOT NULL DEFAULT '',
+  holder_entity TEXT NOT NULL DEFAULT '',
+  issue_date TEXT NOT NULL DEFAULT '',
+  expire_date TEXT NOT NULL DEFAULT '',
+  remind_days INTEGER NOT NULL DEFAULT 60,
+  status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','renewing','expired','archived')),
+  source_ref TEXT NOT NULL DEFAULT '',
+  note TEXT NOT NULL DEFAULT '',
+  last_reminded_date TEXT NOT NULL DEFAULT '',
+  created_by TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS registered_staff (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  person_name TEXT NOT NULL,
+  id_card_masked TEXT NOT NULL DEFAULT '',
+  specialty TEXT NOT NULL,
+  cert_no TEXT NOT NULL DEFAULT '',
+  reg_unit TEXT NOT NULL DEFAULT '',
+  social_security_status TEXT NOT NULL DEFAULT '',
+  contract_start TEXT NOT NULL DEFAULT '',
+  contract_end TEXT NOT NULL DEFAULT '',
+  continuing_edu_due TEXT NOT NULL DEFAULT '',
+  remind_days INTEGER NOT NULL DEFAULT 60,
+  status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','renewing','inactive')),
+  attachments_json TEXT NOT NULL DEFAULT '[]',
+  note TEXT NOT NULL DEFAULT '',
+  last_reminded_date TEXT NOT NULL DEFAULT '',
+  created_by TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_reg_staff_due ON registered_staff(status, contract_end);
+
+CREATE TABLE IF NOT EXISTS employees (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  emp_name TEXT NOT NULL,
+  department_code TEXT NOT NULL DEFAULT '',
+  job_title TEXT NOT NULL DEFAULT '',
+  phone TEXT NOT NULL DEFAULT '',
+  hire_date TEXT NOT NULL DEFAULT '',
+  probation_end TEXT NOT NULL DEFAULT '',
+  contract_start TEXT NOT NULL DEFAULT '',
+  contract_end TEXT NOT NULL DEFAULT '',
+  remind_days INTEGER NOT NULL DEFAULT 45,
+  status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','probation','resigned')),
+  attachments_json TEXT NOT NULL DEFAULT '[]',
+  note TEXT NOT NULL DEFAULT '',
+  last_reminded_date TEXT NOT NULL DEFAULT '',
+  created_by TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_employees_due ON employees(status, contract_end);
+
+CREATE TABLE IF NOT EXISTS doc_templates (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  department_id INTEGER REFERENCES departments(id) ON DELETE SET NULL,
+  name TEXT NOT NULL,
+  category TEXT NOT NULL DEFAULT '业务合同',
+  file_blob_path TEXT NOT NULL,
+  variables_json TEXT NOT NULL DEFAULT '[]',
+  sample_values_json TEXT NOT NULL DEFAULT '{}',
+  created_by TEXT NOT NULL,
+  updated_at INTEGER NOT NULL
+);
 `
 
 // 旧库缺列清单（幂等 ALTER TABLE 迁移；chat_base_url 用空默认值以便从旧列复制）
@@ -376,10 +514,16 @@ const APP_SETTINGS_MIGRATE_COLUMNS: Array<[string, string]> = [
   ['rerank_api_key_enc', `TEXT NOT NULL DEFAULT ''`],
   ['rerank_model', `TEXT NOT NULL DEFAULT 'BAAI/bge-reranker-v2-m3'`],
   ['rerank_top_n', `INTEGER NOT NULL DEFAULT 6`],
+  ['model_config_v2_json', `TEXT NOT NULL DEFAULT ''`],
 ]
 
 const SESSIONS_MIGRATE_COLUMNS: Array<[string, string]> = [
   ['view_as_user_id', `TEXT NOT NULL DEFAULT ''`],
+]
+
+const CHAT_SESSIONS_MIGRATE_COLUMNS: Array<[string, string]> = [
+  ['department_id', `INTEGER`],
+  ['chat_mode', `TEXT NOT NULL DEFAULT 'strict_kb'`],
 ]
 
 function ensureColumns(db: Db, table: string, columns: Array<[string, string]>): void {
@@ -412,6 +556,7 @@ export function initSchema(db: Db, now: number = Date.now()): void {
   db.exec(SCHEMA_DDL)
   ensureColumns(db, 'app_settings', APP_SETTINGS_MIGRATE_COLUMNS)
   ensureColumns(db, 'sessions', SESSIONS_MIGRATE_COLUMNS)
+  ensureColumns(db, 'chat_sessions', CHAT_SESSIONS_MIGRATE_COLUMNS)
   seedDefaults(db, now)
   migrateLegacySettings(db)
 }
@@ -442,6 +587,71 @@ export function seedDefaults(db: Db, now: number = Date.now()): void {
        20, 200, 60, 3, 'none', '', 9, ?
      )`,
   ).run(now)
+
+  seedPresetDepartments(db, now)
+}
+
+// 预置 4 大部门板块（按 code 幂等写入，不覆盖管理员已修改的配置）
+const PRESET_DEPARTMENTS: Array<{
+  code: string
+  name: string
+  icon: string
+  description: string
+  plugins: string[]
+  sortOrder: number
+}> = [
+  {
+    code: 'finance',
+    name: '财务部',
+    icon: 'wallet',
+    description: '合同收款、发票账龄、银行流水核销、分公司管理费与企业证照',
+    plugins: ['contracts', 'invoices', 'bank_flows', 'branch_fees', 'registered_staff', 'company_certs'],
+    sortOrder: 10,
+  },
+  {
+    code: 'design',
+    name: '设计部',
+    icon: 'compass',
+    description: '技术标准与图集方案库、NAS 文档空间与出图审图规范记忆',
+    plugins: ['kb_docs', 'nas_spaces', 'doc_templates'],
+    sortOrder: 20,
+  },
+  {
+    code: 'business',
+    name: '业务部',
+    icon: 'briefcase',
+    description: '客户报价、主体别名、合同起草与合同台账',
+    plugins: ['quotes', 'aliases', 'contract_drafter', 'contracts'],
+    sortOrder: 30,
+  },
+  {
+    code: 'admin_ops',
+    name: '综合部',
+    icon: 'building',
+    description: '企业资质证照、注册人员、员工合同档案与投标证照打包',
+    plugins: ['company_certs', 'registered_staff', 'employees', 'kb_docs', 'cert_packager'],
+    sortOrder: 40,
+  },
+]
+
+function seedPresetDepartments(db: Db, now: number): void {
+  const stmt = db.prepare(
+    `INSERT OR IGNORE INTO departments
+       (code, name, icon, description, enabled_plugins_json, nas_space_ids_json, memory_file_path, sort_order, enabled, updated_at)
+     VALUES (?, ?, ?, ?, ?, '[]', ?, ?, 1, ?)`,
+  )
+  for (const preset of PRESET_DEPARTMENTS) {
+    stmt.run(
+      preset.code,
+      preset.name,
+      preset.icon,
+      preset.description,
+      JSON.stringify(preset.plugins),
+      `departments/${preset.code}/MEMORY.md`,
+      preset.sortOrder,
+      now,
+    )
+  }
 }
 
 // 打开主库：建目录 → 建连接 → PRAGMA → 建表与内置数据

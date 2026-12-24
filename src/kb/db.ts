@@ -454,6 +454,79 @@ function buildFtsMatchQuery(query: string): string {
   return unique.map((t) => `"${t.replace(/"/g, '""')}"`).join(' OR ')
 }
 
+export interface UpdateSingleChunkInput {
+  content: string
+  heading_path?: string
+  page_hint?: string
+  embedding?: Uint8Array | string | null
+  embed_dim?: number
+}
+
+const CHUNK_META_COLUMNS = `id, doc_id, space_id, chunk_index, heading_path, page_hint, content,
+                    context_text, segmented_text, embed_dim, updated_at`
+
+// 单切片在线编辑：事务内更新 kb_chunks + 对齐重建 kb_chunks_fts 行 + 刷新文档 updated_at
+export function updateSingleChunk(
+  db: Db,
+  chunkId: number,
+  input: UpdateSingleChunkInput,
+  now: number = Date.now(),
+): KbChunkRow | null {
+  const id = Number(chunkId)
+  if (!Number.isInteger(id) || id <= 0) return null
+  const tx = db.transaction((): KbChunkRow | null => {
+    const existing = db.prepare(`SELECT * FROM kb_chunks WHERE id = ?`).get(id) as
+      | KbChunkRow
+      | undefined
+    if (!existing) return null
+
+    const doc = db
+      .prepare(`SELECT title, source_path, file_mtime_date FROM kb_documents WHERE id = ?`)
+      .get(Number(existing.doc_id)) as
+      | { title: string; source_path: string; file_mtime_date: string }
+      | undefined
+
+    const content = String(input.content ?? '')
+    const headingPath = input.heading_path ?? existing.heading_path ?? ''
+    const pageHint = input.page_hint ?? existing.page_hint ?? ''
+    // 与 chunkMarkdown 保持一致的上下文头部格式，保证检索命中片段可读
+    const sourceLabel = doc?.source_path || doc?.title || ''
+    const mtimeDate = doc?.file_mtime_date ?? ''
+    const contextText = `[${sourceLabel} | ${mtimeDate}] ${headingPath}\n${content}`
+    const segmented = segmentText(contextText)
+
+    if (input.embedding !== undefined) {
+      const blob = resolveEmbeddingBlob(input.embedding)
+      const dim = resolveEmbedDim(blob, input.embed_dim)
+      db.prepare(
+        `UPDATE kb_chunks SET
+           content = ?, heading_path = ?, page_hint = ?, context_text = ?, segmented_text = ?,
+           embedding = ?, embed_dim = ?, updated_at = ?
+         WHERE id = ?`,
+      ).run(content, headingPath, pageHint, contextText, segmented, blob, dim, now, id)
+    } else {
+      db.prepare(
+        `UPDATE kb_chunks SET
+           content = ?, heading_path = ?, page_hint = ?, context_text = ?, segmented_text = ?,
+           updated_at = ?
+         WHERE id = ?`,
+      ).run(content, headingPath, pageHint, contextText, segmented, now, id)
+    }
+
+    // FTS 行 rowid 与 kb_chunks.id 对齐：整体替换保证 tokenize 结果与正文一致
+    db.prepare(`DELETE FROM kb_chunks_fts WHERE rowid = ?`).run(id)
+    db.prepare(
+      `INSERT INTO kb_chunks_fts (rowid, chunk_id, space_id, segmented_text) VALUES (?, ?, ?, ?)`,
+    ).run(id, id, Number(existing.space_id), segmented)
+    db.prepare(`UPDATE kb_documents SET updated_at = ? WHERE id = ?`).run(now, Number(existing.doc_id))
+
+    return db
+      .prepare(`SELECT ${CHUNK_META_COLUMNS} FROM kb_chunks WHERE id = ?`)
+      .get(id) as KbChunkRow
+  })
+  return tx()
+}
+
 export function searchFts(
   db: Db,
   query: string,

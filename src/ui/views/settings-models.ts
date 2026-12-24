@@ -5,6 +5,7 @@
  */
 import { settingsRerankJs } from './settings-rerank.js'
 import { settingsModelDiagJs } from './settings-model-diag.js'
+import { settingsModelsV2Js } from './settings-models-v2.js'
 
 const settingsModelsCoreJs = String.raw`
 var AI_PRESETS={
@@ -49,6 +50,9 @@ function stAiCardHtml(){
   var sub='margin-top:8px;padding:10px';
   var html='<b>智能服务与识字预算</b>'
    +'<p class="tv-muted">对话、视觉识字、向量检索三组模型可分别配置接口地址与密钥；密钥加密保存且不回显。三组模型都就绪后可一键测通，扫描页识字按每日页数预算熔断。</p>'
+   +'<div id="stMpMount" style="margin-bottom:10px"></div>'
+   +'<details class="tv-card" style="margin-top:8px;padding:10px;background:var(--card)"><summary style="cursor:pointer"><b>旧版单通道模型配置（兼容保留）</b></summary>'
+   +'<div class="tv-muted" style="margin:6px 0">旧版表单仍可查看和保存；多通道模型请在上方维护。</div>'
    +'<div class="tv-card" style="'+sub+'"><b>对话模型</b>'
    +'<div class="tv-model-fields">'
    +'<label class="tv-model-row"><span class="tv-muted">服务商预设</span><select class="tv-select tv-model-select" id="stChatPreset">'
@@ -91,12 +95,14 @@ function stAiCardHtml(){
    +'<div class="tv-row" style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px">'
    +'<button type="button" class="tv-btn tv-btn-primary" id="stSaveAi">保存智能服务与预算</button>'
    +'<button type="button" class="tv-btn tv-btn-ghost" id="stTestAi">三路连通测试</button></div>'
-   +'<div class="tv-list" id="stTestResult" style="margin-top:6px"></div>';
+   +'<div class="tv-list" id="stTestResult" style="margin-top:6px"></div>'
+   +'</details>';
   return html;
 }
 function stMountAiCard(){
   var box=$('#stAiCard');
   if(box)box.innerHTML=stAiCardHtml();
+  if(typeof stMpMount==='function')stMpMount();
 }
 
 function stFillAiFields(s){
@@ -118,6 +124,7 @@ function stFillAiFields(s){
   set('stEmbedModel',s.embed_model||'');
   stKeyField('stEmbedKey','stEmbedKeyHint',Boolean(s.embed_api_key_set),s.embed_api_key_masked||'');
   if(typeof stFillRerankFields==='function')stFillRerankFields(s);
+  if(typeof stV2Fill==='function')stV2Fill(s);
   set('stSimilarity',s[K_SIM]!=null?s[K_SIM]:'');
   set('stMaxPages',s[K_MAX_PAGES]!=null?s[K_MAX_PAGES]:'');
   set('stDailyBudget',s[K_BUDGET]!=null?s[K_BUDGET]:'');
@@ -233,4 +240,4 @@ function stWireAi(){
 }
 `
 
-export const settingsModelsJs = [settingsModelsCoreJs, settingsRerankJs, settingsModelDiagJs].join('\n')
+export const settingsModelsJs = [settingsModelsCoreJs, settingsRerankJs, settingsModelDiagJs, settingsModelsV2Js].join('\n')

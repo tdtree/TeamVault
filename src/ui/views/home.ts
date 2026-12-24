@@ -1,7 +1,7 @@
 /**
- * 视图 1：对话与记账（默认首页 #/home）。
- * 顶部到期提醒条 + 待确认草稿提醒条；桌面左中布局（会话列表 + 聊天区 + 独立输入区），手机单列。
- * 流式请求在 home-sse.ts，草稿卡片与批量核对弹窗在 home-drafts.ts，三部分拼进同一个闭包。
+ * 视图 1：智能工作台（默认首页 #/home）。
+ * 一体化画布：左侧历史会话栏（1px 分隔线）+ 右侧对话区；欢迎态为居中起始画面（双模式切换 + 部门板块选择），
+ * 底部悬浮输入台。流式请求在 home-sse.ts，草稿与记忆迭代卡片在 home-drafts.ts，会话与提醒在 home-sessions.ts。
  */
 import { homeDraftsJs } from './home-drafts.js'
 import { homeSseJs } from './home-sse.js'
@@ -12,62 +12,122 @@ const homeCoreJs = String.raw`
 var esc=TV.esc;
 function $(s,r){return (r||document).querySelector(s)}
 function $$(s,r){return Array.prototype.slice.call((r||document).querySelectorAll(s))}
-function pad2(n){return (n<10?'0':'')+n}
+function ico(n,s){return (TV.icon&&typeof TV.icon==='function')?TV.icon(n,s):''}
 function money(v){var n=Number(v||0);if(!isFinite(n))n=0;var neg=n<0;n=Math.abs(n);var p=n.toFixed(2).split('.');p[0]=p[0].replace(/\B(?=(\d{3})+(?!\d))/g,',');return (neg?'-':'')+'¥'+p.join('.')}
 function nav(h){try{if(typeof TV.nav==='function'){TV.nav(h);return}}catch(e){}location.hash=h}
 function me(){return (TV.state&&TV.state.me)||{}}
-function can(k){var m=me();var p=m.permissions||m;if(p&&p[k]!==undefined)return Boolean(p[k]);if(m[k]!==undefined)return Boolean(m[k]);if(m.user&&m.user[k]!==undefined)return Boolean(m.user[k]);return false}
+function can(k){return TV.can?TV.can(k):false}
 
-var hmState={sessionId:null,sessions:[],mode:'auto',files:[],sending:false};
+var hmState={sessionId:null,sessions:[],mode:'auto',chatMode:'strict_kb',deptId:null,useMemory:true,files:[],sending:false};
 var hmContractsCache=null;
-
-var HM_HTML='<div class="tv-list" id="hmAlerts" style="margin-bottom:10px"></div>'
- +'<div class="tv-home-grid tv-grid">'
- +'<aside class="tv-card tv-home-sessions" id="hmSessions" style="min-width:210px">'
- +'<div class="tv-row" style="display:flex;gap:8px;align-items:center;margin-bottom:8px"><b>历史会话</b><span style="flex:1"></span><button type="button" class="tv-btn tv-btn-primary" id="hmNewBtn">+ 新对话</button></div>'
- +'<div id="hmSessionList" class="tv-list"></div></aside>'
- +'<section class="tv-card tv-home-chat" id="hmChatPanel" style="display:flex;flex-direction:column;min-height:420px;flex:1">'
- +'<div class="tv-row" style="display:flex;gap:8px;align-items:center;margin-bottom:8px"><b id="hmChatTitle">新对话</b><span style="flex:1"></span><span class="tv-muted" id="hmSessionHint"></span></div>'
- +'<div id="hmMsgs" style="flex:1;overflow-y:auto;display:flex;flex-direction:column;gap:10px">'
- +'<div id="hmWelcome" class="tv-card" style="padding:12px">'
- +'<b>你好，我是 TeamVault 助手</b>'
- +'<p class="tv-muted">一句话记账、上传票据照片、查合同尾款或内部资料，识别结果都会先给出确认卡片，核对后才写入正式台账。</p>'
- +'<div class="tv-row" style="display:flex;flex-wrap:wrap;gap:8px" id="hmExamples">'
- +'<button type="button" class="tv-chip" data-example="上个月开了多少发票？">上个月开了多少发票？</button>'
- +'<button type="button" class="tv-chip" data-example="哪些合同还有尾款没收？">哪些合同还有尾款没收？</button>'
- +'<button type="button" class="tv-chip" data-example="查一下报价记录">查一下报价记录</button>'
- +'<button type="button" class="tv-chip" data-example="30 天内有哪些证书到期？">30 天内有哪些证书到期？</button>'
- +'</div></div>'
- +'<div id="hmFlow" class="tv-list" style="display:flex;flex-direction:column;gap:10px"></div>'
- +'</div></section></div>'
- +'<div class="tv-card" id="hmComposePanel" style="margin-top:10px">'
- +'<div class="tv-row" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">'
- +'<button type="button" class="tv-chip active" data-mode="auto">智能识别</button>'
- +'<button type="button" class="tv-chip" data-mode="entry">记一笔</button>'
- +'<button type="button" class="tv-chip" data-mode="query">查一下</button>'
- +'<span class="tv-muted" id="hmModeHint">直接说事或粘贴票据信息，也可以直接提问</span></div>'
- +'<div class="tv-row" id="hmAttach" style="display:flex;gap:6px;flex-wrap:wrap;margin:6px 0"></div>'
- +'<div class="tv-row" style="display:flex;gap:8px;align-items:flex-end;margin-top:6px">'
- +'<label class="tv-btn tv-btn-ghost" title="添加附件">📎<input type="file" id="hmFile" multiple hidden accept="image/*,.pdf,.txt,.csv,.xlsx,.xls,.zip"></label>'
- +'<textarea class="tv-textarea" id="hmInput" rows="2" style="flex:1" placeholder="输入一句话记账、票据信息或提问，可附上文件…"></textarea>'
- +'<button type="button" class="tv-btn tv-btn-primary" id="hmSendBtn">发送</button></div>'
- +'<div class="tv-muted" id="hmDropHint">点回形针选择文件，或把图片 / PDF / 压缩包拖到聊天区域。</div></div>';
-
+var HM_MODES=[
+  {key:'strict_kb',label:'严审查库查账',icon:'shield',hint:'一句话记账、上传票据照片、查合同尾款或内部资料；识别结果都会先给出确认卡片，核对后才写入正式台账。'},
+  {key:'general_office',label:'常规办公助手',icon:'sparkles',hint:'通用办公问答与写作，不检索内部资料，也不会写入台账。'}
+];
 var HM_MODE_HINT={auto:'直接说事或粘贴票据信息，也可以直接提问',entry:'用一句话记录一笔台账，例如：记一笔 给上海云帆贸易开票 3500 元 今天',query:'直接提问，例如：哪些合同还有尾款没收？'};
 var HM_MODE_PLACEHOLDER={auto:'输入一句话记账、票据信息或提问，可附上文件…',entry:'例如：记一笔 给上海云帆贸易报价官网改版 3500 元',query:'例如：上个月开了多少发票？'};
+var HM_PROMPTS=['上个月开了多少发票？','哪些合同还有尾款没收？','查一下报价记录','30 天内有哪些证书到期？'];
 
+function hmHtml(){
+  var seg=HM_MODES.map(function(m){return '<button type="button" class="tv-seg-btn" data-chatmode="'+m.key+'">'+ico(m.icon,15)+'<span>'+esc(m.label)+'</span></button>'}).join('');
+  var chips=HM_PROMPTS.map(function(t){return '<button type="button" class="tv-prompt-chip" data-example="'+esc(t)+'">'+ico('compass',15)+'<span>'+esc(t)+'</span></button>'}).join('');
+  var p=[
+    '<div class="tv-home-wrap"><div class="tv-list tv-home-alerts" id="hmAlerts"></div><div class="tv-home-shell">',
+    '<aside class="tv-home-rail" id="hmSessions"><div class="tv-rail-head"><span class="tv-rail-title">历史会话</span>',
+    '<button type="button" class="tv-icon-btn" id="hmNewBtn" title="新建对话" aria-label="新建对话">'+ico('plus',16)+'</button></div>',
+    '<div class="tv-rail-list" id="hmSessionList"></div></aside><section class="tv-home-pane" id="hmChatPanel">',
+    '<div class="tv-pane-head"><b id="hmChatTitle">新对话</b><span class="tv-topbar-spacer"></span><span class="tv-muted" id="hmSessionHint"></span></div>',
+    '<div class="tv-pane-body" id="hmMsgs"><div class="tv-home-welcome" id="hmWelcome"><div class="tv-hero">',
+    '<div class="tv-hero-badge">'+ico('shield',26)+'</div><h1 class="tv-hero-title">你好，我是 TeamVault 助手</h1>',
+    '<p class="tv-hero-sub" id="hmWelcomeHint"></p><div class="tv-seg" id="hmModeSeg" role="tablist">'+seg+'</div>',
+    '<div class="tv-hero-row"><span class="tv-dept-pill">'+ico('building',14),
+    '<select id="hmDeptSelect" aria-label="部门板块"><option value="">未指定部门板块</option></select></span>',
+    '<label class="tv-check"><input type="checkbox" id="hmUseMemory" checked> 部门记忆</label>',
+    '<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" id="hmDeptMemBtn">'+ico('memory',14)+'<span>查看记忆</span></button></div>',
+    '<div class="tv-hero-chips" id="hmExamples">'+chips+'</div></div></div><div id="hmFlow" class="tv-flow"></div></div>',
+    '<div class="tv-composer" id="hmComposePanel"><div class="tv-composer-bar">',
+    '<button type="button" class="tv-chip active" data-mode="auto">智能识别</button>',
+    '<button type="button" class="tv-chip" data-mode="entry">记一笔</button>',
+    '<button type="button" class="tv-chip" data-mode="query">查一下</button>',
+    '<span class="tv-composer-tag" id="hmChatModeTag"></span><span class="tv-composer-tag" id="hmDeptTag" hidden></span>',
+    '<span class="tv-topbar-spacer"></span><span class="tv-muted" id="hmModeHint"></span></div>',
+    '<div class="tv-attach-row" id="hmAttach"></div><div class="tv-composer-row">',
+    '<label class="tv-composer-ico" title="添加附件" aria-label="添加附件">'+ico('paperclip',18),
+    '<input type="file" id="hmFile" multiple hidden accept="image/*,.pdf,.txt,.csv,.xlsx,.xls,.zip"></label>',
+    '<textarea class="tv-composer-input" id="hmInput" rows="1" placeholder="'+esc(HM_MODE_PLACEHOLDER.auto)+'"></textarea>',
+    '<button type="button" class="tv-composer-send" id="hmSendBtn" title="发送" aria-label="发送">'+ico('send',18)+'</button></div>',
+    '<div class="tv-composer-foot"><span id="hmDropHint">可把图片 / PDF / 压缩包拖到这里</span>',
+    '<span class="tv-topbar-spacer"></span><span>Enter 发送 / Shift+Enter 换行</span></div></div></section></div></div>'
+  ];
+  return p.join('');
+}
 function hmScroll(){var b=$('#hmMsgs');if(b)b.scrollTop=b.scrollHeight}
 function hmShowWelcome(show){var w=$('#hmWelcome');if(w){if(show)w.removeAttribute('hidden');else w.setAttribute('hidden','hidden')}}
+function hmAutoGrow(){var t=$('#hmInput');if(!t||!t.style)return;t.style.height='auto';t.style.height=Math.min(180,Math.max(38,t.scrollHeight||38))+'px'}
+
+/* ---------- 交互模式 / 部门板块 ---------- */
+function hmSetMode(mode){
+  hmState.mode=mode||'auto';
+  $$('#hmComposePanel [data-mode]').forEach(function(b){b.classList.toggle('active',b.getAttribute('data-mode')===hmState.mode)});
+  var hint=$('#hmModeHint');if(hint)hint.textContent=HM_MODE_HINT[hmState.mode]||HM_MODE_HINT.auto;
+  var input=$('#hmInput');if(input)input.placeholder=HM_MODE_PLACEHOLDER[hmState.mode]||HM_MODE_PLACEHOLDER.auto;
+}
+function hmSetChatMode(mode){
+  hmState.chatMode=(mode==='general_office')?'general_office':'strict_kb';
+  $$('#hmModeSeg [data-chatmode]').forEach(function(b){b.classList.toggle('active',b.getAttribute('data-chatmode')===hmState.chatMode)});
+  var cur=HM_MODES.filter(function(m){return m.key===hmState.chatMode})[0]||HM_MODES[0];
+  var tag=$('#hmChatModeTag');if(tag)tag.innerHTML=ico(cur.icon,12)+'<span>'+esc(cur.label)+'</span>';
+  var hint=$('#hmWelcomeHint');if(hint)hint.textContent=cur.hint;
+}
+function hmDeptById(){
+  var list=(TV.state&&TV.state.departments)||[];var want=Number(hmState.deptId||0);
+  for(var i=0;i<list.length;i++){if(Number(list[i]&&list[i].id)===want)return list[i]}
+  return null;
+}
+function hmRenderDept(){
+  var sel=$('#hmDeptSelect');if(!sel)return;
+  var list=(TV.state&&TV.state.departments)||[];
+  var html='<option value="">未指定部门板块</option>';
+  for(var i=0;i<list.length;i++){var d=list[i]||{};html+='<option value="'+esc(d.id)+'">'+esc(d.name||d.code||'')+'</option>'}
+  sel.innerHTML=html;
+  if(!hmDeptById()&&list.length>0)hmState.deptId=null;
+  sel.value=hmState.deptId?String(hmState.deptId):'';
+  hmSyncDeptUi();
+}
+function hmSyncDeptUi(){
+  var dept=hmDeptById();
+  var tag=$('#hmDeptTag');
+  if(tag){if(dept){tag.textContent=dept.name||dept.code||'';tag.removeAttribute('hidden')}else{tag.setAttribute('hidden','hidden')}}
+  var cb=$('#hmUseMemory');if(cb)cb.disabled=!dept;
+  var btn=$('#hmDeptMemBtn');if(btn)btn.disabled=!(dept&&TV.deptMemory);
+  var hint=$('#hmSessionHint');if(hint)hint.textContent=dept?'当前部门板块：'+(dept.name||dept.code||''):'';
+}
+function hmOpenDeptMemory(){
+  var dept=hmDeptById();
+  if(!dept){TV.toast('请先在上方选择一个部门板块','warn');return}
+  if(TV.deptMemory&&typeof TV.deptMemory.open==='function'){TV.deptMemory.open(dept);return}
+  TV.toast('部门记忆暂不可用','warn');
+}
 
 /* ---------- 发送 ---------- */
 function hmSetSending(on){
-  var b=$('#hmSendBtn');if(b){b.disabled=Boolean(on);b.textContent=on?'正在处理…':'发送'}
+  var b=$('#hmSendBtn');if(!b)return;
+  b.disabled=Boolean(on);
+  b.innerHTML=on?'<span class="tv-pulse-dot"></span>':ico('send',18);
+  b.setAttribute('aria-label',on?'正在处理':'发送');
 }
 function hmRenderAttach(){
   var box=$('#hmAttach');if(!box)return;
   box.innerHTML=(hmState.files||[]).map(function(f,i){
-    return '<span class="tv-badge blue">📎 '+esc(f.name||'附件')+' <button type="button" class="tv-btn tv-btn-ghost" data-rm-file="'+i+'">×</button></span>';
+    return '<span class="tv-badge blue">'+ico('paperclip',12)+'<span>'+esc(f.name||'附件')+'</span>'
+      +'<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-rm-file="'+i+'" aria-label="移除附件">'+ico('x',12)+'</button></span>';
   }).join('');
+}
+function hmChatPayload(file,text){
+  var out={sessionId:hmState.sessionId,message:text,file:file||null,chatMode:hmState.chatMode};
+  out.departmentId=hmState.deptId?Number(hmState.deptId):null;
+  out.useDeptMemory=Boolean(hmState.deptId&&hmState.useMemory);
+  return out;
 }
 async function hmSend(text,file){
   if(hmState.sending)return;
@@ -76,14 +136,9 @@ async function hmSend(text,file){
   if(!txt&&!file)return;
   hmShowWelcome(false);
   flow.appendChild(hmUserMsgEl(txt,file?file.name:''));
-  var aiEl=hmAiMsgEl();
-  flow.appendChild(aiEl);
-  var statusEl=$('.tv-msg-status',aiEl);
-  var textEl=$('.tv-msg-text',aiEl);
-  var draftEl=$('.tv-msg-draft',aiEl);
-  var citeEl=$('.tv-msg-cites',aiEl);
-  var cardEl=$('.tv-msg-cards',aiEl);
-  var actEl=$('.tv-msg-acts',aiEl);
+  var aiEl=hmAiMsgEl();flow.appendChild(aiEl);
+  var statusEl=$('.tv-msg-status',aiEl),textEl=$('.tv-msg-text',aiEl),draftEl=$('.tv-msg-draft',aiEl);
+  var citeEl=$('.tv-msg-cites',aiEl),cardEl=$('.tv-msg-cards',aiEl),actEl=$('.tv-msg-acts',aiEl);
   var acc='';
   hmState.sending=true;hmSetSending(true);
   if(statusEl)statusEl.textContent='正在思考…';
@@ -99,27 +154,21 @@ async function hmSend(text,file){
     }});
   }
   try{
-    await hmSendChat({sessionId:hmState.sessionId,message:txt||'请识别并解析该文件内容',file:file||null},{
+    await hmSendChat(hmChatPayload(file,txt||'请识别并解析该文件内容'),{
       status:function(d){if(statusEl)statusEl.textContent=String((d&&d.text)||'处理中…')},
       draft:function(draft){
         if(statusEl)statusEl.textContent='';
         paintDraft(draft);
-        if(!hmContractsCache&&can('can_view_finance')){
-          hmLoadContracts().then(function(){paintDraft(draft)});
-        }
+        if(!hmContractsCache&&can('can_view_finance'))hmLoadContracts().then(function(){paintDraft(draft)});
       },
       meta:function(d){
         if(d&&d.sessionId&&!hmState.sessionId)hmState.sessionId=Number(d.sessionId);
-        var cits=(d&&d.citations)||[];var cards=(d&&d.cards)||[];
+        var cits=(d&&d.citations)||[],cards=(d&&d.cards)||[];
         if(citeEl){citeEl.innerHTML=hmCiteButtonsHtml(cits);hmWireCitations(citeEl,cits)}
         if(cardEl){cardEl.innerHTML=hmCardsHtml(cards);hmWireCards(cardEl,cards)}
         hmScroll();
       },
-      delta:function(t){
-        acc+=t;
-        if(textEl)textEl.textContent=acc;
-        hmScroll();
-      },
+      delta:function(t){acc+=t;if(textEl)textEl.textContent=acc;hmScroll()},
       done:function(d){
         if(statusEl)statusEl.textContent='';
         if(d&&d.sessionId&&!hmState.sessionId)hmState.sessionId=Number(d.sessionId);
@@ -147,21 +196,9 @@ async function hmSendNow(){
   var txt=String(input.value||'').trim();
   var files=(hmState.files||[]).slice();
   if(!txt&&!files.length){TV.toast('请输入内容或选择文件','warn');return}
-  input.value='';hmState.files=[];hmRenderAttach();
-  if(files.length){
-    for(var i=0;i<files.length;i++){await hmSend(i===0?txt:'',files[i])}
-    return;
-  }
+  input.value='';hmState.files=[];hmRenderAttach();hmAutoGrow();
+  if(files.length){for(var i=0;i<files.length;i++){await hmSend(i===0?txt:'',files[i])}return}
   await hmSend(txt,null);
-}
-
-function hmSetMode(mode){
-  hmState.mode=mode||'auto';
-  $$('#hmComposePanel [data-mode]').forEach(function(b){
-    b.classList.toggle('active',b.getAttribute('data-mode')===hmState.mode);
-  });
-  var hint=$('#hmModeHint');if(hint)hint.textContent=HM_MODE_HINT[hmState.mode]||HM_MODE_HINT.auto;
-  var input=$('#hmInput');if(input)input.placeholder=HM_MODE_PLACEHOLDER[hmState.mode]||HM_MODE_PLACEHOLDER.auto;
 }
 
 function hmWire(){
@@ -179,8 +216,17 @@ function hmWire(){
     var b=ev.target&&ev.target.closest?ev.target.closest('[data-example]'):null;
     if(!b)return;
     var input=$('#hmInput');
-    if(input){input.value=b.getAttribute('data-example');input.focus()}
+    if(input){input.value=b.getAttribute('data-example');input.focus();hmAutoGrow()}
   };
+  var seg=$('#hmModeSeg');
+  if(seg)seg.onclick=function(ev){
+    var b=ev.target&&ev.target.closest?ev.target.closest('[data-chatmode]'):null;
+    if(b)hmSetChatMode(b.getAttribute('data-chatmode'));
+  };
+  var deptSel=$('#hmDeptSelect');
+  if(deptSel)deptSel.onchange=function(){hmState.deptId=deptSel.value?Number(deptSel.value):null;hmSyncDeptUi()};
+  var memCb=$('#hmUseMemory');if(memCb)memCb.onchange=function(){hmState.useMemory=Boolean(memCb.checked)};
+  var memBtn=$('#hmDeptMemBtn');if(memBtn)memBtn.onclick=hmOpenDeptMemory;
   var compose=$('#hmComposePanel');
   if(compose)compose.onclick=function(ev){
     var m=ev.target&&ev.target.closest?ev.target.closest('[data-mode]'):null;
@@ -193,23 +239,23 @@ function hmWire(){
   if(fileInput)fileInput.onchange=function(){
     var picked=Array.prototype.slice.call(fileInput.files||[]);
     for(var i=0;i<picked.length;i++)hmState.files.push(picked[i]);
-    fileInput.value='';
-    hmRenderAttach();
+    fileInput.value='';hmRenderAttach();
   };
   var input=$('#hmInput');
-  if(input)input.onkeydown=function(ev){
-    if(ev.key==='Enter'&&!ev.shiftKey){if(ev.preventDefault)ev.preventDefault();hmSendNow()}
-  };
+  if(input){
+    input.onkeydown=function(ev){if(ev.key==='Enter'&&!ev.shiftKey){if(ev.preventDefault)ev.preventDefault();hmSendNow()}};
+    input.oninput=hmAutoGrow;
+  }
   var panel=$('#hmChatPanel');
-  if(panel){
+  if(panel&&compose){
     ['dragenter','dragover'].forEach(function(name){
-      panel.addEventListener(name,function(ev){ev.preventDefault();panel.style.outline='2px dashed #2563EB'});
+      panel.addEventListener(name,function(ev){ev.preventDefault();compose.classList.add('is-dragover')});
     });
     ['dragleave','dragend'].forEach(function(name){
-      panel.addEventListener(name,function(){panel.style.outline=''});
+      panel.addEventListener(name,function(){compose.classList.remove('is-dragover')});
     });
     panel.addEventListener('drop',function(ev){
-      ev.preventDefault();panel.style.outline='';
+      ev.preventDefault();compose.classList.remove('is-dragover');
       var files=ev.dataTransfer&&ev.dataTransfer.files?Array.prototype.slice.call(ev.dataTransfer.files):[];
       if(!files.length)return;
       for(var i=0;i<files.length;i++)hmState.files.push(files[i]);
@@ -218,21 +264,24 @@ function hmWire(){
     });
   }
 }
-
 `
 
 const homeBootJs = String.raw`
 TV.sseChat = hmSendChat;
 TV.registerView('home',{render:function(root){
-  root.innerHTML=HM_HTML;
+  root.innerHTML=hmHtml();
   hmWire();
   hmSetMode(hmState.mode);
+  hmSetChatMode(hmState.chatMode);
   hmRenderAttach();
+  hmRenderDept();
   hmRenderSessions();
   hmLoadSessions();
   hmRefreshAlerts();
+  hmAutoGrow();
+  if(TV.refreshDepartments)TV.refreshDepartments().then(function(){hmRenderDept()});
   if(hmState.sessionId)hmLoadMessages(hmState.sessionId);
-  else{hmShowWelcome(true);$('#hmChatTitle').textContent='新对话'}
+  else{hmShowWelcome(true);var t=$('#hmChatTitle');if(t)t.textContent='新对话'}
 }});
 `
 

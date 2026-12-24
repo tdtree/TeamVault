@@ -7,7 +7,7 @@ import { coreHelperJs } from './core-helper.js'
 const coreBaseJs = String.raw`
 (function(){
 var TV = window.TV = window.TV || {};
-TV.state = { me:null, spaces:[], route:'home' };
+TV.state = { me:null, spaces:[], route:'home', deptCode:null, query:{}, departments:[], alertCount:0 };
 var views = {};
 var startedFlag = false;
 var pendingConfirm = null;
@@ -208,6 +208,39 @@ TV.refreshSpaces = function(){
     TV.state.spaces = Array.isArray(list) ? list : [];
     return TV.state.spaces;
   });
+};
+/* 部门板块列表（侧栏分组与首页部门选择共用） */
+TV.refreshDepartments = function(){
+  return TV.api('GET','/api/departments').then(function(list){
+    TV.state.departments = Array.isArray(list) ? list : [];
+    renderSidebar();
+    return TV.state.departments;
+  }).catch(function(){
+    TV.state.departments = [];
+    renderSidebar();
+    return TV.state.departments;
+  });
+};
+/* 到期预警总数（侧栏入口红色计数） */
+TV.refreshAlertCount = function(){
+  return TV.api('GET','/api/alerts/summary').then(function(sum){
+    var n = Number(sum && sum.totalAlerts);
+    TV.state.alertCount = isFinite(n) && n > 0 ? n : 0;
+    renderSidebar();
+    return TV.state.alertCount;
+  }).catch(function(){
+    TV.state.alertCount = 0;
+    renderSidebar();
+    return 0;
+  });
+};
+TV.findDepartment = function(code){
+  var list = TV.state.departments || [];
+  var key = String(code || '');
+  for(var i=0;i<list.length;i++){
+    if(String(list[i] && list[i].code) === key) return list[i];
+  }
+  return null;
 };
 TV.registerView = function(name, view){ views[name] = view; };
 TV.nav = function(hash){

@@ -24,7 +24,22 @@ import type {
   QuoteRow,
 } from '../ledger/types.js'
 import { hybridSearchAsync } from '../kb/hybrid-search.js'
-import { buildRouterMessages, buildSummaryMessages } from './prompts.js'
+import { base64ToFloat32, dotProduct, toFloat32Normalized } from '../kb/vector.js'
+import {
+  canAccessDepartment,
+  canEditDepartmentMemory,
+  computeLineDiff,
+  readDepartmentMemory,
+  type DepartmentMemoryView,
+} from '../departments/service.js'
+import {
+  MEMORY_MAX_CHARS,
+  buildGeneralOfficeMessages,
+  buildRouterMessages,
+  buildSummaryMessages,
+  detectMemoryUpdateIntent,
+  proposeMemoryUpdate,
+} from './prompts.js'
 import { createLlmClient, loadLlmConfig, parseJsonLoose, type LlmClient } from './llm-client.js'
 import { extractLedgerFromText, ingestFileBuffer, type IngestOptions } from './ingest.js'
 
@@ -50,8 +65,25 @@ export interface ChatSendInput {
   maxHistoryRounds?: number
   /** blob 落盘目录（默认 data，可由服务端传入临时/自定义目录） */
   dataDir?: string
+  /** 对话模式：strict_kb 严格知识库（默认）/ general_office 通用办公 / auto 自动 */
+  chatMode?: ChatMode
+  /** 当前部门（用于注入部门记忆与记忆更新建议卡） */
+  departmentId?: number | null
+  /** 是否注入部门记忆（默认 true） */
+  useDeptMemory?: boolean
   onEvent?: (ev: ChatEvent) => void
 }
+
+export type ChatMode = 'strict_kb' | 'general_office' | 'auto'
+
+export const CHAT_MODES: ChatMode[] = ['strict_kb', 'general_office', 'auto']
+
+/** 严格模式无依据时的确定性拒答（不让模型编造） */
+export const NO_EVIDENCE_REFUSAL = '未在已授权的知识库或台账中找到依据，为避免编造已拒绝作答。'
+
+const DEFAULT_SIMILARITY_THRESHOLD = 0.52
+// 精排分数即相似度（0..1）；RRF 融合分仅 0.016~0.033，不能拿来做阈值
+const RERANK_SIMILARITY_MIN = 0.1
 
 export interface ToolResult {
   ok: boolean
@@ -106,6 +138,12 @@ const TOOL_WHITELIST = new Set<string>([
   'list_expirations',
   'search_kb',
   'list_overdue_receivables',
+  'search_bank_flows',
+  'search_branch_fees',
+  'search_company_certs',
+  'search_registered_staff',
+  'search_employees',
+  'list_all_expirations',
 ])
 
 const FINANCE_TOOLS = new Set<string>([
@@ -113,7 +151,12 @@ const FINANCE_TOOLS = new Set<string>([
   'get_contract_detail',
   'summarize_finance',
   'list_overdue_receivables',
+  'search_bank_flows',
+  'search_branch_fees',
 ])
+
+// 仅返回脱敏身份证号，永不查询或输出末四位以外的信息
+const EMPLOYEE_TOOL = 'search_employees'
 
 // 裸 SQL / 数据库语句关键字（出现在工具名或任意参数值中一律拒绝）
 const SQL_KEYWORD_RE =
@@ -351,6 +394,80 @@ function expirationCitation(row: ExpirationWithDays, index: number): Citation {
 
 // ==================== 白名单工具执行 ====================
 
+// 两个 YYYY-MM-DD 日期相差的天数（b - a）；非法日期返回 null
+function daysBetween(a: string, b: string): number | null {
+  const t1 = Date.parse(`${a}T00:00:00Z`)
+  const t2 = Date.parse(`${b}T00:00:00Z`)
+  if (!Number.isFinite(t1) || !Number.isFinite(t2)) return null
+  return Math.round((t2 - t1) / 86400000)
+}
+
+const BANK_FLOW_COLUMNS = [
+  { key: 'id', label: 'ID' },
+  { key: 'tx_date', label: '交易日期' },
+  { key: 'counterparty_name', label: '对方户名' },
+  { key: 'direction', label: '收支方向' },
+  { key: 'amount', label: '金额' },
+  { key: 'account_name', label: '本方账户' },
+  { key: 'summary', label: '摘要' },
+  { key: 'reconcile_status', label: '对账状态' },
+]
+
+const BRANCH_FEE_COLUMNS = [
+  { key: 'id', label: 'ID' },
+  { key: 'branch_name', label: '分公司' },
+  { key: 'period_label', label: '期间' },
+  { key: 'calc_rule', label: '计提规则' },
+  { key: 'receivable_amount', label: '应收管理费' },
+  { key: 'received_amount', label: '已收管理费' },
+  { key: 'due_date', label: '应收日期' },
+  { key: 'status', label: '状态' },
+]
+
+const COMPANY_CERT_COLUMNS = [
+  { key: 'id', label: 'ID' },
+  { key: 'cert_name', label: '证书名称' },
+  { key: 'cert_category', label: '类别' },
+  { key: 'cert_no', label: '证书编号' },
+  { key: 'holder_entity', label: '持有人' },
+  { key: 'expire_date', label: '有效期至' },
+  { key: 'days_left', label: '剩余天数' },
+  { key: 'status', label: '状态' },
+]
+
+const REGISTERED_STAFF_COLUMNS = [
+  { key: 'id', label: 'ID' },
+  { key: 'person_name', label: '姓名' },
+  { key: 'id_card_masked', label: '身份证号（脱敏）' },
+  { key: 'specialty', label: '专业' },
+  { key: 'cert_no', label: '注册证书号' },
+  { key: 'reg_unit', label: '注册单位' },
+  { key: 'contract_end', label: '合同到期' },
+  { key: 'days_left', label: '剩余天数' },
+  { key: 'status', label: '状态' },
+]
+
+const EMPLOYEE_COLUMNS = [
+  { key: 'id', label: 'ID' },
+  { key: 'emp_name', label: '姓名' },
+  { key: 'department_code', label: '部门代码' },
+  { key: 'job_title', label: '岗位' },
+  { key: 'hire_date', label: '入职日期' },
+  { key: 'probation_end', label: '试用期至' },
+  { key: 'contract_end', label: '合同到期' },
+  { key: 'days_left', label: '剩余天数' },
+  { key: 'status', label: '状态' },
+]
+
+const ALL_EXPIRATION_COLUMNS = [
+  { key: 'category', label: '类别' },
+  { key: 'target_name', label: '对象' },
+  { key: 'detail', label: '说明' },
+  { key: 'due_date', label: '到期/约定日期' },
+  { key: 'days_left', label: '剩余天数' },
+  { key: 'status', label: '状态' },
+]
+
 export interface ExecuteToolOptions {
   fetchImpl?: typeof fetch
   secretKey?: Buffer | null
@@ -388,6 +505,21 @@ export async function executeTool(
   if (FINANCE_TOOLS.has(toolName) && !hasFeature(user, 'can_view_finance')) {
     return { ok: false, status: 403, error: PERMISSION_DENIED_ERROR }
   }
+  if (
+    toolName === EMPLOYEE_TOOL &&
+    !(
+      hasFeature(user, 'is_admin') ||
+      hasFeature(user, 'can_view_finance') ||
+      hasFeature(user, 'can_edit_ledger')
+    )
+  ) {
+    return { ok: false, status: 403, error: PERMISSION_DENIED_ERROR }
+  }
+  const canUseEmployeeData =
+    hasFeature(user, 'is_admin') ||
+    hasFeature(user, 'can_view_finance') ||
+    hasFeature(user, 'can_edit_ledger')
+  const canViewFinance = hasFeature(user, 'can_view_finance')
 
   try {
     switch (toolName) {
@@ -645,6 +777,431 @@ export async function executeTool(
         }
       }
 
+      case 'search_bank_flows': {
+        const where: string[] = []
+        const params: Array<string | number> = []
+        const search = argString(safeArgs, ['search', 'keyword', 'query', 'counterparty', 'counterpartyName'])
+        if (search) {
+          where.push(
+            `(instr(lower(counterparty_name), lower(?)) > 0 OR instr(lower(summary), lower(?)) > 0
+              OR instr(lower(account_name), lower(?)) > 0 OR instr(lower(COALESCE(tx_no, '')), lower(?)) > 0)`,
+          )
+          params.push(search, search, search, search)
+        }
+        const direction = argString(safeArgs, ['direction'])
+        if (direction === 'in' || direction === 'out') {
+          where.push(`direction = ?`)
+          params.push(direction)
+        }
+        const status = argString(safeArgs, ['reconcileStatus', 'reconcile_status', 'status'])
+        if (status && ['unmatched', 'matched', 'ignored'].includes(status)) {
+          where.push(`reconcile_status = ?`)
+          params.push(status)
+        }
+        const dateFrom = argDateString(safeArgs, ['dateFrom', 'date_from', 'from'])
+        if (dateFrom) {
+          where.push(`tx_date >= ?`)
+          params.push(dateFrom)
+        }
+        const dateTo = argDateString(safeArgs, ['dateTo', 'date_to', 'to'])
+        if (dateTo) {
+          where.push(`tx_date <= ?`)
+          params.push(dateTo)
+        }
+        const limit = argInt(safeArgs, ['limit'], 1, 100) ?? 20
+        const whereSql = where.length > 0 ? `WHERE ${where.join(' AND ')}` : ''
+        const rows = db
+          .prepare(
+            `SELECT id, tx_no, account_name, direction, amount, counterparty_name, tx_date,
+                    summary, reconcile_status, reconcile_type, linked_record_id, note
+             FROM bank_transactions ${whereSql}
+             ORDER BY tx_date DESC, id DESC LIMIT ?`,
+          )
+          .all(...params, limit) as Array<Record<string, any>>
+        const citations: Citation[] = rows.map((r, i) => ({
+          index: i + 1,
+          type: 'bank_flow',
+          title: `银行流水：${r.counterparty_name} ${fmtAmount(r.amount)} 元`,
+          content: `银行流水 #${r.id}｜交易日期：${r.tx_date}｜对方户名：${r.counterparty_name}｜方向：${r.direction === 'in' ? '收入' : '支出'}｜金额：${fmtAmount(r.amount)} 元｜本方账户：${r.account_name || '未填写'}｜摘要：${r.summary || '无'}｜对账状态：${r.reconcile_status}${r.tx_no ? `｜流水号：${r.tx_no}` : ''}`,
+          ref_id: Number(r.id),
+        }))
+        const cards: ChatCard[] =
+          rows.length > 0
+            ? [{ type: 'bank_flow_list', title: '银行流水', columns: BANK_FLOW_COLUMNS, rows }]
+            : []
+        return { ok: true, data: { transactions: rows, count: rows.length }, citations, cards }
+      }
+
+      case 'search_branch_fees': {
+        const where: string[] = []
+        const params: Array<string | number> = []
+        const search = argString(safeArgs, ['search', 'keyword', 'query', 'branchName', 'branch_name', 'branch'])
+        if (search) {
+          where.push(
+            `(instr(lower(branch_name), lower(?)) > 0 OR instr(lower(period_label), lower(?)) > 0
+              OR instr(lower(calc_rule), lower(?)) > 0)`,
+          )
+          params.push(search, search, search)
+        }
+        const periodLabel = argString(safeArgs, ['periodLabel', 'period_label', 'period'])
+        if (periodLabel) {
+          where.push(`period_label = ?`)
+          params.push(periodLabel)
+        }
+        const status = argString(safeArgs, ['status'])
+        if (status && ['unpaid', 'partial', 'paid', 'waived'].includes(status)) {
+          where.push(`status = ?`)
+          params.push(status)
+        }
+        const limit = argInt(safeArgs, ['limit'], 1, 100) ?? 20
+        const whereSql = where.length > 0 ? `WHERE ${where.join(' AND ')}` : ''
+        const rows = db
+          .prepare(
+            `SELECT id, branch_name, period_label, contract_id, calc_rule, receivable_amount,
+                    received_amount, due_date, status, note
+             FROM branch_management_fees ${whereSql}
+             ORDER BY period_label DESC, id DESC LIMIT ?`,
+          )
+          .all(...params, limit) as Array<Record<string, any>>
+        const citations: Citation[] = rows.map((r, i) => ({
+          index: i + 1,
+          type: 'branch_fee',
+          title: `分公司管理费：${r.branch_name}（${r.period_label}）`,
+          content: `分公司管理费 #${r.id}｜分公司：${r.branch_name}｜期间：${r.period_label}｜应收：${fmtAmount(r.receivable_amount)} 元｜已收：${fmtAmount(r.received_amount)} 元｜应收日期：${r.due_date || '未约定'}｜状态：${r.status}${r.calc_rule ? `｜计提规则：${r.calc_rule}` : ''}`,
+          ref_id: Number(r.id),
+        }))
+        const cards: ChatCard[] =
+          rows.length > 0
+            ? [{ type: 'branch_fee_list', title: '分公司管理费', columns: BRANCH_FEE_COLUMNS, rows }]
+            : []
+        return { ok: true, data: { fees: rows, count: rows.length }, citations, cards }
+      }
+
+      case 'search_company_certs': {
+        const today = argDateString(safeArgs, ['today']) ?? todayDateString()
+        const where: string[] = []
+        const params: Array<string | number> = []
+        const search = argString(safeArgs, ['search', 'keyword', 'query', 'certName', 'cert_name'])
+        if (search) {
+          where.push(
+            `(instr(lower(cert_name), lower(?)) > 0 OR instr(lower(cert_no), lower(?)) > 0
+              OR instr(lower(holder_entity), lower(?)) > 0 OR instr(lower(cert_category), lower(?)) > 0)`,
+          )
+          params.push(search, search, search, search)
+        }
+        const category = argString(safeArgs, ['category', 'certCategory', 'cert_category'])
+        if (category) {
+          where.push(`instr(lower(cert_category), lower(?)) > 0`)
+          params.push(category)
+        }
+        const status = argString(safeArgs, ['status'])
+        if (status && ['active', 'renewing', 'expired', 'archived'].includes(status)) {
+          where.push(`status = ?`)
+          params.push(status)
+        }
+        const withinDays = argInt(safeArgs, ['withinDays', 'within_days'], 0, 3650)
+        if (withinDays !== undefined) {
+          where.push(`expire_date != '' AND julianday(expire_date) - julianday(?) <= ?`)
+          params.push(today, withinDays)
+        }
+        const limit = argInt(safeArgs, ['limit'], 1, 100) ?? 50
+        const whereSql = where.length > 0 ? `WHERE ${where.join(' AND ')}` : ''
+        const rawRows = db
+          .prepare(
+            `SELECT id, cert_name, cert_category, cert_no, holder_entity, issue_date, expire_date,
+                    remind_days, status, note
+             FROM company_certs ${whereSql}
+             ORDER BY (expire_date = '') ASC, expire_date ASC, id ASC LIMIT ?`,
+          )
+          .all(...params, limit) as Array<Record<string, any>>
+        const rows: Array<Record<string, any>> = rawRows.map((r) => ({
+          ...r,
+          days_left: r.expire_date ? daysBetween(today, String(r.expire_date)) : null,
+        }))
+        const citations: Citation[] = rows.map((r, i) => ({
+          index: i + 1,
+          type: 'company_cert',
+          title: `公司资质：${r.cert_name}`,
+          content: `公司资质证书 #${r.id}｜名称：${r.cert_name}｜类别：${r.cert_category}｜编号：${r.cert_no || '未填写'}｜持有人：${r.holder_entity || '未填写'}｜有效期至：${r.expire_date || '未填写'}${r.days_left === null ? '' : `（剩余 ${r.days_left} 天）`}｜状态：${r.status}`,
+          ref_id: Number(r.id),
+        }))
+        const cards: ChatCard[] =
+          rows.length > 0
+            ? [{ type: 'company_cert_list', title: '公司资质证书', columns: COMPANY_CERT_COLUMNS, rows }]
+            : []
+        return { ok: true, data: { certs: rows, count: rows.length }, citations, cards }
+      }
+
+      case 'search_registered_staff': {
+        const today = argDateString(safeArgs, ['today']) ?? todayDateString()
+        const where: string[] = []
+        const params: Array<string | number> = []
+        const search = argString(safeArgs, ['search', 'keyword', 'query', 'personName', 'person_name', 'name'])
+        if (search) {
+          where.push(
+            `(instr(lower(person_name), lower(?)) > 0 OR instr(lower(specialty), lower(?)) > 0
+              OR instr(lower(cert_no), lower(?)) > 0 OR instr(lower(reg_unit), lower(?)) > 0)`,
+          )
+          params.push(search, search, search, search)
+        }
+        const specialty = argString(safeArgs, ['specialty'])
+        if (specialty) {
+          where.push(`instr(lower(specialty), lower(?)) > 0`)
+          params.push(specialty)
+        }
+        const status = argString(safeArgs, ['status'])
+        if (status && ['active', 'renewing', 'inactive'].includes(status)) {
+          where.push(`status = ?`)
+          params.push(status)
+        }
+        const limit = argInt(safeArgs, ['limit'], 1, 100) ?? 50
+        const whereSql = where.length > 0 ? `WHERE ${where.join(' AND ')}` : ''
+        // 只选出脱敏字段：绝不查询、不返回完整身份证号
+        const rawRows = db
+          .prepare(
+            `SELECT id, person_name, id_card_masked, specialty, cert_no, reg_unit,
+                    social_security_status, contract_start, contract_end, continuing_edu_due, status, note
+             FROM registered_staff ${whereSql}
+             ORDER BY (contract_end = '') ASC, contract_end ASC, id ASC LIMIT ?`,
+          )
+          .all(...params, limit) as Array<Record<string, any>>
+        const rows: Array<Record<string, any>> = rawRows.map((r) => ({
+          ...r,
+          days_left: r.contract_end ? daysBetween(today, String(r.contract_end)) : null,
+        }))
+        const citations: Citation[] = rows.map((r, i) => ({
+          index: i + 1,
+          type: 'registered_staff',
+          title: `注册人员：${r.person_name}（${r.specialty}）`,
+          content: `注册人员 #${r.id}｜姓名：${r.person_name}｜身份证（脱敏）：${r.id_card_masked || '未填写'}｜专业：${r.specialty}｜注册证书号：${r.cert_no || '未填写'}｜注册单位：${r.reg_unit || '未填写'}｜合同到期：${r.contract_end || '未填写'}${r.days_left === null ? '' : `（剩余 ${r.days_left} 天）`}｜状态：${r.status}`,
+          ref_id: Number(r.id),
+        }))
+        const cards: ChatCard[] =
+          rows.length > 0
+            ? [{ type: 'registered_staff_list', title: '注册人员', columns: REGISTERED_STAFF_COLUMNS, rows }]
+            : []
+        return { ok: true, data: { staff: rows, count: rows.length }, citations, cards }
+      }
+
+      case 'search_employees': {
+        const today = argDateString(safeArgs, ['today']) ?? todayDateString()
+        const where: string[] = []
+        const params: Array<string | number> = []
+        const search = argString(safeArgs, ['search', 'keyword', 'query', 'name', 'empName', 'emp_name'])
+        if (search) {
+          where.push(
+            `(instr(lower(emp_name), lower(?)) > 0 OR instr(lower(job_title), lower(?)) > 0
+              OR instr(lower(department_code), lower(?)) > 0)`,
+          )
+          params.push(search, search, search)
+        }
+        const deptCode = argString(safeArgs, ['departmentCode', 'department_code', 'department'])
+        if (deptCode) {
+          where.push(`instr(lower(department_code), lower(?)) > 0`)
+          params.push(deptCode)
+        }
+        const status = argString(safeArgs, ['status'])
+        if (status && ['active', 'probation', 'resigned'].includes(status)) {
+          where.push(`status = ?`)
+          params.push(status)
+        }
+        const limit = argInt(safeArgs, ['limit'], 1, 100) ?? 50
+        const whereSql = where.length > 0 ? `WHERE ${where.join(' AND ')}` : ''
+        const rawRows = db
+          .prepare(
+            `SELECT id, emp_name, department_code, job_title, hire_date, probation_end,
+                    contract_start, contract_end, status, note
+             FROM employees ${whereSql}
+             ORDER BY (contract_end = '') ASC, contract_end ASC, id ASC LIMIT ?`,
+          )
+          .all(...params, limit) as Array<Record<string, any>>
+        const rows: Array<Record<string, any>> = rawRows.map((r) => ({
+          ...r,
+          days_left: r.contract_end ? daysBetween(today, String(r.contract_end)) : null,
+        }))
+        const citations: Citation[] = rows.map((r, i) => ({
+          index: i + 1,
+          type: 'employee',
+          title: `员工：${r.emp_name}`,
+          content: `员工 #${r.id}｜姓名：${r.emp_name}｜部门：${r.department_code || '未填写'}｜岗位：${r.job_title || '未填写'}｜入职：${r.hire_date || '未填写'}｜试用期至：${r.probation_end || '未填写'}｜合同到期：${r.contract_end || '未填写'}${r.days_left === null ? '' : `（剩余 ${r.days_left} 天）`}｜状态：${r.status}`,
+          ref_id: Number(r.id),
+        }))
+        const cards: ChatCard[] =
+          rows.length > 0
+            ? [{ type: 'employee_list', title: '员工花名册', columns: EMPLOYEE_COLUMNS, rows }]
+            : []
+        return { ok: true, data: { employees: rows, count: rows.length }, citations, cards }
+      }
+
+      case 'list_all_expirations': {
+        const today = argDateString(safeArgs, ['today']) ?? todayDateString()
+        const withinDays = argInt(safeArgs, ['withinDays', 'within_days'], 0, 3650) ?? 60
+        const limit = argInt(safeArgs, ['limit'], 1, 200) ?? 50
+
+        const staffRows = db
+          .prepare(
+            `SELECT id, person_name, specialty, contract_end FROM registered_staff
+             WHERE status IN ('active','renewing') AND contract_end != ''
+               AND julianday(contract_end) - julianday(?) <= ?
+             ORDER BY contract_end ASC, id ASC LIMIT ?`,
+          )
+          .all(today, withinDays, limit) as Array<Record<string, any>>
+        const certRows = db
+          .prepare(
+            `SELECT id, cert_name, cert_category, holder_entity, expire_date FROM company_certs
+             WHERE status IN ('active','renewing') AND expire_date != ''
+               AND julianday(expire_date) - julianday(?) <= ?
+             ORDER BY expire_date ASC, id ASC LIMIT ?`,
+          )
+          .all(today, withinDays, limit) as Array<Record<string, any>>
+        const employeeRows = canUseEmployeeData
+          ? (db
+              .prepare(
+                `SELECT id, emp_name, department_code, contract_end FROM employees
+                 WHERE status IN ('active','probation') AND contract_end != ''
+                   AND julianday(contract_end) - julianday(?) <= ?
+                 ORDER BY contract_end ASC, id ASC LIMIT ?`,
+              )
+              .all(today, withinDays, limit) as Array<Record<string, any>>)
+          : []
+        const milestoneRows = canViewFinance
+          ? (db
+              .prepare(
+                `SELECT m.id AS id, m.contract_id AS contract_id, m.stage_name AS stage_name,
+                        m.planned_amount AS planned_amount, m.due_date AS due_date,
+                        c.contract_no AS contract_no, c.customer_name AS customer_name
+                 FROM contract_milestones m
+                 JOIN contracts c ON c.id = m.contract_id
+                 WHERE m.status = 'pending' AND m.due_date != '' AND m.due_date < ?
+                 ORDER BY m.due_date ASC, m.id ASC LIMIT ?`,
+              )
+              .all(today, limit) as Array<Record<string, any>>)
+          : []
+        let agingDays = 60
+        try {
+          const row = db.prepare(`SELECT ar_aging_alert_days FROM app_settings WHERE id = 1`).get() as
+            | { ar_aging_alert_days?: number }
+            | undefined
+          const v = Number(row?.ar_aging_alert_days)
+          if (Number.isFinite(v) && v > 0) agingDays = Math.floor(v)
+        } catch {
+          /* 取默认账龄阈值 */
+        }
+        const receivableRows = canViewFinance
+          ? (db
+              .prepare(
+                `SELECT id, contract_no, customer_name, project_name, invoiced_unpaid, oldest_invoice_days
+                 FROM v_contract_progress
+                 WHERE invoiced_unpaid > 0 AND oldest_invoice_days >= ?
+                 ORDER BY oldest_invoice_days DESC, id ASC LIMIT ?`,
+              )
+              .all(agingDays, limit) as Array<Record<string, any>>)
+          : []
+        const legacyRows = listExpirations(db, { withinDays, today, limit })
+
+        const items: Array<Record<string, any>> = []
+        for (const r of staffRows) {
+          items.push({
+            category: 'registered_staff',
+            target_name: r.person_name,
+            detail: `注册人员（${r.specialty}）合同到期`,
+            due_date: r.contract_end,
+            days_left: daysBetween(today, String(r.contract_end)),
+            status: 'active',
+            ref_id: Number(r.id),
+          })
+        }
+        for (const r of certRows) {
+          items.push({
+            category: 'company_certs',
+            target_name: r.cert_name,
+            detail: `公司资质（${r.cert_category}）有效期`,
+            due_date: r.expire_date,
+            days_left: daysBetween(today, String(r.expire_date)),
+            status: 'active',
+            ref_id: Number(r.id),
+          })
+        }
+        for (const r of employeeRows) {
+          items.push({
+            category: 'employees',
+            target_name: r.emp_name,
+            detail: `员工（${r.department_code || '未填写部门'}）合同到期`,
+            due_date: r.contract_end,
+            days_left: daysBetween(today, String(r.contract_end)),
+            status: 'active',
+            ref_id: Number(r.id),
+          })
+        }
+        for (const r of milestoneRows) {
+          const overdue = daysBetween(String(r.due_date), today)
+          items.push({
+            category: 'contract_milestones',
+            target_name: `${r.customer_name} / ${r.stage_name}`,
+            detail: `逾期收款节点（合同 ${r.contract_no || `#${r.contract_id}`}，应收 ${fmtAmount(r.planned_amount)} 元）`,
+            due_date: r.due_date,
+            days_left: overdue === null ? null : -overdue,
+            status: 'overdue',
+            ref_id: Number(r.id),
+          })
+        }
+        for (const r of receivableRows) {
+          items.push({
+            category: 'invoiced_unpaid',
+            target_name: `${r.customer_name} / ${r.project_name}`,
+            detail: `超期未回款合同 ${r.contract_no || `#${r.id}`}（已开票未回款 ${fmtAmount(r.invoiced_unpaid)} 元，最早发票账龄 ${r.oldest_invoice_days} 天）`,
+            due_date: '',
+            days_left: null,
+            status: 'overdue',
+            ref_id: Number(r.id),
+          })
+        }
+        for (const r of legacyRows) {
+          items.push({
+            category: 'expirations',
+            target_name: r.target_name,
+            detail: `到期台账（${r.category}）`,
+            due_date: r.expire_date,
+            days_left: Number(r.days_left),
+            status: r.status,
+            ref_id: Number(r.id),
+          })
+        }
+
+        const citations: Citation[] = items.slice(0, limit).map((it, i) => ({
+          index: i + 1,
+          type: 'expiration',
+          title: `到期/逾期：${it.target_name}`,
+          content: `类别：${it.category}｜对象：${it.target_name}｜说明：${it.detail}｜日期：${it.due_date || '—'}｜剩余天数：${it.days_left === null ? '未知' : it.days_left}｜状态：${it.status}`,
+          ref_id: Number(it.ref_id),
+        }))
+        const counts = {
+          registered_staff: staffRows.length,
+          company_certs: certRows.length,
+          employees: employeeRows.length,
+          contract_milestones: milestoneRows.length,
+          invoiced_unpaid: receivableRows.length,
+          expirations: legacyRows.length,
+        }
+        const cards: ChatCard[] =
+          items.length > 0
+            ? [
+                {
+                  type: 'all_expirations',
+                  title: '全部到期与逾期事项',
+                  columns: ALL_EXPIRATION_COLUMNS,
+                  rows: items,
+                },
+              ]
+            : []
+        return {
+          ok: true,
+          data: { items, counts, total: items.length, within_days: withinDays },
+          citations,
+          cards,
+        }
+      }
+
       default:
         return { ok: false, error: '不支持的查询工具；仅支持台账与知识库查询' }
     }
@@ -796,6 +1353,15 @@ function heuristicRoute(question: string): HeuristicRoute {
     if (/(未回款|已开票未收|开票未回)/.test(q)) args.onlyInvoicedUnpaid = true
     return { tool: 'search_contracts', args }
   }
+  // 5.1) 银行流水 / 分公司管理费 / 公司资质 / 注册人员 / 员工花名册 / 全部到期
+  if (/(银行流水|流水|对账单|收付款明细)/.test(q)) return { tool: 'search_bank_flows', args: {} }
+  if (/(分公司|管理费)/.test(q)) return { tool: 'search_branch_fees', args: {} }
+  if (/(公司资质|资质证书|企业证书|证照)/.test(q)) return { tool: 'search_company_certs', args: {} }
+  if (/(注册人员|注册师|建造师|挂证|注册证书)/.test(q)) return { tool: 'search_registered_staff', args: {} }
+  if (/(员工|花名册|入职|试用期)/.test(q)) return { tool: 'search_employees', args: {} }
+  if (/(全部到期|所有到期|到期事项总览|到期与逾期)/.test(q)) {
+    return { tool: 'list_all_expirations', args: {} }
+  }
   // 6) 默认走知识库混合检索
   return { tool: 'search_kb', args: { query: q } }
 }
@@ -809,6 +1375,12 @@ const TOOL_INTRO: Record<string, string> = {
   search_quotes: '已查询报价记录，结果如下：',
   list_expirations: '已查询到期台账，结果如下：',
   list_overdue_receivables: '已查询逾期应收，结果如下：',
+  search_bank_flows: '已查询银行流水，结果如下：',
+  search_branch_fees: '已查询分公司管理费，结果如下：',
+  search_company_certs: '已查询公司资质证书，结果如下：',
+  search_registered_staff: '已查询注册人员，结果如下：',
+  search_employees: '已查询员工花名册，结果如下：',
+  list_all_expirations: '已汇总全部到期与逾期事项，结果如下：',
   search_kb: '已检索企业知识库，相关片段如下：',
 }
 
@@ -823,6 +1395,91 @@ function buildLocalAnswer(toolName: string, citations: any[]): string {
     return `[${idx}] ${clipText(String(c?.content ?? c?.title ?? ''), maxLen)}`
   })
   return `${intro}\n${lines.join('\n')}`
+}
+
+// ==================== 对话模式：严格知识库 / 通用办公 / 自动 ====================
+
+export function normalizeChatMode(raw: unknown): ChatMode {
+  const v = String(raw ?? '').trim().toLowerCase()
+  if (v === 'general_office' || v === 'general' || v === 'office') return 'general_office'
+  if (v === 'auto') return 'auto'
+  return 'strict_kb'
+}
+
+function resolveSimilarityThreshold(db: Db): number {
+  try {
+    const row = db.prepare(`SELECT similarity_threshold FROM app_settings WHERE id = 1`).get() as
+      | { similarity_threshold?: number }
+      | undefined
+    const v = Number(row?.similarity_threshold)
+    if (Number.isFinite(v) && v > 0) return v
+  } catch {
+    /* 旧库缺列时用默认阈值 */
+  }
+  return DEFAULT_SIMILARITY_THRESHOLD
+}
+
+// 知识库检索命中的最可信相似度：精排分数（0..1）或查询向量与切片向量的余弦相似度。
+// RRF 融合分只有 0.016~0.033，绝不能当相似度阈值使用；无任何相似度信号时返回 null（纯词法命中视为有依据）。
+function bestKbSimilarity(db: Db, hits: any[], queryVector?: number[]): number | null {
+  let best: number | null = null
+  const qVec =
+    Array.isArray(queryVector) && queryVector.length > 0 ? toFloat32Normalized(queryVector) : null
+  for (const hit of Array.isArray(hits) ? hits : []) {
+    const score = Number(hit?.score)
+    if (Number.isFinite(score) && score >= RERANK_SIMILARITY_MIN) {
+      best = best === null ? score : Math.max(best, score)
+      continue
+    }
+    if (!qVec) continue
+    const chunkId = Number(hit?.chunk_id)
+    if (!Number.isInteger(chunkId) || chunkId <= 0) continue
+    let row: { embedding?: Buffer | null } | undefined
+    try {
+      row = db.prepare(`SELECT embedding FROM kb_chunks WHERE id = ?`).get(chunkId) as
+        | { embedding?: Buffer | null }
+        | undefined
+    } catch {
+      row = undefined
+    }
+    if (!row?.embedding) continue
+    const chunkVec = base64ToFloat32(Buffer.from(row.embedding).toString('base64'))
+    if (chunkVec.length !== qVec.length) continue
+    const sim = dotProduct(qVec, toFloat32Normalized(chunkVec))
+    if (Number.isFinite(sim)) best = best === null ? sim : Math.max(best, sim)
+  }
+  return best
+}
+
+function hasSearchableChunks(db: Db, allowedSpaceIds: number[]): boolean {
+  const ids = Array.isArray(allowedSpaceIds)
+    ? allowedSpaceIds.map(Number).filter((n) => Number.isInteger(n) && n > 0)
+    : []
+  if (ids.length === 0) return false
+  try {
+    const row = db
+      .prepare(`SELECT 1 AS ok FROM kb_chunks WHERE space_id IN (${ids.map(() => '?').join(', ')}) LIMIT 1`)
+      .get(...ids) as { ok?: number } | undefined
+    return Boolean(row)
+  } catch {
+    return false
+  }
+}
+
+// 严格模式闸门：台账有行 → 有依据；知识库命中 → 看相似度；全空（含无授权空间或无文档）→ 强制拒答。
+function isGroundedInStrictMode(
+  db: Db,
+  toolName: string,
+  citations: any[],
+  data: any,
+  queryVector: number[] | undefined,
+  threshold: number,
+): boolean {
+  if (toolName !== 'search_kb') return citations.length > 0
+  if (citations.length === 0) return false
+  const sim = bestKbSimilarity(db, Array.isArray(data?.hits) ? data.hits : [], queryVector)
+  // sim === null：没有向量/精排相似度可用（如未向量化的手写文档），词法命中即视为有依据
+  return sim === null || sim >= threshold
 }
 
 // ==================== 对话主流程 ====================
@@ -855,6 +1512,13 @@ export async function handleChatSend(input: ChatSendInput): Promise<ChatSendResu
   const rawMessage = typeof input.message === 'string' ? input.message.trim() : ''
   const file = input.file && Buffer.isBuffer(input.file.buffer) ? input.file : null
   const userContent = rawMessage || (file ? `上传文件：${file.filename}` : '')
+
+  const chatMode = normalizeChatMode(input.chatMode)
+  const departmentId =
+    typeof input.departmentId === 'number' && Number.isInteger(input.departmentId) && input.departmentId > 0
+      ? input.departmentId
+      : null
+  const useDeptMemory = input.useDeptMemory !== false
 
   const sessionId = ensureSession(db, user, input.sessionId ?? null, now)
   const maxRounds =
@@ -924,6 +1588,64 @@ export async function handleChatSend(input: ChatSendInput): Promise<ChatSendResu
     userName: user.username,
   }
 
+  // ---------- 部门记忆（仅在部门可访问且允许注入时读取；绝不写盘） ----------
+  let deptMemory: DepartmentMemoryView | null = null
+  const dataDir = typeof input.dataDir === 'string' && input.dataDir.trim() ? input.dataDir : ''
+  if (departmentId && useDeptMemory && dataDir && canAccessDepartment(db, user, departmentId)) {
+    try {
+      deptMemory = readDepartmentMemory(db, dataDir, departmentId, { maxChars: MEMORY_MAX_CHARS })
+    } catch {
+      deptMemory = null
+    }
+  }
+
+  // 通用办公模式回答（直接调模型，不检索知识库、不做拒答拦截）
+  const runGeneralOffice = async (): Promise<string> => {
+    if (!llmReady) {
+      return '未配置模型，无法进入通用办公模式。请先在设置页填写模型接口地址与 API Key，或切回严格知识库模式查询台账与文档。'
+    }
+    const messages = buildGeneralOfficeMessages({
+      question: userContent,
+      history,
+      today,
+      memoryMd: deptMemory?.contentMd,
+      departmentName: deptMemory?.name,
+    })
+    emitStatus('generating', '正在生成回答...')
+    emit('meta', { sessionId, citations: [], cards: [] })
+    let streamed = ''
+    try {
+      if (typeof llm.chatStream === 'function') {
+        const finalText = await llm.chatStream(
+          messages,
+          (delta) => {
+            if (typeof delta === 'string' && delta.length > 0) {
+              streamed += delta
+              emit('delta', { text: delta })
+            }
+          },
+          { temperature: 0.3 },
+        )
+        const returned = typeof finalText === 'string' ? finalText.trim() : ''
+        if (returned) {
+          if (!streamed.trim()) emit('delta', { text: returned })
+          return returned
+        }
+      } else {
+        const text = await llm.chat(messages, { temperature: 0.3 })
+        const reply = typeof text === 'string' ? text.trim() : ''
+        if (reply) {
+          emit('delta', { text: reply })
+          return reply
+        }
+      }
+    } catch {
+      /* 模型异常时用已收到的流式内容或提示降级 */
+    }
+    if (streamed.trim()) return streamed.trim()
+    return '模型响应失败，请稍后重试。'
+  }
+
   // ---------- 路由开始 ----------
   // 空消息且无文件
   if (!userContent) {
@@ -976,6 +1698,34 @@ export async function handleChatSend(input: ChatSendInput): Promise<ChatSendResu
   }
 
   // ---------- 分支 B：文本（路由 → 录入 / 查询 / 闲聊 / 拒绝） ----------
+
+  // 部门记忆迭代建议（HITL：只出 Diff 卡，绝不自动写 MEMORY.md）
+  const memoryIntent = detectMemoryUpdateIntent(userContent)
+  if (deptMemory && departmentId && memoryIntent.isUpdate) {
+    const proposal = proposeMemoryUpdate(deptMemory.contentMd, memoryIntent.fact)
+    const diffLines = computeLineDiff(deptMemory.contentMd, proposal.proposedMd)
+    const memoryCard = {
+      type: 'memory_update_suggestion',
+      title: '部门记忆更新建议',
+      departmentId,
+      departmentName: deptMemory.name,
+      currentMd: deptMemory.contentMd,
+      proposedMd: proposal.proposedMd,
+      diffLines,
+      changeSummary: proposal.changeSummary,
+      canEditMemory: canEditDepartmentMemory(db, user, departmentId),
+    }
+    const reply = `已生成部门记忆更新建议（未写入，请确认后再保存）：${proposal.changeSummary}`
+    emit('meta', { sessionId, citations: [], cards: [memoryCard] })
+    emit('delta', { text: reply })
+    return finish(reply, { citations: [], cards: [memoryCard] })
+  }
+
+  // 通用办公模式：跳过知识库检索与拒答闸门，直接调用模型
+  if (chatMode === 'general_office') {
+    const reply = await runGeneralOffice()
+    return finish(reply, { citations: [], cards: [] })
+  }
   let intent: 'query' | 'ingest' | 'smalltalk' | 'reject' = 'query'
   let routerTool: string | undefined
   let routerArgs: Record<string, any> = {}
@@ -1121,6 +1871,27 @@ export async function handleChatSend(input: ChatSendInput): Promise<ChatSendResu
   const citations = toolResult.citations ?? []
   const cards = toolResult.cards ?? []
   const data = toolResult.data
+
+  // ---------- 防幻觉闸门：strict_kb 无依据直接拒答，auto 回退通用办公 ----------
+  const similarityThreshold = resolveSimilarityThreshold(db)
+  const queryVector = Array.isArray(execArgs.queryVector) ? execArgs.queryVector : undefined
+  const grounded = isGroundedInStrictMode(
+    db,
+    toolName,
+    citations,
+    data,
+    queryVector,
+    similarityThreshold,
+  )
+  if (!grounded) {
+    if (chatMode === 'auto') {
+      const reply = await runGeneralOffice()
+      return finish(reply, { citations: [], cards: [] })
+    }
+    emit('meta', { sessionId, citations: [], cards: [] })
+    emit('delta', { text: NO_EVIDENCE_REFUSAL })
+    return finish(NO_EVIDENCE_REFUSAL, { citations: [], cards: [] })
+  }
 
   // 生成回答前先下发 meta（引用与卡片），随后逐段 delta
   emitStatus('generating', '正在生成回答...')

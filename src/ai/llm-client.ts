@@ -1,6 +1,11 @@
 // 原生 fetch 调用 OpenAI 兼容接口：普通 JSON / SSE 流式 / Vision / Embedding
 import { decryptSecret, isEncryptedSecret } from '../auth/crypto.js'
 import type { Db } from '../ledger/db.js'
+import {
+  loadModelConfigV2,
+  type RuntimeModelConfigV2,
+  type RuntimeProviderEntry,
+} from './model-config.js'
 
 // ==================== 对外类型（跨 agent 契约） ====================
 
@@ -25,6 +30,8 @@ export interface RerankRuntimeConfig {
   apiKey: string
   model: string
   topN: number
+  /** V2 多提供商精排配置（已解密，仅内部使用） */
+  providers?: RuntimeProviderEntry[]
 }
 
 export interface LlmConfig {
@@ -37,6 +44,11 @@ export interface LlmConfig {
   visionApiKey?: string
   embedBaseUrl?: string
   embedApiKey?: string
+  /** 多提供商 V2 运行时配置（仅内部使用，绝不直接返回客户端） */
+  modelConfigV2?: RuntimeModelConfigV2
+  chatProviders?: RuntimeProviderEntry[]
+  visionProviders?: RuntimeProviderEntry[]
+  embedProviders?: RuntimeProviderEntry[]
 }
 
 export interface LlmChatOptions {
@@ -66,10 +78,34 @@ export interface LlmClient {
   isConfigured(): boolean
 }
 
+export interface LlmFallbackAttempt {
+  name: string
+  endpointUrl: string
+  httpStatus: number | null
+  errorDetail: string
+}
+
+export class LlmFallbackError extends Error {
+  attempts: LlmFallbackAttempt[]
+  constructor(attempts: LlmFallbackAttempt[], message?: string) {
+    super(
+      message ??
+        `模型调用失败（已尝试 ${attempts.length} 次）${
+          attempts.length > 0 ? `：${attempts[attempts.length - 1].errorDetail}` : ''
+        }`,
+    )
+    this.name = 'LlmFallbackError'
+    this.attempts = attempts
+  }
+}
+
 export interface CreateLlmClientOptions {
   fetchImpl?: typeof fetch
   timeoutMs?: number
   now?: () => number
+  db?: Db
+  secretKey?: Buffer | null
+  modelConfigV2?: RuntimeModelConfigV2
 }
 
 // ==================== 默认值 ====================
@@ -111,6 +147,7 @@ interface AppSettingsLite {
   rerank_api_key_enc?: string | null
   rerank_model?: string | null
   rerank_top_n?: number | null
+  model_config_v2_json?: string | null
 }
 
 // 去首尾空白与末尾多余斜杠（保留协议与路径）
@@ -339,11 +376,33 @@ export function loadModelConfigs(db: Db, secretKey?: Buffer | null): ModelConfig
 }
 
 /**
- * 检索精排（可选）运行时配置：默认关闭；sameAsEmbed 默认 true 复用向量端点，
- * 否则使用独立 rerank_base_url / rerank_api_key_enc。
+ * 检索精排（可选）运行时配置：默认关闭；优先读取 V2 配置，否则兼容旧版扁平列。
  */
 export function loadRerankConfig(db: Db, secretKey?: Buffer | null): RerankRuntimeConfig {
   const row = readSettingsRow(db)
+  if (String(row.model_config_v2_json ?? '').trim()) {
+    try {
+      const v2 = loadModelConfigV2(db, secretKey)
+      const allProviders = Array.isArray(v2.rerank?.providers) ? v2.rerank.providers : []
+      const enabledProviders = allProviders.filter(
+        (p) => p && p.enabled !== false && String(p.endpointUrl ?? '').trim(),
+      )
+      const primary = enabledProviders[0] ?? allProviders[0]
+      return {
+        enabled: Boolean(v2.rerank?.enabled),
+        sameAsEmbed: flagIsOn(row.rerank_same_as_embed, true),
+        baseUrl: primary ? String(primary.endpointUrl ?? '').trim() : '',
+        apiKey: primary ? String(primary.apiKey ?? '').trim() : '',
+        model: primary
+          ? String(primary.model ?? '').trim()
+          : String(row.rerank_model ?? '').trim() || DEFAULT_RERANK_MODEL,
+        topN: clampTopN(v2.rerank?.topN ?? row.rerank_top_n),
+        providers: enabledProviders.length > 0 ? enabledProviders : allProviders,
+      }
+    } catch {
+      /* 回退旧版解析 */
+    }
+  }
   const configs = buildModelConfigs(row, secretKey)
   return buildRerankRuntime(row, configs)
 }
@@ -352,8 +411,9 @@ export function loadRerankConfig(db: Db, secretKey?: Buffer | null): RerankRunti
  * 兼容旧调用方的配置入口：baseUrl/apiKey 指向对话端点，同时把独立视觉/向量端点一并传出。
  */
 export function loadLlmConfig(db: Db, secretKey?: Buffer | null): LlmConfig {
-  const configs = loadModelConfigs(db, secretKey)
-  return {
+  const row = readSettingsRow(db)
+  const configs = buildModelConfigs(row, secretKey)
+  const out: LlmConfig = {
     baseUrl: configs.chat.baseUrl,
     apiKey: configs.chat.apiKey,
     chatModel: configs.chat.model,
@@ -364,6 +424,14 @@ export function loadLlmConfig(db: Db, secretKey?: Buffer | null): LlmConfig {
     embedBaseUrl: configs.embed.baseUrl,
     embedApiKey: configs.embed.apiKey,
   }
+  if (String(row.model_config_v2_json ?? '').trim()) {
+    try {
+      out.modelConfigV2 = loadModelConfigV2(db, secretKey)
+    } catch {
+      /* 忽略非法 V2 JSON，回退旧版配置 */
+    }
+  }
+  return out
 }
 
 // ==================== 响应解析工具 ====================
@@ -502,6 +570,634 @@ export function createLlmClient(config: LlmConfig, opts: CreateLlmClientOptions 
     return msg.split(key).join('***')
   }
 
+  // ==================== V2 多提供商：精确 endpointUrl + 顺序回退 ====================
+  type V2AttemptResult<T> =
+    | { ok: true; value: T }
+    | { ok: false; httpStatus: number | null; errorDetail: string; retryable: boolean }
+
+  const v2Config: RuntimeModelConfigV2 | null = (() => {
+    if (opts.modelConfigV2) return opts.modelConfigV2
+    const anyCfg = config as any
+    if (anyCfg?.modelConfigV2) return anyCfg.modelConfigV2 as RuntimeModelConfigV2
+    if (anyCfg?.v2 && typeof anyCfg.v2 === 'object') return anyCfg.v2 as RuntimeModelConfigV2
+    if (anyCfg?.chatProviders || anyCfg?.visionProviders || anyCfg?.embedProviders) {
+      return {
+        version: 2,
+        chat: Array.isArray(anyCfg.chatProviders) ? anyCfg.chatProviders : [],
+        vision: Array.isArray(anyCfg.visionProviders) ? anyCfg.visionProviders : [],
+        embed: Array.isArray(anyCfg.embedProviders) ? anyCfg.embedProviders : [],
+        rerank: { enabled: false, topN: DEFAULT_RERANK_TOP_N, providers: [] },
+      }
+    }
+    if (opts.db) {
+      try {
+        const row = opts.db
+          .prepare(`SELECT model_config_v2_json FROM app_settings WHERE id = 1`)
+          .get() as { model_config_v2_json?: string } | undefined
+        if (String(row?.model_config_v2_json ?? '').trim()) {
+          return loadModelConfigV2(opts.db, opts.secretKey ?? null)
+        }
+      } catch {
+        /* 无 V2 配置则回退旧版逻辑 */
+      }
+    }
+    return null
+  })()
+
+  function v2EnabledProviders(list: RuntimeProviderEntry[] | undefined): RuntimeProviderEntry[] {
+    if (!Array.isArray(list)) return []
+    return list.filter(
+      (p) => p && p.enabled !== false && String(p.endpointUrl ?? '').trim().length > 0,
+    )
+  }
+
+  function v2ModelsFor(provider: RuntimeProviderEntry): string[] {
+    const out: string[] = []
+    const push = (raw: unknown): void => {
+      const m = String(raw ?? '').trim()
+      if (m && !out.includes(m)) out.push(m)
+    }
+    push(provider.model)
+    if (Array.isArray(provider.fallbackModels)) {
+      for (const fm of provider.fallbackModels) push(fm)
+    }
+    return out
+  }
+
+  function v2TimeoutFor(
+    provider: RuntimeProviderEntry,
+    kind: 'chat' | 'vision' | 'embed',
+  ): number {
+    if (overrideTimeoutMs !== null) return overrideTimeoutMs
+    const pTimeout = Number((provider as any).timeoutMs)
+    if (Number.isFinite(pTimeout) && pTimeout > 0) return pTimeout
+    if (kind === 'embed') return EMBED_TIMEOUT_MS
+    if (kind === 'vision') return VISION_TIMEOUT_MS
+    return CHAT_TIMEOUT_MS
+  }
+
+  async function v2Fetch(
+    provider: RuntimeProviderEntry,
+    url: string,
+    body: unknown,
+    kind: 'chat' | 'vision' | 'embed',
+    gemini = false,
+  ): Promise<{
+    res: any
+    status: number
+    ok: boolean
+    timedOut: boolean
+    timeoutMs: number
+    error?: string
+  }> {
+    const timeoutMs = v2TimeoutFor(provider, kind)
+    const t = buildTimeoutSignal(timeoutMs)
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' }
+    const key = String(provider.apiKey ?? '').trim()
+    if (gemini) {
+      if (key) headers['x-goog-api-key'] = key
+    } else if (key) {
+      headers.Authorization = `Bearer ${key}`
+    }
+    try {
+      const res: any = await fetchImpl(url, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(body),
+        signal: t.signal,
+      })
+      const status = statusOf(res)
+      return { res, status, ok: isOkResponse(res), timedOut: false, timeoutMs }
+    } catch (err: any) {
+      if (t.timedOut()) {
+        return {
+          res: null,
+          status: 0,
+          ok: false,
+          timedOut: true,
+          timeoutMs,
+          error: `请求超时（${timeoutMs}ms）`,
+        }
+      }
+      return {
+        res: null,
+        status: 0,
+        ok: false,
+        timedOut: false,
+        timeoutMs,
+        error: `网络请求失败：${scrubKey(String(err?.message ?? err), key)}`,
+      }
+    } finally {
+      t.cleanup()
+    }
+  }
+
+  async function v2ReadBody(res: any): Promise<{ text: string; payload: any }> {
+    let text = ''
+    let payload: any = null
+    if (typeof res?.text === 'function') {
+      try {
+        text = String((await res.text()) ?? '')
+      } catch {
+        text = ''
+      }
+    }
+    if (text.trim()) {
+      try {
+        payload = JSON.parse(text)
+      } catch {
+        payload = null
+      }
+    }
+    if (!text.trim() && typeof res?.json === 'function') {
+      try {
+        payload = await res.json()
+        try {
+          text = JSON.stringify(payload) ?? ''
+        } catch {
+          text = ''
+        }
+      } catch {
+        payload = null
+      }
+    }
+    return { text, payload }
+  }
+
+  function v2NetworkFailure(f: { error?: string }): V2AttemptResult<never> {
+    return {
+      ok: false,
+      httpStatus: null,
+      errorDetail: String(f.error ?? '网络请求失败').slice(0, 300),
+      retryable: true,
+    }
+  }
+
+  function v2HttpFailure(
+    f: { status: number },
+    bodyText: string,
+    provider: RuntimeProviderEntry,
+  ): V2AttemptResult<never> {
+    const status = Number(f.status)
+    const httpStatus = Number.isFinite(status) && status > 0 ? status : null
+    const snippet = scrubKey(String(bodyText ?? ''), String(provider.apiKey ?? ''))
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 200)
+    const retryable =
+      status === 408 || status === 429 || (status >= 500 && status <= 599)
+    return {
+      ok: false,
+      httpStatus,
+      errorDetail: `HTTP ${httpStatus ?? '未知'}${snippet ? `：${snippet}` : ''}`.slice(0, 300),
+      retryable,
+    }
+  }
+
+  async function consumeV2Stream(
+    res: any,
+    onDelta: (text: string) => void | Promise<void>,
+  ): Promise<string> {
+    let full = ''
+    const handleLine = async (rawLine: string): Promise<boolean> => {
+      const line = rawLine.replace(/\r$/, '').trim()
+      if (!line || !line.startsWith('data:')) return false
+      const payloadText = line.slice(5).trim()
+      if (!payloadText) return false
+      if (payloadText === '[DONE]') return true
+      let json: any
+      try {
+        json = JSON.parse(payloadText)
+      } catch {
+        return false
+      }
+      const delta = contentFromMessagePayload(json)
+      if (typeof delta === 'string' && delta.length > 0) {
+        full += delta
+        await onDelta(delta)
+      }
+      return false
+    }
+    const consumeText = async (text: string): Promise<void> => {
+      for (const line of text.split(/\r?\n/)) {
+        if (await handleLine(line)) return
+      }
+    }
+    const body: any = res?.body
+    if (body && typeof body.getReader === 'function') {
+      const reader = body.getReader()
+      const decoder = new TextDecoder()
+      let buffer = ''
+      let finished = false
+      while (!finished) {
+        const { done, value } = await reader.read()
+        if (done) break
+        buffer += decoder.decode(value as Uint8Array, { stream: true })
+        let idx = buffer.indexOf('\n')
+        while (idx >= 0) {
+          const line = buffer.slice(0, idx)
+          buffer = buffer.slice(idx + 1)
+          if (await handleLine(line)) {
+            finished = true
+            break
+          }
+          idx = buffer.indexOf('\n')
+        }
+      }
+      if (!finished) {
+        buffer += decoder.decode()
+        if (buffer.trim()) await handleLine(buffer)
+      }
+      try {
+        if (finished && typeof reader.cancel === 'function') await reader.cancel()
+      } catch {
+        /* ignore */
+      }
+    } else if (body && typeof body[Symbol.asyncIterator] === 'function') {
+      const decoder = new TextDecoder()
+      let buffer = ''
+      let finished = false
+      for await (const chunk of body as AsyncIterable<Uint8Array | string>) {
+        buffer +=
+          typeof chunk === 'string' ? chunk : decoder.decode(chunk, { stream: true })
+        let idx = buffer.indexOf('\n')
+        while (idx >= 0) {
+          const line = buffer.slice(0, idx)
+          buffer = buffer.slice(idx + 1)
+          if (await handleLine(line)) {
+            finished = true
+            break
+          }
+          idx = buffer.indexOf('\n')
+        }
+        if (finished) break
+      }
+      if (!finished && buffer.trim()) await handleLine(buffer)
+    } else if (typeof res?.text === 'function') {
+      await consumeText(String((await res.text()) ?? ''))
+    } else if (typeof res?.json === 'function') {
+      const payload: any = await res.json()
+      const text = contentFromMessagePayload(payload)
+      if (typeof text === 'string' && text.length > 0) {
+        full += text
+        await onDelta(text)
+      }
+    }
+    return full
+  }
+
+  async function v2ChatOnce(
+    provider: RuntimeProviderEntry,
+    model: string,
+    messages: AnyMessage[],
+    options: LlmChatOptions | undefined,
+    stream: boolean,
+    kind: 'chat' | 'vision',
+    onDelta?: (text: string) => void | Promise<void>,
+  ): Promise<V2AttemptResult<string>> {
+    const apiKey = String(provider.apiKey ?? '').trim()
+    if (!apiKey) {
+      return { ok: false, httpStatus: null, errorDetail: '未配置 API Key', retryable: true }
+    }
+    const url = String(provider.endpointUrl ?? '').trim()
+    const body: Record<string, unknown> = {
+      model,
+      messages,
+      stream: Boolean(stream),
+    }
+    if (typeof options?.temperature === 'number' && Number.isFinite(options.temperature)) {
+      body.temperature = options.temperature
+    }
+    const optionMax =
+      typeof options?.maxTokens === 'number' &&
+      Number.isFinite(options.maxTokens) &&
+      options.maxTokens > 0
+        ? Math.max(1, Math.floor(options.maxTokens))
+        : undefined
+    const providerMax = Number(provider.maxOutputTokens)
+    const maxTokens =
+      optionMax ??
+      (Number.isFinite(providerMax) && providerMax > 0
+        ? Math.max(1, Math.floor(providerMax))
+        : undefined)
+    if (maxTokens !== undefined) body.max_tokens = maxTokens
+    if (
+      provider.supportsThinking &&
+      provider.defaultThinkingLevel &&
+      provider.defaultThinkingLevel !== 'off'
+    ) {
+      body.reasoning_effort = provider.defaultThinkingLevel
+    }
+    const f = await v2Fetch(provider, url, body, kind)
+    if (!f.res) return v2NetworkFailure(f)
+    if (!f.ok) {
+      const b = await v2ReadBody(f.res)
+      return v2HttpFailure(f, b.text, provider)
+    }
+    if (stream) {
+      let full = ''
+      try {
+        full = await consumeV2Stream(f.res, async (delta) => {
+          if (onDelta) await onDelta(delta)
+        })
+      } catch (err: any) {
+        return {
+          ok: false,
+          httpStatus: f.status,
+          errorDetail: `流式响应读取失败：${scrubKey(
+            String(err?.message ?? err),
+            apiKey,
+          )}`.slice(0, 300),
+          retryable: full.length === 0,
+        }
+      }
+      if (!full) {
+        return {
+          ok: false,
+          httpStatus: f.status,
+          errorDetail: '响应内容为空或格式异常',
+          retryable: true,
+        }
+      }
+      return { ok: true, value: full }
+    }
+    const parsed = await v2ReadBody(f.res)
+    if (parsed.payload === null) {
+      return {
+        ok: false,
+        httpStatus: f.status,
+        errorDetail: parsed.text.trim() ? '响应不是合法 JSON' : '响应内容为空或格式异常',
+        retryable: true,
+      }
+    }
+    const text = contentFromMessagePayload(parsed.payload)
+    if (typeof text !== 'string' || text.length === 0) {
+      return {
+        ok: false,
+        httpStatus: f.status,
+        errorDetail: 'LLM 返回内容为空或格式异常',
+        retryable: true,
+      }
+    }
+    return { ok: true, value: text }
+  }
+
+  function isGeminiEmbedUrl(url: string): boolean {
+    if (/:embedContent\b|:batchEmbedContents\b/i.test(url)) return true
+    return (
+      /(?:generativelanguage|aiplatform)\.googleapis\.com/i.test(url) &&
+      /:embed/i.test(url)
+    )
+  }
+
+  async function v2GeminiEmbedOnce(
+    provider: RuntimeProviderEntry,
+    model: string,
+    inputs: string[],
+  ): Promise<V2AttemptResult<number[][]>> {
+    const apiKey = String(provider.apiKey ?? '').trim()
+    if (!apiKey) {
+      return { ok: false, httpStatus: null, errorDetail: '未配置 API Key', retryable: true }
+    }
+    const url = String(provider.endpointUrl ?? '').trim()
+    const modelName = model.startsWith('models/') ? model : `models/${model}`
+    const dims = Number(provider.dimensions)
+    const extra =
+      Number.isFinite(dims) && dims > 0 ? { outputDimensionality: Math.floor(dims) } : {}
+    if (/:batchEmbedContents\b/i.test(url)) {
+      const body = {
+        requests: inputs.map((text) => ({
+          model: modelName,
+          content: { parts: [{ text }] },
+          ...extra,
+        })),
+      }
+      const f = await v2Fetch(provider, url, body, 'embed', true)
+      if (!f.res) return v2NetworkFailure(f)
+      if (!f.ok) {
+        const b = await v2ReadBody(f.res)
+        return v2HttpFailure(f, b.text, provider)
+      }
+      const parsed = await v2ReadBody(f.res)
+      if (parsed.payload === null) {
+        return {
+          ok: false,
+          httpStatus: f.status,
+          errorDetail: parsed.text.trim() ? '响应不是合法 JSON' : '响应内容为空或格式异常',
+          retryable: true,
+        }
+      }
+      try {
+        const vectors = parseEmbeddingPayload(parsed.payload, inputs.length)
+        return { ok: true, value: vectors }
+      } catch (err: any) {
+        return {
+          ok: false,
+          httpStatus: f.status,
+          errorDetail: scrubKey(String(err?.message ?? err), apiKey).slice(0, 300),
+          retryable: true,
+        }
+      }
+    }
+    const out: number[][] = []
+    for (const text of inputs) {
+      const body = { model: modelName, content: { parts: [{ text }] }, ...extra }
+      const f = await v2Fetch(provider, url, body, 'embed', true)
+      if (!f.res) return v2NetworkFailure(f)
+      if (!f.ok) {
+        const b = await v2ReadBody(f.res)
+        return v2HttpFailure(f, b.text, provider)
+      }
+      const parsed = await v2ReadBody(f.res)
+      if (parsed.payload === null) {
+        return {
+          ok: false,
+          httpStatus: f.status,
+          errorDetail: parsed.text.trim() ? '响应不是合法 JSON' : '响应内容为空或格式异常',
+          retryable: true,
+        }
+      }
+      try {
+        const vecs = parseEmbeddingPayload(parsed.payload, 1)
+        out.push(vecs[0])
+      } catch (err: any) {
+        return {
+          ok: false,
+          httpStatus: f.status,
+          errorDetail: scrubKey(String(err?.message ?? err), apiKey).slice(0, 300),
+          retryable: true,
+        }
+      }
+    }
+    return { ok: true, value: out }
+  }
+
+  async function v2EmbedOnce(
+    provider: RuntimeProviderEntry,
+    model: string,
+    inputs: string[],
+    options?: LlmEmbedOptions,
+  ): Promise<V2AttemptResult<number[][]>> {
+    const apiKey = String(provider.apiKey ?? '').trim()
+    if (!apiKey) {
+      return { ok: false, httpStatus: null, errorDetail: '未配置 API Key', retryable: true }
+    }
+    const url = String(provider.endpointUrl ?? '').trim()
+    if (isGeminiEmbedUrl(url)) return v2GeminiEmbedOnce(provider, model, inputs)
+    const teiMode = isTeiEmbedUrl(url)
+    const dims = Number(provider.dimensions)
+    const buildBody = (inputTypeOverride?: 'passage' | 'query'): Record<string, unknown> => {
+      if (teiMode) return { inputs }
+      const body: Record<string, unknown> = { model, input: inputs }
+      if (Number.isFinite(dims) && dims > 0) body.dimensions = Math.floor(dims)
+      if (provider.asymmetric === true || inputTypeOverride !== undefined) {
+        body.input_type =
+          inputTypeOverride ?? (options?.inputType === 'query' ? 'query' : 'passage')
+      }
+      return body
+    }
+    let f = await v2Fetch(provider, url, buildBody(), 'embed')
+    if (!f.res) return v2NetworkFailure(f)
+    if (!f.ok) {
+      const firstBody = await v2ReadBody(f.res)
+      if (
+        !teiMode &&
+        provider.asymmetric !== true &&
+        f.status !== 401 &&
+        f.status !== 403 &&
+        /input_type|asymmetric/i.test(firstBody.text)
+      ) {
+        f = await v2Fetch(provider, url, buildBody('passage'), 'embed')
+        if (!f.res) return v2NetworkFailure(f)
+        if (!f.ok) {
+          const b2 = await v2ReadBody(f.res)
+          return v2HttpFailure(f, b2.text, provider)
+        }
+      } else {
+        return v2HttpFailure(f, firstBody.text, provider)
+      }
+    }
+    const parsed = await v2ReadBody(f.res)
+    if (parsed.payload === null) {
+      return {
+        ok: false,
+        httpStatus: f.status,
+        errorDetail: parsed.text.trim() ? '响应不是合法 JSON' : '响应内容为空或格式异常',
+        retryable: true,
+      }
+    }
+    try {
+      const vectors = parseEmbeddingPayload(parsed.payload, inputs.length)
+      return { ok: true, value: vectors }
+    } catch (err: any) {
+      return {
+        ok: false,
+        httpStatus: f.status,
+        errorDetail: scrubKey(String(err?.message ?? err), apiKey).slice(0, 300),
+        retryable: true,
+      }
+    }
+  }
+
+  async function v2Run<T>(
+    label: string,
+    providers: RuntimeProviderEntry[],
+    attemptFn: (provider: RuntimeProviderEntry, model: string) => Promise<V2AttemptResult<T>>,
+  ): Promise<T> {
+    const attempts: LlmFallbackAttempt[] = []
+    let lastDetail = ''
+    const allSecrets = [
+      ...v2EnabledProviders(v2Config?.chat),
+      ...v2EnabledProviders(v2Config?.vision),
+      ...v2EnabledProviders(v2Config?.embed),
+    ]
+      .map((p) => String(p.apiKey ?? '').trim())
+      .filter(Boolean)
+    const scrubAll = (text: string): string =>
+      allSecrets.reduce((acc, key) => acc.split(key).join('***'), text)
+    for (const provider of providers) {
+      const models = v2ModelsFor(provider)
+      for (const model of models) {
+        const result = await attemptFn(provider, model)
+        if (result.ok) return result.value
+        const detail = scrubAll(String(result.errorDetail ?? '调用失败')).slice(0, 300)
+        lastDetail = detail
+        attempts.push({
+          name: String(provider.name || provider.id || model),
+          endpointUrl: String(provider.endpointUrl ?? '').trim(),
+          httpStatus: result.httpStatus,
+          errorDetail: detail,
+        })
+        if (!result.retryable) {
+          throw new LlmFallbackError(attempts, `${label}调用失败：${detail}`)
+        }
+      }
+    }
+    throw new LlmFallbackError(
+      attempts,
+      `${label}调用失败（已尝试 ${attempts.length} 次）${lastDetail ? `：${lastDetail}` : ''}`,
+    )
+  }
+
+  async function v2DoChat(
+    messages: Array<{ role: string; content: string }>,
+    options?: LlmChatOptions,
+  ): Promise<string> {
+    const providers = v2EnabledProviders(v2Config?.chat)
+    return v2Run('LLM 对话', providers, (provider, model) =>
+      v2ChatOnce(provider, model, messages, options, false, 'chat'),
+    )
+  }
+
+  async function v2DoChatStream(
+    messages: Array<{ role: string; content: string }>,
+    onDelta: (text: string) => void | Promise<void>,
+    options?: LlmChatOptions,
+  ): Promise<string> {
+    const providers = v2EnabledProviders(v2Config?.chat)
+    return v2Run('LLM 对话', providers, (provider, model) =>
+      v2ChatOnce(provider, model, messages, options, true, 'chat', onDelta),
+    )
+  }
+
+  async function v2DoVision(
+    prompt: string,
+    imageBase64: string,
+    mimeType: string,
+    options?: LlmChatOptions,
+  ): Promise<string> {
+    const rawBase64 = String(imageBase64 ?? '').trim()
+    if (!rawBase64) throw new Error('视觉识别缺少图片数据')
+    const mime = String(mimeType ?? '').trim() || 'image/png'
+    const imageUrl = rawBase64.startsWith('data:') ? rawBase64 : `data:${mime};base64,${rawBase64}`
+    const messages: AnyMessage[] = [
+      {
+        role: 'user',
+        content: [
+          { type: 'text', text: String(prompt ?? '') },
+          { type: 'image_url', image_url: { url: imageUrl } },
+        ],
+      },
+    ]
+    const visionProviders = v2EnabledProviders(v2Config?.vision)
+    const providers =
+      visionProviders.length > 0
+        ? visionProviders
+        : v2EnabledProviders(v2Config?.chat).filter((p) => p.supportsVision === true)
+    return v2Run('视觉模型', providers, (provider, model) =>
+      v2ChatOnce(provider, model, messages, options, false, 'vision'),
+    )
+  }
+
+  async function v2DoEmbed(texts: string[], options?: LlmEmbedOptions): Promise<number[][]> {
+    const inputs = Array.isArray(texts) ? texts.map((t) => String(t ?? '')) : []
+    if (inputs.length === 0) return []
+    const providers = v2EnabledProviders(v2Config?.embed)
+    return v2Run('向量模型', providers, (provider, model) =>
+      v2EmbedOnce(provider, model, inputs, options),
+    )
+  }
+
   async function doFetch(ep: ResolvedEndpoint, body: unknown, urlOverride?: string): Promise<Response> {
     requireConfigured(ep)
     const timeoutMs = timeoutFor(ep)
@@ -556,6 +1252,9 @@ export function createLlmClient(config: LlmConfig, opts: CreateLlmClientOptions 
     messages: Array<{ role: string; content: string }>,
     options?: LlmChatOptions,
   ): Promise<string> {
+    if (v2Config && v2EnabledProviders(v2Config.chat).length > 0) {
+      return v2DoChat(messages, options)
+    }
     const res = await chatRequest(chatEndpoint, messages, options, false)
     let payload: any
     try {
@@ -575,6 +1274,9 @@ export function createLlmClient(config: LlmConfig, opts: CreateLlmClientOptions 
     onDelta: (text: string) => void | Promise<void>,
     options?: LlmChatOptions,
   ): Promise<string> {
+    if (v2Config && v2EnabledProviders(v2Config.chat).length > 0) {
+      return v2DoChatStream(messages, onDelta, options)
+    }
     const res = await chatRequest(chatEndpoint, messages, options, true)
     let full = ''
 
@@ -667,6 +1369,16 @@ export function createLlmClient(config: LlmConfig, opts: CreateLlmClientOptions 
     mimeType: string,
     options?: LlmChatOptions,
   ): Promise<string> {
+    if (v2Config) {
+      const visionProviders = v2EnabledProviders(v2Config.vision)
+      const visionFromChat =
+        visionProviders.length === 0
+          ? v2EnabledProviders(v2Config.chat).filter((p) => p.supportsVision === true)
+          : []
+      if (visionProviders.length > 0 || visionFromChat.length > 0) {
+        return v2DoVision(prompt, imageBase64, mimeType, options)
+      }
+    }
     const rawBase64 = String(imageBase64 ?? '').trim()
     if (!rawBase64) throw new Error('视觉识别缺少图片数据')
     const mime = String(mimeType ?? '').trim() || 'image/png'
@@ -695,6 +1407,9 @@ export function createLlmClient(config: LlmConfig, opts: CreateLlmClientOptions 
   }
 
   async function embed(texts: string[], options?: LlmEmbedOptions): Promise<number[][]> {
+    if (v2Config && v2EnabledProviders(v2Config.embed).length > 0) {
+      return v2DoEmbed(texts, options)
+    }
     requireConfigured(embedEndpoint)
     const inputs = Array.isArray(texts) ? texts.map((t) => String(t ?? '')) : []
     if (inputs.length === 0) return []
@@ -788,6 +1503,7 @@ export function createLlmClient(config: LlmConfig, opts: CreateLlmClientOptions 
   }
 
   function isConfigured(): boolean {
+    if (v2Config && v2EnabledProviders(v2Config.chat).length > 0) return true
     return Boolean(chatEndpoint.baseUrl && chatEndpoint.apiKey)
   }
 

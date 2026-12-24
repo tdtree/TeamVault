@@ -1,5 +1,6 @@
 /**
- * 首页附：待确认入账草稿卡片（可编辑字段 / 合同匹配下拉 / 记住客户简称 / 10 秒撤销）与批量核对弹窗。
+ * 首页附：待确认入账草稿卡片（可编辑字段 / 合同匹配下拉 / 记住客户简称 / 10 秒撤销）、
+ * 部门记忆迭代建议 Diff 卡片（人工确认后才写入）与批量核对弹窗。
  * 本文件导出的 JS 片段被 home.ts 拼进同一个闭包，直接复用 home.ts 里的辅助函数。
  */
 export const homeDraftsJs = String.raw`
@@ -98,8 +99,8 @@ function hmShowUndo(draftId,onAfter){
   var old=$('#hmUndoBar');if(old&&old.parentNode)old.parentNode.removeChild(old);
   var bar=document.createElement('div');
   bar.id='hmUndoBar';
-  bar.setAttribute('style','position:fixed;left:50%;bottom:18px;transform:translateX(-50%);z-index:9999;background:#111827;color:#fff;padding:10px 14px;border-radius:10px;box-shadow:0 8px 24px rgba(0,0,0,.25);display:flex;gap:10px;align-items:center');
-  bar.innerHTML='<span>已确认入库，<b id="hmUndoCount">10</b> 秒内可撤销</span><button type="button" class="tv-btn tv-btn-primary" data-act="undo">撤销</button>';
+  bar.setAttribute('style','position:fixed;left:50%;bottom:18px;transform:translateX(-50%);z-index:9999;background:var(--text);color:var(--bg);padding:10px 14px;border-radius:10px;box-shadow:var(--shadow);display:flex;gap:10px;align-items:center');
+  bar.innerHTML='<span>已确认入库，<b class="tv-num" id="hmUndoCount">10</b> 秒内可撤销</span><button type="button" class="tv-btn tv-btn-primary tv-btn-sm" data-act="undo">撤销</button>';
   document.body.appendChild(bar);
   var left=10;
   var timer=setInterval(function(){
@@ -153,6 +154,49 @@ function hmWireDraft(el,draft,opts){
   };
 }
 
+/* ---------- 部门记忆迭代建议（只出 Diff，人工确认后才写） ---------- */
+function hmDiffLineHtml(op){
+  var kind=String((op&&op.kind)||'same');
+  var cls=kind==='add'?'tv-diff-add':(kind==='del'?'tv-diff-del':'tv-diff-same');
+  var sign=kind==='add'?'+':(kind==='del'?'-':' ');
+  return '<div class="tv-diff-line '+cls+'"><span class="tv-diff-sign">'+sign+'</span><span>'+esc((op&&op.line)||'')+'</span></div>';
+}
+function hmMemoryCardHtml(card,idx){
+  var html='<div class="tv-card tv-chat-card" data-card-idx="'+esc(idx)+'">';
+  html+='<div class="tv-row"><b>'+esc(card.title||'部门记忆更新建议')+'</b>';
+  if(card.departmentName)html+='<span class="tv-badge blue">'+esc(card.departmentName)+'</span>';
+  html+='<span class="tv-topbar-spacer"></span>';
+  if(card.canEditMemory)html+='<button type="button" class="tv-btn tv-btn-primary tv-btn-sm" data-mem-confirm="'+esc(idx)+'">'+ico('check',13)+'<span>确认迭代</span></button>';
+  else html+='<span class="tv-badge amber">仅可查看</span>';
+  html+='</div>';
+  if(card.changeSummary)html+='<div class="tv-muted" style="margin-top:4px">'+esc(card.changeSummary)+'</div>';
+  var lines=card.diffLines||[];
+  var body=lines.length?lines.map(hmDiffLineHtml).join(''):'<div class="tv-diff-line tv-diff-same"><span>与当前版本一致</span></div>';
+  html+='<div class="tv-diff-box">'+body+'</div>';
+  return html+'</div>';
+}
+function hmConfirmMemoryCard(card,btn){
+  if(!card||!card.departmentId)return;
+  var deptId=Number(card.departmentId);
+  TV.confirmDialog('确认迭代部门记忆','将把本次建议写入「'+String(card.departmentName||'该部门板块')+'」的部门记忆，历史版本仍可回滚。').then(function(yes){
+    if(!yes)return;
+    if(btn)btn.disabled=true;
+    TV.api('PUT','/api/departments/'+deptId+'/memory',{
+      contentMd:String(card.proposedMd||''),
+      changeSummary:String(card.changeSummary||'按对话迭代部门记忆'),
+      source:'chat_iteration'
+    }).then(function(){
+      TV.toast('部门记忆已更新','ok');
+      var box=btn&&btn.closest?btn.closest('.tv-diff-box'):null;
+      if(box)box.innerHTML='<div class="tv-diff-line tv-diff-same"><span>该建议已写入部门记忆，可在「查看记忆」里回滚。</span></div>';
+      if(TV.refreshDepartments)TV.refreshDepartments();
+    }).catch(function(e){
+      if(btn)btn.disabled=false;
+      TV.toast((e&&e.message)||'保存部门记忆失败','err');
+    });
+  });
+}
+
 async function hmLoadContracts(){
   if(hmContractsCache)return hmContractsCache;
   if(!can('can_view_finance'))return [];
@@ -170,7 +214,7 @@ async function hmOpenDraftDrawer(onChanged){
     try{list=(await TV.api('GET','/api/drafts?status=pending'))||[]}
     catch(e){box.innerHTML='<p class="tv-error">'+esc(e.message||'加载失败')+'</p>';return}
     if(!list.length){box.innerHTML='<p class="tv-muted">当前没有待确认草稿，识别结果确认后才会写入正式台账。</p>';return}
-    var html='<p class="tv-muted">共 '+list.length+' 份待确认。可编辑字段、改选关联合同、勾选记住客户简称，确认后 10 秒内可撤销。</p>';
+    var html='<p class="tv-muted">共 '+esc(list.length)+' 份待确认。可编辑字段、改选关联合同、勾选记住客户简称，确认后 10 秒内可撤销。</p>';
     html+=list.map(function(d){return hmDraftCardHtml(d,{contracts:contracts})}).join('');
     box.innerHTML=html;
     $$('.tv-draft',box).forEach(function(cardEl){

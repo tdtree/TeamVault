@@ -6,6 +6,7 @@
 import { settingsAdminJs } from './settings-admin.js'
 import { settingsModelsJs } from './settings-models.js'
 import { settingsMonitorJs } from './settings-monitor.js'
+import { settingsDeptsJs } from './settings-depts.js'
 
 const settingsCoreJs = String.raw`
 (function(){
@@ -23,6 +24,9 @@ var ST_FLAGS=[['is_admin','管理员'],['can_view_finance','查看财务台账']
 
 var ST_HTML='<div class="tv-card" id="stNotice" hidden style="margin-bottom:10px"><b>仅管理员可查看系统设置</b>'
  +'<p class="tv-muted">成员权限、接口密钥、提醒推送与操作审计仅管理员可见；你可以在下方修改自己的登录密码。</p></div>'
+ +'<div class="tv-tabs st-admin" id="stTabs" style="margin-bottom:10px">'
+ +'<button type="button" class="tv-tab active" data-sttab="general">系统设置</button>'
+ +'<button type="button" class="tv-tab" data-sttab="dept">部门板块</button></div>'
  +'<div class="tv-card st-admin" id="stUsersCard" style="margin-bottom:10px">'
  +'<div class="tv-row" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><b>成员与权限</b>'
  +'<span class="tv-muted">一屏勾选每个账号可访问的资料空间与 5 项功能开关，保存后立即生效</span><span style="flex:1"></span>'
@@ -51,6 +55,7 @@ var ST_HTML='<div class="tv-card" id="stNotice" hidden style="margin-bottom:10px
  +'<p class="tv-muted">最近 200 条关键操作（确认入账、发票作废、权限修改、热备下载等）。</p>'
  +'<div style="overflow-x:auto;margin-top:6px"><table class="tv-table"><thead><tr>'
  +'<th>时间</th><th>操作人</th><th>动作</th><th>内容</th></tr></thead><tbody id="stAuditBody"></tbody></table></div></div>'
+ +'<div class="tv-card st-admin" id="stDeptPanel" data-sttab-panel="dept" hidden></div>'
  +'<div class="tv-card" id="stPwdCard"><b>修改密码</b>'
  +'<p class="tv-muted">首次登录建议立即修改初始密码；新密码至少 6 位。</p>'
  +'<div class="tv-grid" style="display:grid;gap:8px;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));margin-top:8px">'
@@ -170,6 +175,7 @@ async function stRender(root){
   if(notice){if(admin)notice.setAttribute('hidden','hidden');else notice.removeAttribute('hidden')}
   stWirePassword();
   if(!admin)return;
+  if(typeof sdInit==='function')sdInit(root);
   var addBtn=$('#stUserAdd');
   if(addBtn)addBtn.onclick=function(){stUserModal(null)};
   var body=$('#stUserBody');
@@ -203,4 +209,4 @@ async function stRender(root){
 TV.registerView('settings',{render:function(root){return stRender(root)}});
 `
 
-export const settingsViewJs = [settingsCoreJs, settingsAdminJs, settingsModelsJs, settingsMonitorJs, '\n})();\n'].join('\n')
+export const settingsViewJs = [settingsCoreJs, settingsAdminJs, settingsModelsJs, settingsMonitorJs, settingsDeptsJs, '\n})();\n'].join('\n')

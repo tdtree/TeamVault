@@ -17,6 +17,16 @@ import { PERMISSION_DENIED_ERROR } from '../../auth/permissions.js'
 import type { SessionUserRow } from '../../auth/session.js'
 import { reindexKnowledgeBase } from '../../kb/reindex.js'
 import { buildModelUrl, buildTeiEmbedUrl, isTeiEmbedUrl } from '../../ai/llm-client.js'
+import {
+  fetchUpstreamModels,
+  isMaskedApiKey,
+  loadModelConfigV2,
+  publicModelConfigV2,
+  sanitizeModelConfigV2ForSave,
+  saveModelConfigV2,
+  type RuntimeModelConfigV2,
+  type RuntimeProviderEntry,
+} from '../../ai/model-config.js'
 import { buildRerankCandidates, resolveRerankRequest } from '../../kb/rerank.js'
 import { writeAuditLog } from '../../ledger/db.js'
 import { listBackups } from '../../ops/backup.js'
@@ -423,6 +433,7 @@ function serializeSettings(ctx: ApiContext, row: AppSettingsRow): Record<string,
       ? maskSecret(webhookPlain)
       : '****'
     : ''
+  const modelConfig = publicModelConfigV2(loadModelConfigV2(ctx.db, key))
   return {
     // 对话模型
     base_url: chatBase,
@@ -465,6 +476,7 @@ function serializeSettings(ctx: ApiContext, row: AppSettingsRow): Record<string,
     updated_at: r.updated_at,
     webhook_url_set: webhookSet,
     webhook_url_masked: webhookMasked,
+    modelConfig,
   }
 }
 
@@ -800,6 +812,265 @@ async function probeAiEndpoint(
   }
 }
 
+function v2ProvidersOf(cfg: RuntimeModelConfigV2 | null, kind: ProbeTarget): RuntimeProviderEntry[] {
+  if (!cfg) return []
+  if (kind === 'rerank') return Array.isArray(cfg.rerank?.providers) ? cfg.rerank.providers : []
+  const list = (cfg as any)[kind]
+  return Array.isArray(list) ? (list as RuntimeProviderEntry[]) : []
+}
+
+function findSavedV2Provider(
+  cfg: RuntimeModelConfigV2 | null,
+  providerId: string,
+  kind?: ProbeTarget,
+): RuntimeProviderEntry | undefined {
+  if (!cfg) return undefined
+  const kinds: ProbeTarget[] = kind ? [kind] : ['chat', 'vision', 'embed', 'rerank']
+  if (providerId) {
+    for (const k of ['chat', 'vision', 'embed', 'rerank'] as ProbeTarget[]) {
+      const hit = v2ProvidersOf(cfg, k).find((p) => p && p.id === providerId)
+      if (hit) return hit
+    }
+    return undefined
+  }
+  for (const k of kinds) {
+    const list = v2ProvidersOf(cfg, k)
+    const hit = list.find((p) => p && p.enabled !== false && asText(p.endpointUrl))
+    if (hit) return hit
+  }
+  return undefined
+}
+
+function v2ProbePathFor(
+  kind: ProbeTarget,
+  endpointUrl: string,
+  model: string,
+): { url: string; payload: Record<string, unknown>; gemini?: boolean; tei?: boolean } {
+  const url = String(endpointUrl ?? '').trim()
+  const lower = url.toLowerCase()
+  const isGemini =
+    /:embedContent\b|:batchEmbedContents\b/i.test(url) ||
+    (/(?:generativelanguage|aiplatform)\.googleapis\.com/i.test(url) && /:embed/i.test(url))
+  if (kind === 'embed') {
+    if (isGemini) {
+      const modelName = model.startsWith('models/') ? model : `models/${model}`
+      return {
+        url,
+        gemini: true,
+        payload: { model: modelName, content: { parts: [{ text: '测试连通' }] } },
+      }
+    }
+    if (isTeiEmbedUrl(url)) return { url, tei: true, payload: { inputs: ['测试连通'] } }
+    return { url, payload: { model, input: ['测试连通'] } }
+  }
+  if (kind === 'rerank') {
+    const dashscope =
+      lower.includes('/services/rerank/') ||
+      /(^https?:\/\/)([^/]*\.)?dashscope\.aliyuncs\.com/i.test(url) ||
+      (/(^https?:\/\/)([^/]*\.)?maas\.aliyuncs\.com/i.test(url) &&
+        !/compatible-(mode|api)/i.test(url))
+    if (dashscope) {
+      return {
+        url,
+        payload: {
+          model,
+          input: { query: '测试连通', documents: ['测试文档一', '测试文档二'] },
+          parameters: { return_documents: false },
+        },
+      }
+    }
+    const nvidia =
+      lower.includes('/retrieval/') ||
+      (/(?:ai|integrate)\.api\.nvidia\.com/i.test(url) &&
+        (/rerank/i.test(model) || /\/reranking$/i.test(url) || lower.includes('/retrieval/')))
+    if (nvidia) {
+      return {
+        url,
+        payload: {
+          model,
+          query: { text: '测试连通' },
+          passages: [{ text: '测试文档一' }, { text: '测试文档二' }],
+        },
+      }
+    }
+    if (/\/rerank(?:s|ing)?$/i.test(lower) && !/\/v1\//i.test(lower)) {
+      // 根路径 /rerank 常见为 TEI 原生（也兼容标准响应解析）
+      return { url, tei: true, payload: { query: '测试连通', texts: ['测试文档一', '测试文档二'], truncate: true } }
+    }
+    return { url, payload: { model, query: '测试连通', documents: ['测试文档一', '测试文档二'], top_n: 2 } }
+  }
+  if (kind === 'vision') {
+    return {
+      url,
+      payload: {
+        model,
+        messages: [
+          {
+            role: 'user',
+            content: [
+              { type: 'text', text: 'ping' },
+              { type: 'image_url', image_url: { url: `data:image/png;base64,${TINY_PNG_BASE64}` } },
+            ],
+          },
+        ],
+        max_tokens: 16,
+        stream: false,
+      },
+    }
+  }
+  return {
+    url,
+    payload: {
+      model,
+      messages: [{ role: 'user', content: 'ping' }],
+      max_tokens: 16,
+      stream: false,
+    },
+  }
+}
+
+async function probeV2SingleProvider(
+  kind: ProbeTarget,
+  provider: {
+    name: string
+    endpointUrl: string
+    model: string
+    apiKey: string
+    keySource: ProbeKeySource
+    dimensions?: number
+    asymmetric?: boolean
+    supportsThinking?: boolean
+    defaultThinkingLevel?: string
+    maxOutputTokens?: number
+    timeoutMs?: number
+  },
+  fetchImpl: typeof fetch,
+  secrets: string[],
+): Promise<Record<string, unknown>> {
+  const started = performance.now()
+  const base: Record<string, unknown> = {
+    ok: false,
+    name: provider.name,
+    endpointUrl: provider.endpointUrl,
+    httpStatus: null,
+    latencyMs: 0,
+    keySource: provider.keySource,
+    model: provider.model,
+    ms: 0,
+    ...(kind === 'embed' ? { dim: null, dimension: null } : {}),
+  }
+  const finish = (patch: Record<string, unknown>): Record<string, unknown> => {
+    const ms = elapsedMs(started)
+    return { ...base, ...patch, ms, latencyMs: ms }
+  }
+  if (!provider.endpointUrl) {
+    return finish({ errorDetail: clampText(scrubSecrets('未配置接口地址', secrets), PROBE_DETAIL_MAX) })
+  }
+  if (!provider.model) {
+    return finish({ errorDetail: clampText(scrubSecrets('未配置模型名称', secrets), PROBE_DETAIL_MAX) })
+  }
+  if (!provider.apiKey && kind !== 'embed') {
+    return finish({ errorDetail: clampText(scrubSecrets('未配置 API Key', secrets), PROBE_DETAIL_MAX) })
+  }
+
+  const timeoutMs =
+    typeof provider.timeoutMs === 'number' &&
+    Number.isFinite(provider.timeoutMs) &&
+    provider.timeoutMs > 0
+      ? provider.timeoutMs
+      : (PROBE_TIMEOUTS[kind] ?? 15_000)
+  const controller = new AbortController()
+  let timedOut = false
+  const timer = setTimeout(() => {
+    timedOut = true
+    controller.abort()
+  }, timeoutMs)
+  if (typeof (timer as any).unref === 'function') (timer as any).unref()
+
+  try {
+    const request = v2ProbePathFor(kind, provider.endpointUrl, provider.model)
+    const payload: Record<string, unknown> = { ...request.payload }
+    if (kind === 'embed' && !request.gemini && !request.tei) {
+      if (Number.isFinite(Number(provider.dimensions)) && Number(provider.dimensions) > 0) {
+        payload.dimensions = Math.floor(Number(provider.dimensions))
+      }
+      if (provider.asymmetric) payload.input_type = 'passage'
+    }
+    if (kind === 'chat' || kind === 'vision') {
+      if (
+        provider.supportsThinking &&
+        provider.defaultThinkingLevel &&
+        provider.defaultThinkingLevel !== 'off'
+      ) {
+        payload.reasoning_effort = provider.defaultThinkingLevel
+      }
+      if (Number.isFinite(Number(provider.maxOutputTokens)) && Number(provider.maxOutputTokens) > 0) {
+        payload.max_tokens = Math.floor(Number(provider.maxOutputTokens))
+      }
+    }
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' }
+    if (request.gemini) {
+      if (provider.apiKey) headers['x-goog-api-key'] = provider.apiKey
+    } else if (provider.apiKey) {
+      headers.Authorization = `Bearer ${provider.apiKey}`
+    }
+    const send = async (reqPayload: Record<string, unknown>): Promise<any> =>
+      fetchImpl(request.url, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(reqPayload),
+        signal: controller.signal,
+      })
+    const readResult = async (
+      resp: any,
+    ): Promise<{ ok: boolean; httpStatus: number | null; body: { text: string; payload: any } }> => {
+      const statusNum = Number(resp?.status)
+      const httpStatus = Number.isFinite(statusNum) && statusNum > 0 ? statusNum : null
+      const ok = Boolean(resp?.ok) || (httpStatus !== null && httpStatus >= 200 && httpStatus < 400)
+      return { ok, httpStatus, body: await readProbeBody(resp) }
+    }
+    let current = await readResult(await send(payload))
+    // NVIDIA 非对称向量：缺 input_type 时同 URL 自动重试一次
+    if (
+      !current.ok &&
+      kind === 'embed' &&
+      !request.gemini &&
+      !request.tei &&
+      !provider.asymmetric &&
+      /input_type|asymmetric/i.test(current.body.text || '')
+    ) {
+      current = await readResult(
+        await send({ model: provider.model, input: ['测试连通'], input_type: 'passage' }),
+      )
+    }
+    const { ok, httpStatus, body } = current
+    if (ok) {
+      const patch: Record<string, unknown> = { ok: true, httpStatus }
+      if (kind === 'embed') {
+        const dim = extractEmbedDim(body.payload)
+        patch.dim = dim
+        patch.dimension = dim
+      }
+      return finish(patch)
+    }
+    const failMessage = httpStatus !== null ? `HTTP ${httpStatus}` : '接口返回异常'
+    const detail = clampText(
+      scrubSecrets(body.text || failMessage, secrets),
+      PROBE_DETAIL_MAX,
+    )
+    return finish({ ok: false, httpStatus, errorDetail: detail })
+  } catch (err: any) {
+    const rawMsg = timedOut ? `请求超时（${timeoutMs}ms）` : String(err?.message ?? '网络异常')
+    return finish({
+      ok: false,
+      httpStatus: null,
+      errorDetail: clampText(scrubSecrets(rawMsg, secrets), PROBE_DETAIL_MAX),
+    })
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
 function parseNumberField(value: unknown, label: string): number {
   const n = typeof value === 'number' ? value : Number(asText(value))
   if (!Number.isFinite(n)) throw new Error(`${label}必须为有效数字`)
@@ -891,6 +1162,32 @@ export function registerSystemRoutes(router: Router, _appCtx: AppContext): void 
     const body: any = rawBody && typeof rawBody === 'object' ? rawBody : {}
     const existing = loadSettings(ctx)
     const key = secretKeyOf(ctx)
+    if (hasOwn(body, 'modelConfig') || hasOwn(body, 'model_config')) {
+      const rawCfg = hasOwn(body, 'modelConfig') ? body.modelConfig : body.model_config
+      try {
+        const existingV2 = loadModelConfigV2(ctx.db, key)
+        const clean = sanitizeModelConfigV2ForSave(rawCfg, existingV2, key)
+        saveModelConfigV2(ctx.db, clean)
+        const now = ctx.nowMs()
+        writeAuditLog(
+          ctx.db,
+          {
+            username: admin.username,
+            action: 'update_settings',
+            target_type: 'app_settings',
+            target_id: 1,
+            summary: '更新系统设置（模型配置 V2）',
+            snapshot: { changed: ['modelConfig'], model_config_v2: true },
+          },
+          now,
+        )
+        const updatedV2 = loadSettings(ctx)
+        ctx.ok(serializeSettings(ctx, updatedV2))
+      } catch (err: any) {
+        throw ctx.fail(400, String(err?.message ?? '更新模型配置失败'))
+      }
+      return
+    }
     try {
       const now = ctx.nowMs()
       const next: any = { ...existing }
@@ -1205,7 +1502,7 @@ export function registerSystemRoutes(router: Router, _appCtx: AppContext): void 
              rerank_api_key_enc = ?, rerank_model = ?, rerank_top_n = ?,
              similarity_threshold = ?, max_ocr_pages_per_file = ?, daily_ocr_page_budget = ?,
              ar_aging_alert_days = ?, scan_interval_min = ?, webhook_type = ?,
-             webhook_url_enc = ?, remind_hour = ?, updated_at = ?
+             webhook_url_enc = ?, remind_hour = ?, model_config_v2_json = '', updated_at = ?
            WHERE id = 1`,
         )
         .run(
@@ -1410,6 +1707,125 @@ export function registerSystemRoutes(router: Router, _appCtx: AppContext): void 
     const rawBody = await ctx.readJson()
     const body: any = rawBody && typeof rawBody === 'object' ? rawBody : {}
     const row = loadSettings(ctx)
+    const singleV2Mode =
+      body.targets === undefined &&
+      (hasOwn(body, 'provider') ||
+        hasOwn(body, 'providerId') ||
+        hasOwn(body, 'provider_id') ||
+        hasOwn(body, 'kind') ||
+        hasOwn(body, 'providerKind'))
+    if (singleV2Mode) {
+      const key = secretKeyOf(ctx)
+      const rawProvider: any =
+        body.provider && typeof body.provider === 'object' ? body.provider : {}
+      let cfg: RuntimeModelConfigV2 | null = null
+      try {
+        cfg = loadModelConfigV2(ctx.db, key)
+      } catch {
+        cfg = null
+      }
+      const providerId = asText(body.providerId ?? body.provider_id ?? rawProvider.id)
+      const rawEndpoint = asText(
+        rawProvider.endpointUrl ??
+          rawProvider.endpoint_url ??
+          body.endpointUrl ??
+          body.endpoint_url,
+      )
+      let kind = asText(body.kind ?? body.providerKind ?? rawProvider.kind)
+      if (!kind && providerId) {
+        for (const k of ['chat', 'vision', 'embed', 'rerank'] as ProbeTarget[]) {
+          if (v2ProvidersOf(cfg, k).some((p) => p && p.id === providerId)) {
+            kind = k
+            break
+          }
+        }
+      }
+      if (!kind) kind = 'chat'
+      if (!AI_TEST_ALL_TARGETS.includes(kind as ProbeTarget)) {
+        throw ctx.fail(400, '测试目标仅支持 chat、vision、embed、rerank')
+      }
+      const targetKind = kind as ProbeTarget
+      let saved = providerId ? findSavedV2Provider(cfg, providerId, targetKind) : undefined
+      if (!saved && rawEndpoint) {
+        saved = v2ProvidersOf(cfg, targetKind).find(
+          (p) => p && asText(p.endpointUrl) === rawEndpoint,
+        )
+      }
+      if (!saved && !providerId && !rawEndpoint) {
+        saved = findSavedV2Provider(cfg, '', targetKind)
+      }
+      const endpointUrl = rawEndpoint || asText(saved?.endpointUrl)
+      const model = asText(rawProvider.model ?? body.model) || asText(saved?.model)
+      const rawKeyRaw =
+        rawProvider.apiKey ??
+        rawProvider.api_key ??
+        body.apiKey ??
+        body.api_key
+      const rawKey = typeof rawKeyRaw === 'string' ? rawKeyRaw.trim() : ''
+      let apiKey = ''
+      let keySource: ProbeKeySource = 'missing'
+      if (rawKey && !isMaskedApiKey(rawKey)) {
+        apiKey = rawKey
+        keySource = 'request'
+      } else if (saved?.apiKey) {
+        apiKey = String(saved.apiKey).trim()
+        keySource = apiKey ? 'stored' : 'missing'
+      }
+      const pickVal = (names: string[]): unknown => {
+        for (const n of names) {
+          if (rawProvider[n] !== undefined && rawProvider[n] !== null) return rawProvider[n]
+          if (body[n] !== undefined && body[n] !== null) return body[n]
+        }
+        return undefined
+      }
+      const numOrSaved = (names: string[], savedVal: unknown): number | undefined => {
+        const raw = pickVal(names)
+        if (raw !== undefined && raw !== '') {
+          const n = Number(raw)
+          if (Number.isFinite(n) && n > 0) return Math.floor(n)
+        }
+        const s = Number(savedVal)
+        return Number.isFinite(s) && s > 0 ? Math.floor(s) : undefined
+      }
+      const boolOrSaved = (names: string[], savedVal: unknown): boolean | undefined => {
+        const raw = pickVal(names)
+        if (raw !== undefined && raw !== '') return flagOrDefaultOn(raw)
+        if (savedVal !== undefined) return Boolean(savedVal)
+        return undefined
+      }
+      const name =
+        asText(rawProvider.name) ||
+        asText(saved?.name) ||
+        providerId ||
+        model ||
+        targetKind
+      const fetchImpl = ctx.fetchImpl ?? globalThis.fetch
+      const secrets = [apiKey, rawKey, saved?.apiKey, cfg?.chat?.[0]?.apiKey].filter(
+        (s): s is string => typeof s === 'string' && s.length > 0,
+      )
+      const thinkingRaw = pickVal(['defaultThinkingLevel']) ?? (saved as any)?.defaultThinkingLevel
+      const result = await probeV2SingleProvider(
+        targetKind,
+        {
+          name,
+          endpointUrl,
+          model,
+          apiKey,
+          keySource,
+          dimensions: numOrSaved(['dimensions'], saved?.dimensions),
+          asymmetric: boolOrSaved(['asymmetric'], saved?.asymmetric),
+          supportsThinking: boolOrSaved(['supportsThinking'], saved?.supportsThinking),
+          defaultThinkingLevel:
+            typeof thinkingRaw === 'string' && thinkingRaw.trim() ? thinkingRaw.trim() : undefined,
+          maxOutputTokens: numOrSaved(['maxOutputTokens'], saved?.maxOutputTokens),
+          timeoutMs: numOrSaved(['timeoutMs'], saved?.timeoutMs),
+        },
+        fetchImpl,
+        secrets,
+      )
+      ctx.ok(result)
+      return
+    }
     const rerankEnabled = flagOrDefaultOff((row as any).rerank_enabled)
     const defaultTargets: ProbeTarget[] = rerankEnabled
       ? [...AI_TEST_TARGETS, 'rerank']
@@ -1442,6 +1858,57 @@ export function registerSystemRoutes(router: Router, _appCtx: AppContext): void 
       data[target] = await probeAiEndpoint(target, endpoints[target], fetchImpl, secrets)
     }
     ctx.ok(data)
+  })
+
+  router.add('POST', '/api/settings/list-models', async (ctx) => {
+    requireAdmin(ctx)
+    const rawBody = await ctx.readJson()
+    const body: any = rawBody && typeof rawBody === 'object' ? rawBody : {}
+    const key = secretKeyOf(ctx)
+    let cfg: RuntimeModelConfigV2 | null = null
+    try {
+      cfg = loadModelConfigV2(ctx.db, key)
+    } catch {
+      cfg = null
+    }
+    const rawProvider: any =
+      body.provider && typeof body.provider === 'object' ? body.provider : {}
+    const providerId = asText(body.providerId ?? body.provider_id ?? rawProvider.id)
+    const kindRaw = asText(body.kind ?? rawProvider.kind)
+    let kind: ProbeTarget | undefined =
+      AI_TEST_ALL_TARGETS.includes(kindRaw as ProbeTarget)
+        ? (kindRaw as ProbeTarget)
+        : undefined
+    if (!kind && providerId) {
+      for (const k of ['chat', 'vision', 'embed', 'rerank'] as ProbeTarget[]) {
+        if (v2ProvidersOf(cfg, k).some((p) => p && p.id === providerId)) {
+          kind = k
+          break
+        }
+      }
+    }
+    const saved = findSavedV2Provider(cfg, providerId, kind)
+    const endpointUrl =
+      asText(
+        body.endpointUrl ??
+          body.endpoint_url ??
+          rawProvider.endpointUrl ??
+          rawProvider.endpoint_url,
+      ) || asText(saved?.endpointUrl)
+    if (!endpointUrl) throw ctx.fail(400, '请提供接口地址')
+    const rawKeyRaw = body.apiKey ?? body.api_key ?? rawProvider.apiKey ?? rawProvider.api_key
+    const rawKey = typeof rawKeyRaw === 'string' ? rawKeyRaw.trim() : ''
+    let apiKey = ''
+    if (rawKey && !isMaskedApiKey(rawKey)) apiKey = rawKey
+    else if (saved?.apiKey) apiKey = String(saved.apiKey).trim()
+    const timeoutRaw = Number(body.timeoutMs ?? rawProvider.timeoutMs)
+    const result = await fetchUpstreamModels({
+      endpointUrl,
+      apiKey,
+      fetchImpl: ctx.fetchImpl,
+      timeoutMs: Number.isFinite(timeoutRaw) && timeoutRaw > 0 ? timeoutRaw : undefined,
+    })
+    ctx.ok(result)
   })
 
   router.add('POST', '/api/kb/reindex', async (ctx) => {
