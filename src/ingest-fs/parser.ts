@@ -375,6 +375,7 @@ interface ParsedContent {
   ocrPagesUsed: number
   pagesNeedingOcr: number[]
   status: 'indexed' | 'ocr_capped'
+  errorMsg?: string
 }
 
 interface UsageCounter {
@@ -530,9 +531,20 @@ async function parsePdfSource(
   let used = 0
   let usedToday = 0
   let today = localDateString(opts.nowMs ?? Date.now())
-  const canOcr = opts.allowCloudOcr === true && typeof opts.vision === 'function'
+  let failureReason: string | null = null
+  let customRenderEmpty = false
+  let ocrSettings: OcrSettings | null = null
+  const allowCloudOcr = opts.allowCloudOcr === true
+  const canOcr = allowCloudOcr && typeof opts.vision === 'function'
+  if (!allowCloudOcr) {
+    failureReason = '该空间已关闭云端识字（允许云端识字=关）'
+  } else if (typeof opts.vision !== 'function') {
+    failureReason = '未配置视觉识字模型，无法识别扫描页/电子票据图片文字'
+  }
+
   if (canOcr) {
     const settings = loadOcrSettings(opts)
+    ocrSettings = settings
     today = settings.today
     usedToday = settings.usedToday
     const remainingBudget = Math.max(0, settings.dailyBudget - usedToday)
@@ -541,12 +553,21 @@ async function parsePdfSource(
     const usingCustomRender = typeof opts.renderPdfPage === 'function'
     const sourceFilePath = source.kind === 'file' ? source.filePath : null
 
+    if (remainingBudget <= 0) {
+      failureReason = '超出每日总识字页数预算'
+    } else if (settings.maxPerFile <= 0) {
+      failureReason = '超出单文件识字页数上限'
+    }
+
     let tmpPdf: string | null = null
     let pdfPathForRender = sourceFilePath
     let renderAvailable = true
     if (!usingCustomRender) {
-      if (targets.length === 0 || !findPdftoppmBinary()) {
+      if (targets.length === 0) {
         renderAvailable = false
+      } else if (!findPdftoppmBinary()) {
+        renderAvailable = false
+        if (!failureReason) failureReason = 'PDF 页面渲染为图片失败（请检查 pdftoppm）'
       } else if (!pdfPathForRender) {
         tmpPdf = join(ensureTmpRoot(), `tv-src-${randomUUID()}.pdf`)
         writeFileSync(tmpPdf, buffer)
@@ -557,7 +578,14 @@ async function parsePdfSource(
     try {
       if (renderAvailable) {
         for (const pageNo of targets) {
-          if (usedToday >= settings.dailyBudget || used >= settings.maxPerFile) break
+          if (usedToday >= settings.dailyBudget) {
+            if (!failureReason) failureReason = '超出每日总识字页数预算'
+            break
+          }
+          if (used >= settings.maxPerFile) {
+            if (!failureReason) failureReason = '超出单文件识字页数上限'
+            break
+          }
           let image: Buffer | null = null
           try {
             image = usingCustomRender
@@ -566,7 +594,14 @@ async function parsePdfSource(
           } catch {
             image = null
           }
-          if (!image || image.length === 0) break // 渲染不可用：优雅停止，剩余页标 ocr_capped
+          if (!image || image.length === 0) {
+            if (usingCustomRender) {
+              customRenderEmpty = true
+            } else if (!failureReason) {
+              failureReason = 'PDF 页面渲染为图片失败（请检查 pdftoppm）'
+            }
+            break // 渲染不可用：优雅停止，剩余页标 ocr_capped
+          }
           let text: string
           try {
             text = await opts.vision!({
@@ -574,7 +609,10 @@ async function parsePdfSource(
               mimeType: 'image/png',
               prompt: VISION_PDF_PAGE_PROMPT,
             })
-          } catch {
+          } catch (err: any) {
+            const raw = String(err?.message ?? err ?? '').replace(/\s+/g, ' ').trim()
+            const shortErr = (raw || '未知错误').slice(0, 160)
+            failureReason = `视觉识字调用失败：${shortErr}`
             break // 视觉模型失败：停止后续页，优雅降级
           }
           ocrTexts.set(pageNo, String(text ?? '').trim())
@@ -595,7 +633,32 @@ async function parsePdfSource(
   usage.ocrPagesUsed = used
   const allDone = pagesNeedingOcr.every((p) => ocrTexts.has(p))
   const status: ParsedContent['status'] = allDone ? 'indexed' : 'ocr_capped'
-  return { markdown, ocrPagesUsed: used, pagesNeedingOcr, status }
+  let errorMsg: string | undefined
+  if (!allDone) {
+    if (!failureReason && !customRenderEmpty) {
+      if (ocrSettings) {
+        if (used >= ocrSettings.maxPerFile) {
+          failureReason = '超出单文件识字页数上限'
+        } else if (ocrSettings.dailyBudget - usedToday <= 0) {
+          failureReason = '超出每日总识字页数预算'
+        } else {
+          failureReason = 'PDF 页面渲染为图片失败（请检查 pdftoppm）'
+        }
+      } else {
+        failureReason = allowCloudOcr
+          ? '未配置视觉识字模型，无法识别扫描页/电子票据图片文字'
+          : '该空间已关闭云端识字（允许云端识字=关）'
+      }
+    }
+    if (failureReason) errorMsg = failureReason
+  }
+  return {
+    markdown,
+    ocrPagesUsed: used,
+    pagesNeedingOcr,
+    status,
+    ...(errorMsg ? { errorMsg } : {}),
+  }
 }
 
 async function parseSource(
@@ -642,14 +705,20 @@ async function buildChunks(
   }))
 
   if (opts.embed && chunks.length > 0) {
-    const vectors = await opts.embed(chunks.map((c) => c.context_text))
-    if (!Array.isArray(vectors) || vectors.length !== chunks.length) {
-      throw new Error(`embedding 返回数量不匹配：期望 ${chunks.length}，实际 ${Array.isArray(vectors) ? vectors.length : 0}`)
-    }
-    for (let i = 0; i < chunks.length; i++) {
-      const normalized = toFloat32Normalized(vectors[i] as number[])
-      chunks[i].embedding = float32ToBase64(normalized)
-      chunks[i].embed_dim = normalized.length
+    try {
+      const vectors = await opts.embed(chunks.map((c) => c.context_text))
+      if (Array.isArray(vectors) && vectors.length === chunks.length) {
+        for (let i = 0; i < chunks.length; i++) {
+          const rawVec = vectors[i] as any
+          if (!Array.isArray(rawVec) && !(rawVec instanceof Float32Array)) continue
+          const normalized = toFloat32Normalized(rawVec as number[])
+          if (normalized.length === 0) continue
+          chunks[i].embedding = float32ToBase64(normalized)
+          chunks[i].embed_dim = normalized.length
+        }
+      }
+    } catch {
+      /* 向量化失败优雅降级：保留文本切片与 FTS5 全文检索 */
     }
   }
   return chunks
@@ -714,6 +783,7 @@ async function parseWithHash(
       fromCache: false,
       status: parsed.status,
       chunks,
+      ...(parsed.errorMsg ? { errorMsg: parsed.errorMsg } : {}),
     }
   } catch (err: any) {
     return {

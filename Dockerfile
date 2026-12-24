@@ -34,6 +34,7 @@ COPY --from=build /app/node_modules ./node_modules
 COPY --from=build /app/dist ./dist
 # 使用说明（GET /api/help 运行时读取 /app/docs/HELP.md）
 COPY docs/HELP.md ./docs/HELP.md
+COPY src/ui/assets ./src/ui/assets
 
 RUN mkdir -p /app/data
 VOLUME ["/app/data"]

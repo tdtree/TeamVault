@@ -1,6 +1,10 @@
+import { randomUUID } from 'node:crypto'
 import { execFile } from 'node:child_process'
-import { readdirSync, realpathSync, statSync } from 'node:fs'
+import { mkdirSync, readdirSync, realpathSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
+import { open } from 'node:fs/promises'
 import type { Dirent } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { resolveRealInsideRoot } from '../auth/permissions.js'
 
 export interface DirEntry {
@@ -10,11 +14,19 @@ export interface DirEntry {
   hasChildren: boolean
 }
 
+export interface FileEntry {
+  name: string
+  relPath: string
+  fullPath: string
+  size: number
+}
+
 export interface LocalNasInput {
   type?: 'local'
   sourceType?: 'local'
   rootDirs?: string[]
   subPath?: string
+  includeFiles?: boolean
 }
 
 export interface SmbNasInput {
@@ -31,6 +43,7 @@ export interface SmbNasInput {
   remoteUser?: string
   password?: string
   remotePass?: string
+  includeFiles?: boolean
 }
 
 export interface WebDavNasInput {
@@ -41,9 +54,15 @@ export interface WebDavNasInput {
   subPath?: string
   user?: string
   password?: string
+  includeFiles?: boolean
 }
 
 export type BrowseNasDirsInput = LocalNasInput | SmbNasInput | WebDavNasInput
+
+export interface BrowseNasItemsResult {
+  dirs: DirEntry[]
+  files: FileEntry[]
+}
 
 export type BrowseNasDirsOptions = {
   execFileImpl?: any
@@ -66,6 +85,17 @@ export function shouldSkipSystemDir(name: string): boolean {
   const clean = String(name ?? '')
   if (!clean) return true
   return SYSTEM_DIR_SKIP.some((re) => re.test(clean))
+}
+
+// NAS 临时/锁/备份文件：目录浏览时隐藏，但保留 .dwg 图纸
+export function shouldSkipNasFile(name: string): boolean {
+  const clean = String(name ?? '')
+  if (!clean) return true
+  const lower = clean.toLowerCase()
+  if (clean.startsWith('~$')) return true
+  if (lower === '.ds_store' || lower === 'thumbs.db') return true
+  if (/\.(?:dwl2?|bak|tmp)$/i.test(clean)) return true
+  return shouldSkipSystemDir(clean)
 }
 
 const naturalCollator = new Intl.Collator('zh-Hans-CN', {
@@ -123,11 +153,25 @@ function sortEntries(entries: DirEntry[]): DirEntry[] {
   })
 }
 
-export function listLocalNasDirs(rootDirs: string[], subPath?: string): DirEntry[] {
+function sortFiles(entries: FileEntry[]): FileEntry[] {
+  return entries.sort((a, b) => {
+    const c = naturalCollator.compare(a.name, b.name)
+    if (c !== 0) return c
+    return a.fullPath.localeCompare(b.fullPath)
+  })
+}
+
+export function listLocalNasItems(
+  rootDirs: string[],
+  subPath?: string,
+  includeFiles = true,
+): BrowseNasItemsResult {
   const roots = Array.isArray(rootDirs) && rootDirs.length > 0 ? rootDirs.filter(Boolean) : defaultRootDirs()
   const sub = normalizeSubPath(subPath)
-  const out: DirEntry[] = []
-  const seen = new Set<string>()
+  const dirs: DirEntry[] = []
+  const files: FileEntry[] = []
+  const seenDirs = new Set<string>()
+  const seenFiles = new Set<string>()
 
   for (const root of roots) {
     const rootText = String(root ?? '').trim()
@@ -151,28 +195,53 @@ export function listLocalNasDirs(rootDirs: string[], subPath?: string): DirEntry
     }
     for (const entry of entries) {
       const name = String(entry.name)
-      if (shouldSkipSystemDir(name)) continue
-      if (!entry.isDirectory()) continue
       const relPath = sub ? `${sub}/${name}` : name
+      if (entry.isDirectory()) {
+        if (shouldSkipSystemDir(name)) continue
+        let fullPath: string
+        try {
+          // 二次 realpath 边界校验，阻断软链逃逸出根目录
+          fullPath = resolveRealInsideRoot(rootText, relPath)
+        } catch {
+          continue
+        }
+        if (!safeIsDirectory(fullPath)) continue
+        if (seenDirs.has(fullPath)) continue
+        seenDirs.add(fullPath)
+        dirs.push({
+          name,
+          relPath,
+          fullPath,
+          hasChildren: hasVisibleChildDir(fullPath),
+        })
+        continue
+      }
+      if (!includeFiles || !entry.isFile()) continue
+      if (shouldSkipNasFile(name)) continue
       let fullPath: string
       try {
-        // 二次 realpath 边界校验，阻断软链逃逸出根目录
         fullPath = resolveRealInsideRoot(rootText, relPath)
       } catch {
         continue
       }
-      if (!safeIsDirectory(fullPath)) continue
-      if (seen.has(fullPath)) continue
-      seen.add(fullPath)
-      out.push({
-        name,
-        relPath,
-        fullPath,
-        hasChildren: hasVisibleChildDir(fullPath),
-      })
+      let size = 0
+      try {
+        const st = statSync(fullPath)
+        if (!st.isFile()) continue
+        size = Number(st.size) || 0
+      } catch {
+        continue
+      }
+      if (seenFiles.has(fullPath)) continue
+      seenFiles.add(fullPath)
+      files.push({ name, relPath, fullPath, size })
     }
   }
-  return sortEntries(out)
+  return { dirs: sortEntries(dirs), files: sortFiles(files) }
+}
+
+export function listLocalNasDirs(rootDirs: string[], subPath?: string): DirEntry[] {
+  return listLocalNasItems(rootDirs, subPath, false).dirs
 }
 
 function smbEscapeQuoted(value: string): string {
@@ -274,29 +343,44 @@ function runSmbclient(
   })
 }
 
-function parseSmbLsDirs(stdout: string, base: { host: string; share: string; relPrefix: string }): DirEntry[] {
-  const entries: DirEntry[] = []
-  const seen = new Set<string>()
+function parseSmbLsItems(
+  stdout: string,
+  base: { host: string; share: string; relPrefix: string },
+): BrowseNasItemsResult {
+  const dirs: DirEntry[] = []
+  const files: FileEntry[] = []
+  const seenDirs = new Set<string>()
+  const seenFiles = new Set<string>()
   for (const rawLine of String(stdout ?? '').split(/\r?\n/)) {
     const line = rawLine.replace(/\s+$/, '')
     if (!line.trim()) continue
-    // 典型 smbclient ls 输出：  name   D   0   Wed Jan 1 00:00:00 2025
-    const m = /^\s*(.+?)\s{2,}([A-Za-z]*D[A-Za-z]*)\s+\d+\s+/.exec(line)
+    // 典型 smbclient ls 输出：  name   D   0   Wed Jan 1 00:00:00 2025 / name   A   1234 ...
+    const m = /^\s*(.+?)\s{2,}([A-Za-z]+)\s+(\d+)\s+/.exec(line)
     if (!m) continue
     const name = m[1].trim()
+    const attrs = m[2] ?? ''
+    const size = Number(m[3]) || 0
     if (!name || name === '.' || name === '..') continue
-    if (shouldSkipSystemDir(name)) continue
+    const isDir = /D/i.test(attrs)
     const relPath = base.relPrefix ? `${base.relPrefix}/${name}` : name
-    if (seen.has(relPath)) continue
-    seen.add(relPath)
-    entries.push({
-      name,
-      relPath,
-      fullPath: `smb://${base.host}/${base.share}/${relPath}`,
-      hasChildren: true,
-    })
+    const fullPath = `smb://${base.host}/${base.share}/${relPath}`
+    if (isDir) {
+      if (shouldSkipSystemDir(name)) continue
+      if (seenDirs.has(relPath)) continue
+      seenDirs.add(relPath)
+      dirs.push({ name, relPath, fullPath, hasChildren: true })
+    } else {
+      if (shouldSkipNasFile(name)) continue
+      if (seenFiles.has(relPath)) continue
+      seenFiles.add(relPath)
+      files.push({ name, relPath, fullPath, size })
+    }
   }
-  return sortEntries(entries)
+  return { dirs: sortEntries(dirs), files: sortFiles(files) }
+}
+
+function parseSmbLsDirs(stdout: string, base: { host: string; share: string; relPrefix: string }): DirEntry[] {
+  return parseSmbLsItems(stdout, base).dirs
 }
 
 function parseSmbShares(stdout: string, host: string): DirEntry[] {
@@ -328,10 +412,10 @@ function parseSmbShares(stdout: string, host: string): DirEntry[] {
   return sortEntries(entries)
 }
 
-export async function listSmbDirs(
+async function listSmbItems(
   input: { host: string; share?: string; subPath?: string; user: string; password: string },
   opts: { execFileImpl?: any } = {},
-): Promise<DirEntry[]> {
+): Promise<BrowseNasItemsResult> {
   const host = String(input?.host ?? '').trim()
   if (!host) throw new Error('SMB 主机地址不能为空')
   if (/[\r\n\s]/.test(host)) throw new Error('SMB 主机地址非法')
@@ -349,7 +433,7 @@ export async function listSmbDirs(
     if (/NT_STATUS_LOGON_FAILURE|NT_STATUS_ACCESS_DENIED/i.test(stdout)) {
       throw new Error('SMB 认证失败，请检查用户名与密码')
     }
-    return parseSmbShares(stdout, host)
+    return { dirs: parseSmbShares(stdout, host), files: [] }
   }
 
   const cdTarget = sub ? smbEscapeQuoted(sub) : ''
@@ -359,7 +443,14 @@ export async function listSmbDirs(
   if (/NT_STATUS_LOGON_FAILURE|NT_STATUS_ACCESS_DENIED|NT_STATUS_BAD_NETWORK_NAME/i.test(stdout)) {
     throw new Error('SMB 认证失败或无权访问共享，请检查用户名、密码与共享名')
   }
-  return parseSmbLsDirs(stdout, { host, share, relPrefix: sub })
+  return parseSmbLsItems(stdout, { host, share, relPrefix: sub })
+}
+
+export async function listSmbDirs(
+  input: { host: string; share?: string; subPath?: string; user: string; password: string },
+  opts: { execFileImpl?: any } = {},
+): Promise<DirEntry[]> {
+  return (await listSmbItems(input, opts)).dirs
 }
 
 function decodeHrefPath(hrefUrl: URL): string {
@@ -375,10 +466,10 @@ function trimSlash(path: string): string {
   return replaced || '/'
 }
 
-export async function listWebDavDirs(
+async function listWebDavItems(
   input: { endpointUrl: string; subPath?: string; user: string; password: string },
   opts: { fetchImpl?: typeof fetch } = {},
-): Promise<DirEntry[]> {
+): Promise<BrowseNasItemsResult> {
   const endpointRaw = String(input?.endpointUrl ?? '').trim()
   if (!endpointRaw) throw new Error('WebDAV 地址不能为空')
   let baseUrl: URL
@@ -429,8 +520,10 @@ export async function listWebDavDirs(
     throw new Error(`WebDAV 响应读取失败：${String(err?.message ?? err)}`)
   }
 
-  const out: DirEntry[] = []
-  const seen = new Set<string>()
+  const dirs: DirEntry[] = []
+  const files: FileEntry[] = []
+  const seenDirs = new Set<string>()
+  const seenFiles = new Set<string>()
   const responseRe = /<(?:(?:[A-Za-z0-9_-]+):)?response\b[^>]*>([\s\S]*?)<\/(?:(?:[A-Za-z0-9_-]+):)?response>/gi
   let match: RegExpExecArray | null
   while ((match = responseRe.exec(xml)) !== null) {
@@ -440,7 +533,6 @@ export async function listWebDavDirs(
     const rawHref = hrefMatch[1].replace(/<[^>]+>/g, '').trim()
     if (!rawHref) continue
     const isCollection = /<(?:[A-Za-z0-9_-]+:)?collection\b/i.test(block)
-    if (!isCollection) continue
     let hrefUrl: URL
     try {
       hrefUrl = new URL(rawHref, requestUrl.href)
@@ -453,32 +545,57 @@ export async function listWebDavDirs(
     const segments = decodedPath.split('/').filter(Boolean)
     const last = segments[segments.length - 1] ?? ''
     if (!last || last === '.' || last === '..') continue
-    if (shouldSkipSystemDir(last)) continue
     const relPath = sub ? `${sub}/${last}` : last
-    if (seen.has(relPath)) continue
-    seen.add(relPath)
-    out.push({
+    if (isCollection) {
+      if (shouldSkipSystemDir(last)) continue
+      if (seenDirs.has(relPath)) continue
+      seenDirs.add(relPath)
+      dirs.push({
+        name: last,
+        relPath,
+        fullPath: hrefUrl.href.replace(/\/+$/, ''),
+        hasChildren: true,
+      })
+      continue
+    }
+    if (shouldSkipNasFile(last)) continue
+    if (seenFiles.has(relPath)) continue
+    const lenMatch =
+      /<(?:[A-Za-z0-9_-]+:)?getcontentlength\b[^>]*>([\s\S]*?)<\/(?:[A-Za-z0-9_-]+:)?getcontentlength>/i.exec(
+        block,
+      )
+    const size = lenMatch ? Math.max(0, Math.floor(Number(lenMatch[1].replace(/<[^>]+>/g, '').trim()) || 0)) : 0
+    seenFiles.add(relPath)
+    files.push({
       name: last,
       relPath,
       fullPath: hrefUrl.href.replace(/\/+$/, ''),
-      hasChildren: true,
+      size,
     })
   }
-  return sortEntries(out)
+  return { dirs: sortEntries(dirs), files: sortFiles(files) }
 }
 
-export async function browseNasDirs(
+export async function listWebDavDirs(
+  input: { endpointUrl: string; subPath?: string; user: string; password: string },
+  opts: { fetchImpl?: typeof fetch } = {},
+): Promise<DirEntry[]> {
+  return (await listWebDavItems(input, opts)).dirs
+}
+
+export async function browseNasItems(
   input: BrowseNasDirsInput,
   opts: BrowseNasDirsOptions = {},
-): Promise<DirEntry[]> {
+): Promise<BrowseNasItemsResult> {
   const anyInput = input as any
+  const includeFiles = anyInput?.includeFiles === true || anyInput?.include_files === true
   const kind = String(anyInput?.type ?? anyInput?.sourceType ?? 'local').toLowerCase()
   if (kind === 'local') {
     const rootDirs = Array.isArray(anyInput?.rootDirs) ? anyInput.rootDirs : defaultRootDirs()
-    return listLocalNasDirs(rootDirs, anyInput?.subPath ?? anyInput?.subpath)
+    return listLocalNasItems(rootDirs, anyInput?.subPath ?? anyInput?.subpath, includeFiles)
   }
   if (kind === 'smb') {
-    const resolved = await listSmbDirs(
+    const resolved = await listSmbItems(
       {
         host: String(anyInput?.host ?? anyInput?.remoteHost ?? ''),
         share: String(anyInput?.share ?? anyInput?.remoteShare ?? ''),
@@ -488,10 +605,10 @@ export async function browseNasDirs(
       },
       { execFileImpl: opts.execFileImpl },
     )
-    return resolved
+    return { dirs: resolved.dirs, files: includeFiles ? resolved.files : [] }
   }
   if (kind === 'webdav') {
-    const resolved = await listWebDavDirs(
+    const resolved = await listWebDavItems(
       {
         endpointUrl: String(anyInput?.endpointUrl ?? anyInput?.endpoint ?? anyInput?.host ?? anyInput?.remoteHost ?? ''),
         subPath: anyInput?.subPath ?? anyInput?.remoteSubpath ?? anyInput?.remoteSubPath,
@@ -500,7 +617,238 @@ export async function browseNasDirs(
       },
       { fetchImpl: opts.fetchImpl },
     )
-    return resolved
+    return { dirs: resolved.dirs, files: includeFiles ? resolved.files : [] }
   }
   throw new Error(`不支持的 NAS 浏览类型：${kind}`)
+}
+
+export async function browseNasDirs(
+  input: BrowseNasDirsInput,
+  opts: BrowseNasDirsOptions = {},
+): Promise<DirEntry[] | BrowseNasItemsResult> {
+  const anyInput = input as any
+  const includeFiles = anyInput?.includeFiles === true || anyInput?.include_files === true
+  const result = await browseNasItems(input, opts)
+  if (includeFiles) return result
+  return result.dirs
+}
+
+export const MAX_REMOTE_FILE_BYTES = 200 * 1024 * 1024
+
+export interface RemoteTempFile {
+  tempPath: string
+  name: string
+  relPath: string
+  size: number
+  cleanup: () => void
+}
+
+function resolveRemoteMaxBytes(raw: unknown): number {
+  const n = Number(raw)
+  if (!Number.isFinite(n) || n <= 0) return MAX_REMOTE_FILE_BYTES
+  return Math.min(Math.floor(n), MAX_REMOTE_FILE_BYTES)
+}
+
+function ensureTvTempDir(): string {
+  // 临时文件严格落在系统临时目录下的 teamvault 子目录
+  const dir = join(tmpdir(), 'teamvault')
+  mkdirSync(dir, { recursive: true })
+  return dir
+}
+
+function safeUnlinkQuiet(path: string): void {
+  try {
+    unlinkSync(path)
+  } catch {
+    /* 临时文件不存在时忽略 */
+  }
+}
+
+function remoteTooLargeError(maxBytes: number): Error {
+  const mb = Math.max(1, Math.round(maxBytes / (1024 * 1024)))
+  return new Error(`远程文件超过大小上限（${mb} MB）`)
+}
+
+function validateRemoteFilePath(raw: unknown): { relPath: string; dirParts: string[]; fileName: string } {
+  const text = String(raw ?? '')
+    .replace(/\\/g, '/')
+    .trim()
+  if (!text) throw new Error('远程文件路径不能为空')
+  if (text.includes('\0')) throw new Error('远程文件路径非法')
+  const parts = text.split('/')
+  if (parts.some((seg) => !seg || seg === '.' || seg === '..')) {
+    throw new Error('远程文件路径非法：不允许包含空路径或上跳目录')
+  }
+  if (parts.some((seg) => shouldSkipSystemDir(seg))) {
+    throw new Error('远程文件路径包含受保护的系统目录')
+  }
+  const fileName = parts[parts.length - 1] ?? ''
+  if (!fileName) throw new Error('远程文件名非法')
+  return { relPath: parts.join('/'), dirParts: parts.slice(0, -1), fileName }
+}
+
+function smbStrictQuoted(value: string): string {
+  if (/["\r\n;]/.test(value)) throw new Error('SMB 路径包含非法字符')
+  return value
+}
+
+export async function downloadSmbFileToTemp(
+  input: {
+    host: string
+    share: string
+    relPath: string
+    user: string
+    password: string
+    maxBytes?: number
+  },
+  opts: { execFileImpl?: any } = {},
+): Promise<RemoteTempFile> {
+  const host = String(input?.host ?? '').trim()
+  if (!host) throw new Error('SMB 主机地址不能为空')
+  if (/[\r\n\s]/.test(host)) throw new Error('SMB 主机地址非法')
+  const share = smbShareSafe(String(input?.share ?? ''))
+  if (!share) throw new Error('SMB 共享名不能为空')
+  const user = String(input?.user ?? '').trim()
+  if (!user) throw new Error('SMB 用户名不能为空')
+  const password = String(input?.password ?? '')
+  const maxBytes = resolveRemoteMaxBytes(input?.maxBytes)
+  const { relPath, dirParts, fileName } = validateRemoteFilePath(input?.relPath)
+  const dirPath = smbStrictQuoted(dirParts.join('/'))
+  const safeName = smbStrictQuoted(fileName)
+  const tempPath = join(ensureTvTempDir(), 'tv-smb-' + randomUUID())
+  const cleanup = (): void => safeUnlinkQuiet(tempPath)
+  const execFileImpl = opts.execFileImpl ?? execFile
+  const args = [
+    `//${host}/${share}`,
+    '-U',
+    user,
+    '-c',
+    dirPath ? `cd "${dirPath}"; get "${safeName}" "${tempPath}"` : `get "${safeName}" "${tempPath}"`,
+  ]
+  try {
+    // 密码仅通过 PASSWD 环境变量传入，绝不进入命令行参数
+    const stdout = await runSmbclient(execFileImpl, args, { PASSWD: password })
+    if (/NT_STATUS_LOGON_FAILURE|NT_STATUS_ACCESS_DENIED|NT_STATUS_BAD_NETWORK_NAME/i.test(stdout)) {
+      throw new Error('SMB 认证失败或无权访问共享，请检查用户名、密码与共享名')
+    }
+    let st: ReturnType<typeof statSync>
+    try {
+      st = statSync(tempPath)
+    } catch {
+      throw new Error('SMB 文件下载失败：未生成临时文件')
+    }
+    if (!st.isFile()) throw new Error('SMB 下载结果不是普通文件')
+    if (Number(st.size) > maxBytes) throw remoteTooLargeError(maxBytes)
+    return { tempPath, name: fileName, relPath, size: Number(st.size) || 0, cleanup }
+  } catch (err) {
+    cleanup()
+    throw err
+  }
+}
+
+async function streamBodyToFile(
+  body: ReadableStream<Uint8Array>,
+  tempPath: string,
+  maxBytes: number,
+): Promise<number> {
+  const reader = body.getReader()
+  const fh = await open(tempPath, 'w')
+  let size = 0
+  try {
+    for (;;) {
+      const chunk = await reader.read()
+      if (chunk.done) break
+      const value = chunk.value
+      if (!value || typeof (value as any).length !== 'number') continue
+      const buf = Buffer.isBuffer(value) ? value : Buffer.from(value as any)
+      size += buf.length
+      if (size > maxBytes) {
+        try {
+          await reader.cancel()
+        } catch {
+          /* ignore */
+        }
+        throw remoteTooLargeError(maxBytes)
+      }
+      let offset = 0
+      while (offset < buf.length) {
+        const { bytesWritten } = await fh.write(buf, offset, buf.length - offset)
+        if (bytesWritten <= 0) throw new Error('写入临时文件失败')
+        offset += bytesWritten
+      }
+    }
+    return size
+  } finally {
+    await fh.close().catch(() => {
+      /* ignore */
+    })
+  }
+}
+
+export async function downloadWebDavFileToTemp(
+  input: { endpointUrl: string; relPath: string; user?: string; password?: string; maxBytes?: number },
+  opts: { fetchImpl?: typeof fetch } = {},
+): Promise<RemoteTempFile> {
+  const endpointRaw = String(input?.endpointUrl ?? '').trim()
+  if (!endpointRaw) throw new Error('WebDAV 地址不能为空')
+  let baseUrl: URL
+  try {
+    baseUrl = new URL(endpointRaw)
+  } catch {
+    throw new Error('WebDAV 地址格式非法')
+  }
+  if (baseUrl.protocol !== 'http:' && baseUrl.protocol !== 'https:') {
+    throw new Error('WebDAV 仅支持 http/https 地址')
+  }
+  const maxBytes = resolveRemoteMaxBytes(input?.maxBytes)
+  const { relPath, dirParts, fileName } = validateRemoteFilePath(input?.relPath)
+  const basePath = baseUrl.pathname.replace(/\/+$/g, '')
+  const encodedPath = [...dirParts, fileName].map((seg) => encodeURIComponent(seg)).join('/')
+  const requestUrl = new URL(baseUrl.href)
+  requestUrl.pathname = `${basePath}/${encodedPath}`
+  requestUrl.hash = ''
+  requestUrl.search = ''
+  const headers: Record<string, string> = {}
+  if (input?.user || input?.password) {
+    const token = Buffer.from(`${input?.user ?? ''}:${input?.password ?? ''}`, 'utf8').toString('base64')
+    headers.Authorization = `Basic ${token}`
+  }
+  const fetchImpl = opts.fetchImpl ?? globalThis.fetch
+  let res: Response
+  try {
+    res = await fetchImpl(requestUrl.href, { method: 'GET', headers })
+  } catch (err: any) {
+    throw new Error(`WebDAV 连接失败：${String(err?.message ?? err)}`)
+  }
+  if (res.status === 401 || res.status === 403) {
+    throw new Error('WebDAV 认证失败或无权访问该文件')
+  }
+  if (res.status === 404) {
+    throw new Error('WebDAV 文件不存在')
+  }
+  if (res.status < 200 || res.status >= 300) {
+    throw new Error(`WebDAV 文件下载失败：HTTP ${res.status}`)
+  }
+  const lenRaw = res.headers && typeof res.headers.get === 'function' ? res.headers.get('content-length') : null
+  if (lenRaw) {
+    const declared = Number(lenRaw)
+    if (Number.isFinite(declared) && declared > maxBytes) throw remoteTooLargeError(maxBytes)
+  }
+  const tempPath = join(ensureTvTempDir(), 'tv-dav-' + randomUUID())
+  const cleanup = (): void => safeUnlinkQuiet(tempPath)
+  try {
+    let size = 0
+    if (res.body) {
+      size = await streamBodyToFile(res.body as ReadableStream<Uint8Array>, tempPath, maxBytes)
+    } else {
+      const buf = Buffer.from(await res.arrayBuffer())
+      if (buf.length > maxBytes) throw remoteTooLargeError(maxBytes)
+      writeFileSync(tempPath, buf)
+      size = buf.length
+    }
+    return { tempPath, name: fileName, relPath, size, cleanup }
+  } catch (err) {
+    cleanup()
+    throw err
+  }
 }

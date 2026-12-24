@@ -73,7 +73,7 @@ function showLogin(){
   var root = $('tv-login-root');
   if(!root || root.classList.contains('open')) return;
   root.innerHTML = '<div class="tv-login-card">'
-    + '<h1 class="tv-login-title">TeamVault 登录</h1>'
+    + '<div class="tv-login-brand"><img src="/assets/logo-full.png" alt="TeamVault" class="tv-login-logo"></div>'
     + '<p class="tv-login-sub">企业私有知识库与智能业务台账</p>'
     + '<div class="tv-login-field"><label class="tv-muted" for="tv-login-user">用户名</label>'
     + '<input class="tv-input" id="tv-login-user" autocomplete="username"></div>'

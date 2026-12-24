@@ -24,12 +24,20 @@ var PLUGIN_LABEL={
 var PLUGIN_ICON={contracts:'file',invoices:'receipt',bank_flows:'bank',branch_fees:'briefcase',doc_templates:'file',contract_drafter:'edit',company_certs:'award',registered_staff:'users',employees:'id',cert_packager:'package',kb_docs:'book',nas_spaces:'folder',outputs:'layers'};
 var dp={depts:[],dept:null,tab:'',loading:false};
 
-function parseDeptId(){
+function parseDeptTarget(){
   var h=String(location.hash||'');
-  var i=h.indexOf('?');if(i<0)return 0;
-  var q=h.slice(i+1);
-  var m=/(?:^|&)id=(\d+)/.exec(q);
-  return m?Number(m[1]):0;
+  var m=/[?&]id=(\d+)/.exec(h);
+  if(m)return {id:Number(m[1]),code:''};
+  var cm=/#\/dept\/([^?#]+)/.exec(h);
+  if(cm){var c=cm[1];try{c=decodeURIComponent(c)}catch(e){};return {id:0,code:c}}
+  var sc=TV.state&&TV.state.deptCode?String(TV.state.deptCode):'';
+  return {id:0,code:sc};
+}
+function findDept(target){
+  if(target.id){for(var i=0;i<dp.depts.length;i++){if(Number(dp.depts[i].id)===target.id)return dp.depts[i]}}
+  var code=String(target.code||'').trim().toLowerCase();
+  if(code){for(var j=0;j<dp.depts.length;j++){if(String(dp.depts[j].code||'').trim().toLowerCase()===code)return dp.depts[j]}}
+  return null;
 }
 function pluginLabel(p){return PLUGIN_LABEL[p]||p}
 function quickCardHtml(plugin){
@@ -117,7 +125,10 @@ function renderHeader(root){
   if(sw)sw.onchange=function(){
     var id=Number(sw.value||0);
     if(!id)return;
-    var h='#/dept?id='+id;
+    var pick=null;
+    for(var k=0;k<dp.depts.length;k++){if(Number(dp.depts[k].id)===id){pick=dp.depts[k];break}}
+    var code=pick&&pick.code?String(pick.code):String(id);
+    var h='#/dept/'+encodeURIComponent(code);
     if(location.hash===h){loadDept(root)}else{location.hash=h}
   };
   root.onclick=function(ev){
@@ -138,11 +149,13 @@ async function loadDept(root){
       root.innerHTML='<div class="tv-card tv-muted">还没有可访问的部门板块，请联系管理员在设置页配置部门与成员授权。</div>';
       dp.loading=false;return;
     }
-    var wantId=parseDeptId();
-    var hit=dp.depts.filter(function(d){return Number(d.id)===wantId})[0]||dp.depts[0];
+    var target=parseDeptTarget();
+    var hit=findDept(target)||dp.depts[0];
+    var prev=dp.dept;
+    var switched=!prev||Number(prev.id)!==Number(hit.id)||String(prev.code||'')!==String(hit.code||'');
     dp.dept=hit;
     var plugins=hit.enabledPlugins||[];
-    if(plugins.indexOf(dp.tab)<0)dp.tab=plugins[0]||'';
+    if(switched||plugins.indexOf(dp.tab)<0)dp.tab=plugins[0]||'';
     dp.loading=false;
     renderHeader(root);
   }catch(e){

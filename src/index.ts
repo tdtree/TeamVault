@@ -3,11 +3,13 @@ import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type Database from 'better-sqlite3'
 import type { Server } from 'node:http'
+import { createLlmClient, loadLlmConfig } from './ai/llm-client.js'
 import { createNasLedgerCallback } from './ai/ingest.js'
 import { loadOrCreateSecretKey } from './auth/crypto.js'
 import { hashPassword } from './auth/password.js'
 import { ensureDefaultDepartmentMemories } from './departments/service.js'
 import { startIngestJobLoop } from './ingest-fs/job-queue.js'
+import type { ParseOptions } from './ingest-fs/parser.js'
 import { startScanLoop } from './ingest-fs/scanner.js'
 import { ensureInitialAdmin, openDatabase } from './ledger/db.js'
 import { startBackupLoop } from './ops/backup.js'
@@ -23,6 +25,69 @@ export interface RunningApp {
   port: number
   url: string
   close: () => Promise<void>
+}
+
+function isEnabledV2Provider(provider: any): boolean {
+  return Boolean(
+    provider &&
+      provider.enabled !== false &&
+      String(provider.endpointUrl ?? '').trim().length > 0,
+  )
+}
+
+function hasConfiguredVision(cfg: any): boolean {
+  const v2 = cfg?.modelConfigV2
+  if (v2) {
+    if (Array.isArray(v2.vision) && v2.vision.some(isEnabledV2Provider)) return true
+    return (
+      Array.isArray(v2.chat) &&
+      v2.chat.some((p: any) => isEnabledV2Provider(p) && p.supportsVision === true)
+    )
+  }
+  return Boolean(String(cfg?.visionBaseUrl ?? '').trim() && String(cfg?.visionApiKey ?? '').trim())
+}
+
+function hasConfiguredEmbed(cfg: any): boolean {
+  const v2 = cfg?.modelConfigV2
+  if (v2) return Array.isArray(v2.embed) && v2.embed.some(isEnabledV2Provider)
+  return Boolean(String(cfg?.embedBaseUrl ?? '').trim() && String(cfg?.embedApiKey ?? '').trim())
+}
+
+// 后台扫描/入库队列共享的动态解析钩子：每次取用时按数据库最新模型配置构造客户端
+function createBackgroundParserOptions(
+  db: Database.Database,
+  secretKey: Buffer,
+): Partial<ParseOptions> {
+  return {
+    get vision() {
+      try {
+        const cfg = loadLlmConfig(db, secretKey) as any
+        if (!hasConfiguredVision(cfg)) return undefined
+        const client = createLlmClient(cfg, { db, secretKey })
+        return (input: { imageBase64: string; mimeType: string; prompt: string }) =>
+          client.vision(input.prompt, input.imageBase64, input.mimeType)
+      } catch {
+        return undefined
+      }
+    },
+    get embed() {
+      try {
+        const cfg = loadLlmConfig(db, secretKey) as any
+        if (!hasConfiguredEmbed(cfg)) return undefined
+        const client = createLlmClient(cfg, { db, secretKey })
+        return (texts: string[]) => client.embed(texts, { inputType: 'passage' })
+      } catch {
+        return undefined
+      }
+    },
+    get embedModel() {
+      try {
+        return loadLlmConfig(db, secretKey).embedModel
+      } catch {
+        return ''
+      }
+    },
+  }
 }
 
 export async function start(): Promise<RunningApp> {
@@ -50,9 +115,11 @@ export async function start(): Promise<RunningApp> {
 
   // 三项后台守护：NAS 增量扫描（含自动草稿回调）、每日综合提醒、每日 03:00 热备
   const stopTimers: Array<() => void> = []
+  const parserOptions = createBackgroundParserOptions(db, secretKey)
   try {
     stopTimers.push(
       startScanLoop(db, {
+        parserOptions,
         onLedgerCandidate: createNasLedgerCallback(db, {
           secretKey,
           userName: 'nas_scanner',
@@ -65,6 +132,7 @@ export async function start(): Promise<RunningApp> {
       startIngestJobLoop(db, {
         dataDir,
         secretKey,
+        parserOptions,
       }),
     )
   } catch (err) {

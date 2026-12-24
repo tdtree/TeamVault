@@ -6,8 +6,9 @@ import {
   type Server,
   type ServerResponse,
 } from 'node:http'
-import { basename, extname, join } from 'node:path'
+import { basename, dirname, extname, join, resolve } from 'node:path'
 import { pipeline } from 'node:stream/promises'
+import { fileURLToPath } from 'node:url'
 import type Database from 'better-sqlite3'
 import {
   hasFeature,
@@ -261,6 +262,55 @@ async function renderAppHtml(): Promise<string> {
     /* Phase 4 前端尚未实现：回退占位页 */
   }
   return PLACEHOLDER_HTML
+}
+
+const LOCAL_ASSET_ROUTES: Record<string, string> = {
+  '/assets/logo-icon.png': 'logo-icon.png',
+  '/assets/logo-full.png': 'logo-full.png',
+  '/favicon.ico': 'logo-icon.png',
+}
+
+function localAssetCandidates(fileName: string): string[] {
+  const candidates = [resolve(process.cwd(), 'src', 'ui', 'assets', fileName)]
+  try {
+    const moduleDir = dirname(fileURLToPath(import.meta.url))
+    candidates.push(resolve(moduleDir, '..', '..', 'src', 'ui', 'assets', fileName))
+  } catch {
+    /* ignore */
+  }
+  return candidates
+}
+
+async function serveLocalAsset(
+  res: ServerResponse,
+  method: string,
+  fileName: string,
+): Promise<boolean> {
+  let filePath = ''
+  let size = 0
+  for (const candidate of localAssetCandidates(fileName)) {
+    try {
+      const st = await stat(candidate)
+      if (st.isFile()) {
+        filePath = candidate
+        size = Number(st.size) || 0
+        break
+      }
+    } catch {
+      /* 尝试下一个候选路径 */
+    }
+  }
+  if (!filePath) return false
+  res.statusCode = 200
+  res.setHeader('Content-Type', 'image/png')
+  res.setHeader('Cache-Control', 'public, max-age=86400')
+  res.setHeader('Content-Length', String(size))
+  if (method === 'HEAD') {
+    res.end()
+    return true
+  }
+  await pipeline(createReadStream(filePath), res)
+  return true
 }
 
 const MIME_BY_EXT: Record<string, string> = {
@@ -714,9 +764,12 @@ export function createApp(ctx: AppContext): { server: Server; handler: (req: Inc
 
         if (!pathname.startsWith('/api/')) {
           if (method === 'GET' || method === 'HEAD') {
-            if (pathname === '/favicon.ico') {
-              res.statusCode = 204
-              res.end()
+            const assetName = LOCAL_ASSET_ROUTES[pathname]
+            if (assetName) {
+              const served = await serveLocalAsset(res, method, assetName)
+              if (!served) {
+                sendJson(res, 404, { ok: false, error: '静态资源不存在' })
+              }
               return
             }
             const html = await renderAppHtml()

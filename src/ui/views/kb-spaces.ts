@@ -13,32 +13,19 @@ function kbRelPath(p){
 function kbModeBadge(mode){return '<span class="tv-badge blue">'+esc(MODE_LABEL[mode]||'仅查资料')+'</span>'}
 function kbStatsText(s){
   var fs=s&&s.file_stats?s.file_stats:{total:0,indexed:0,skipped:0,error:0};
-  return '已生效 '+Number(fs.indexed||0)+' / 文件 '+Number(fs.total||0)
-    +' · 加密跳过 '+Number(fs[ST_ENCRYPTED]||0)
-    +' · 超页待识字 '+Number(fs[ST_CAPPED]||0)
-    +' · 失败 '+Number(fs.error||0);
+  return '已生效 '+Number(fs.indexed||0)+' / 文件 '+Number(fs.total||0)+' · 加密跳过 '+Number(fs[ST_ENCRYPTED]||0)+' · 超页待识字 '+Number(fs[ST_CAPPED]||0)+' · 失败 '+Number(fs.error||0);
 }
 function kbSpaceCardHtml(s){
   var html='<div class="tv-card" data-space-card="'+esc(s.id)+'">';
-  html+='<div class="tv-row" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">';
-  html+='<b>'+esc(s.name||'')+'</b>'+kbModeBadge(s.ingest_mode);
-  html+='<span class="tv-badge '+(Number(s.enabled)?'green':'red')+'">'+(Number(s.enabled)?'已启用':'已停用')+'</span>';
-  html+='<span class="tv-badge">'+(Number(s[F_ALLOW_OCR])?'允许云端识字':'仅解析文本层')+'</span>';
-  html+='<span style="flex:1"></span>';
-  html+='<button type="button" class="tv-btn tv-btn-primary" data-sp-scan="'+esc(s.id)+'">立即同步</button>';
-  html+='<button type="button" class="tv-btn tv-btn-ghost" data-sp-files="'+esc(s.id)+'">浏览文件</button>';
+  html+='<div class="tv-row" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><b>'+esc(s.name||'')+'</b>'+kbModeBadge(s.ingest_mode);
+  html+='<span class="tv-badge '+(Number(s.enabled)?'green':'red')+'">'+(Number(s.enabled)?'已启用':'已停用')+'</span><span class="tv-badge">'+(Number(s[F_ALLOW_OCR])?'允许云端识字':'仅解析文本层')+'</span><span style="flex:1"></span>';
+  html+='<button type="button" class="tv-btn tv-btn-primary" data-sp-scan="'+esc(s.id)+'">立即同步</button><button type="button" class="tv-btn tv-btn-ghost" data-sp-files="'+esc(s.id)+'">浏览文件</button>';
   if(can('is_admin'))html+='<button type="button" class="tv-btn tv-btn-ghost" data-sp-edit="'+esc(s.id)+'">编辑</button>';
-  html+='</div>';
-  html+='<div class="tv-muted" style="display:flex;gap:12px;flex-wrap:wrap;margin-top:6px">'
-   +'<span>编码：'+esc(s.code||'')+'</span>'
-   +'<span>路径：'+esc(s.host_mount_path||'（网页文档空间）')+'</span>'
+  html+='</div><div class="tv-muted" style="display:flex;gap:12px;flex-wrap:wrap;margin-top:6px"><span>编码：'+esc(s.code||'')+'</span><span>路径：'+esc(s.host_mount_path||'（网页文档空间）')+'</span>'
    +(s.lan_path_prefix?('<span>局域网前缀：'+esc(s.lan_path_prefix)+'</span>'):'')
-   +'<span>上次同步：'+esc(fmtTime(s.last_scan_at))+'</span>'
-   +'<span data-sp-count="'+esc(s.id)+'">'+esc(kbStatsText(s))+'</span></div>';
-  html+='<div data-sp-files-box="'+esc(s.id)+'"></div>';
-  return html+'</div>';
+   +'<span>上次同步：'+esc(fmtTime(s.last_scan_at))+'</span><span data-sp-count="'+esc(s.id)+'">'+esc(kbStatsText(s))+'</span></div>';
+  return html+'<div data-sp-files-box="'+esc(s.id)+'"></div></div>';
 }
-
 async function kbLoadSpaces(){
   var box=$('#kbSpaceList');if(!box)return;
   try{
@@ -49,46 +36,32 @@ async function kbLoadSpaces(){
     box.innerHTML=list.map(kbSpaceCardHtml).join('');
   }catch(e){box.innerHTML='<p class="tv-error">空间加载失败：'+esc(e.message||'')+'</p>'}
 }
-
 function kbSpaceModal(space){
-  var isEdit=Boolean(space&&space.id);
-  var s=space||{ingest_mode:MODE_SEARCH,enabled:1,inbox_hints:''};
+  var isEdit=Boolean(space&&space.id),s=space||{ingest_mode:MODE_SEARCH,enabled:1,inbox_hints:''};
   if(!space)s[F_ALLOW_OCR]=1;
   var cur=s.ingest_mode||MODE_SEARCH;
   function opt(val,label){return '<option value="'+esc(val)+'"'+(cur===val?' selected':'')+'>'+label+'</option>'}
   var html='<div class="tv-grid" style="display:grid;gap:8px">'
-   +'<label class="tv-row"><span class="tv-muted">空间编码（字母、数字、下划线）</span><input class="tv-input" data-k="code" value="'+esc(s.code||'')+'"></label>'
-   +'<label class="tv-row"><span class="tv-muted">空间名称</span><input class="tv-input" data-k="name" value="'+esc(s.name||'')+'"></label>'
-   +'<label class="tv-row"><span class="tv-muted">只读挂载路径（纯网页文档可留空）</span><input class="tv-input" data-k="host_mount_path" value="'+esc(s.host_mount_path||'')+'"></label>'
-   +'<label class="tv-row"><span class="tv-muted">局域网路径前缀（复制路径时用）</span><input class="tv-input" data-k="lan_path_prefix" value="'+esc(s.lan_path_prefix||'')+'"></label>'
-   +'<label class="tv-row"><span class="tv-muted">空间模式</span><select class="tv-select" data-k="ingest_mode">'
-   +opt(MODE_SEARCH,'仅查资料')+opt(MODE_LEDGER,'自动识别入账')+opt(MODE_BOTH,'资料与入账双开启')+'</select></label>'
-   +'<label class="tv-row"><span class="tv-muted">入库提示（英文逗号分隔，可留空）</span><input class="tv-input" data-k="inbox_hints" value="'+esc(s.inbox_hints||'')+'"></label>'
-   +'<label class="tv-row"><input type="checkbox" id="kbSpAllowOcr"'+(Number(s[F_ALLOW_OCR])?' checked':'')+'> <span>允许云端识字（扫描页自动识字）</span></label>'
-   +'<label class="tv-row"><input type="checkbox" id="kbSpEnabled"'+(Number(s.enabled)?' checked':'')+'> <span>启用该空间</span></label>'
+   +'<label class="tv-row"><span class="tv-muted">空间编码（字母、数字、下划线）</span><input class="tv-input" data-k="code" value="'+esc(s.code||'')+'"></label><label class="tv-row"><span class="tv-muted">空间名称</span><input class="tv-input" data-k="name" value="'+esc(s.name||'')+'"></label>'
+   +'<label class="tv-row"><span class="tv-muted">只读挂载路径（纯网页文档可留空）</span><input class="tv-input" data-k="host_mount_path" value="'+esc(s.host_mount_path||'')+'"></label><label class="tv-row"><span class="tv-muted">局域网路径前缀（复制路径时用）</span><input class="tv-input" data-k="lan_path_prefix" value="'+esc(s.lan_path_prefix||'')+'"></label>'
+   +'<label class="tv-row"><span class="tv-muted">空间模式</span><select class="tv-select" data-k="ingest_mode">'+opt(MODE_SEARCH,'仅查资料')+opt(MODE_LEDGER,'自动识别入账')+opt(MODE_BOTH,'资料与入账双开启')+'</select></label><label class="tv-row"><span class="tv-muted">入库提示（英文逗号分隔，可留空）</span><input class="tv-input" data-k="inbox_hints" value="'+esc(s.inbox_hints||'')+'"></label>'
+   +'<label class="tv-row"><input type="checkbox" id="kbSpAllowOcr"'+(Number(s[F_ALLOW_OCR])?' checked':'')+'> <span>允许云端识字（扫描页自动识字）</span></label><label class="tv-row"><input type="checkbox" id="kbSpEnabled"'+(Number(s.enabled)?' checked':'')+'> <span>启用该空间</span></label>'
    +'</div><div class="tv-row" style="margin-top:10px"><button type="button" class="tv-btn tv-btn-primary" id="kbSpSave">保存空间</button></div>';
-  var content=TV.modal(isEdit?'编辑挂载空间':'新增挂载空间',html);
-  if(!content)return;
-  var btn=content.querySelector('#kbSpSave');
-  if(!btn)return;
+  var content=TV.modal(isEdit?'编辑挂载空间':'新增挂载空间',html);if(!content)return;
+  var btn=content.querySelector('#kbSpSave');if(!btn)return;
   btn.onclick=function(){
     var payload={};
     $$('[data-k]',content).forEach(function(inp){payload[inp.getAttribute('data-k')]=String(inp.value||'').trim()});
-    var allow=content.querySelector('#kbSpAllowOcr');
-    var enabled=content.querySelector('#kbSpEnabled');
-    payload[F_ALLOW_OCR]=allow&&allow.checked?1:0;
-    payload.enabled=enabled&&enabled.checked?1:0;
+    var allow=content.querySelector('#kbSpAllowOcr'),enabled=content.querySelector('#kbSpEnabled');
+    payload[F_ALLOW_OCR]=allow&&allow.checked?1:0;payload.enabled=enabled&&enabled.checked?1:0;
     if(!payload.code||!payload.name){TV.toast('请填写空间编码与名称','warn');return}
     btn.disabled=true;
     var req=isEdit?TV.api('PUT','/api/spaces/'+space.id,payload):TV.api('POST','/api/spaces',payload);
-    req.then(function(){
-      TV.toast('空间已保存','ok');TV.closeModal();
-      if(typeof TV.refreshSpaces==='function'){try{TV.refreshSpaces()}catch(e){}}
+    req.then(function(){TV.toast('空间已保存','ok');TV.closeModal();if(typeof TV.refreshSpaces==='function'){try{TV.refreshSpaces()}catch(e){}}
       kbLoadSpaces();
     }).catch(function(e){btn.disabled=false;TV.toast(e.message||'保存失败','err')});
   };
 }
-
 async function kbScanSpace(spaceId,btn){
   if(btn){btn.disabled=true;btn.textContent='同步中…'}
   try{
@@ -115,7 +88,6 @@ async function kbReindex(spaceId,fileId,btn){
     TV.toast(e.message||'重新解析失败','err');
   }
 }
-
 function kbFileRowHtml(spaceId,f){
   var st=f.status||'';
   var cls=st==='indexed'?'green':(st==='error'?'red':(st==='skipped'?'blue':'amber'));

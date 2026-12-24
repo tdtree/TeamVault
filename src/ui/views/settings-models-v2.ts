@@ -67,18 +67,23 @@ function stMpRowHtml(kind,p,idx,total){
   }
   body+=stMpField('可选代理地址','proxyUrl',p.proxyUrl,'text','127.0.0.1:7890')+stMpField('超时(ms)','timeoutMs',p.timeoutMs,'number','例如 60000')+'</div>';
   var fb=p.fallbackModels||[];
+  var fbPool=(p._models||[]).filter(function(m){return m!==p.model&&fb.indexOf(m)<0});
+  var fbOpts=fbPool.length?fbPool.map(function(m){return '<option value="'+esc(m)+'">'+esc(m)+'</option>'}).join(''):'<option value="">'+((p._models&&p._models.length)?'没有其他可选模型':'先点「获取模型」拉取可选清单')+'</option>';
   body+='<div class="model-fb-box"><div class="model-fb-head"><b>同通道降级队列</b><span>主模型失败时按顺序尝试</span></div>';
   if(fb.length){
     body+='<div class="model-fb-list">';
     fb.forEach(function(m,i){
-      body+='<span class="model-fb-item"><span class="model-chip">'+esc(m)+'</span>'
+      body+='<span class="model-fb-item"><span class="model-badge">#'+(i+2)+'</span><span class="model-chip">'+esc(m)+'</span>'
         +'<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-mp-fb-up="'+i+'"'+(i===0?' disabled':'')+'>上移</button>'
         +'<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-mp-fb-down="'+i+'"'+(i===fb.length-1?' disabled':'')+'>下移</button>'
         +'<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-mp-fb-del="'+i+'">移除</button></span>';
     });body+='</div>';
   }else body+='<div class="tv-muted">未配置降级模型。</div>';
-  body+='<div class="model-fb-add"><input class="tv-input" data-mp-fb-new="1" placeholder="填入降级模型名称">'
-    +'<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-mp-action="fb-add">加入降级队列</button></div></div>';
+  body+='<div class="model-fb-add"><select class="tv-select" data-mp-fb-select="1">'+fbOpts+'</select>'
+    +'<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-mp-action="fb-add-select">+ 下拉加入</button>'
+    +'<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-mp-action="models">获取模型</button>'
+    +'<input class="tv-input" data-mp-fb-new="1" placeholder="填入降级模型名称">'
+    +'<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-mp-action="fb-add">+ 手动加入</button></div></div>';
   if(p._testHtml)body+='<div class="tv-list model-test-result">'+p._testHtml+'</div>';
   body+='<div class="model-row-actions">'
     +'<button type="button" class="tv-btn tv-btn-primary tv-btn-sm" data-mp-action="save-row">保存本行</button>'
@@ -207,10 +212,12 @@ function stMpRowAction(kind,pro,act,btn,row){
   if(act==='del'){stMpHavest();TV.confirmDialog('删除模型通道','删除后该通道不再参与调用，确定删除「'+String(pro.name||pro.model||'未命名通道')+'」吗？').then(function(yes){if(!yes)return;var oldDel=stMpEmbedSig();var lst=stMpProviders(kind),idx=lst.indexOf(pro);if(idx>=0)lst.splice(idx,1);stMpCommit('通道已删除',oldDel)});return}
   if(act==='models'){if(row)stMpHavestRow(row);stMpModelFetch(kind,pro,btn,false);return}
   if(act==='test'){if(row)stMpHavestRow(row);stMpTestProvider(kind,pro,btn);return}
-  if(act==='fb-add'){
+  if(act==='fb-add'||act==='fb-add-select'){
     if(row)stMpHavestRow(row);
-    var inp=row?row.querySelector('[data-mp-fb-new]'):null;var name=inp?String(inp.value||'').trim():'';
-    if(!name){TV.toast('请填写要加入降级队列的模型名称','warn');return}
+    var sel=act==='fb-add-select'&&row?row.querySelector('[data-mp-fb-select]'):null;
+    var inp=act==='fb-add'&&row?row.querySelector('[data-mp-fb-new]'):null;
+    var name=sel?String(sel.value||'').trim():(inp?String(inp.value||'').trim():'');
+    if(!name){TV.toast(act==='fb-add-select'?'请先从清单选择要加入降级队列的模型':'请填写要加入降级队列的模型名称','warn');return}
     if(name===pro.model){TV.toast('降级模型不能与主模型相同','warn');return}
     pro.fallbackModels=pro.fallbackModels||[];
     if(pro.fallbackModels.indexOf(name)>=0){TV.toast('该模型已在降级队列中','warn');return}

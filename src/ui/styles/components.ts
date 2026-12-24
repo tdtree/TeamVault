@@ -4,6 +4,8 @@
  */
 export const componentsCss = String.raw`
 .tv-card{background:var(--card);border:1px solid var(--border);border-radius:var(--radius);padding:14px;box-shadow:var(--shadow-sm)}
+.tv-brand{display:inline-flex;align-items:center;gap:8px}
+.tv-brand-logo{width:26px;height:26px;border-radius:7px;object-fit:cover;flex-shrink:0;display:block}
 .tv-section-title{font-weight:650;font-size:15px;margin:0 0 8px}
 .tv-row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
 .tv-grid{display:grid;gap:12px}
@@ -72,7 +74,7 @@ export const componentsCss = String.raw`
 /* 欢迎态：居中克制的起始画面 */
 .tv-home-welcome{flex:1;display:flex;align-items:center;justify-content:center;padding:0 0 6px}
 .tv-hero{width:100%;max-width:600px;display:flex;flex-direction:column;align-items:center;gap:11px;text-align:center}
-.tv-hero-badge{width:46px;height:46px;border-radius:14px;display:inline-flex;align-items:center;justify-content:center;background:var(--primary-soft);color:var(--primary)}
+.tv-hero-logo{width:52px;height:52px;border-radius:14px;box-shadow:var(--shadow-sm);display:block}
 .tv-hero-title{margin:0;font-size:21px;font-weight:650;letter-spacing:-0.01em}
 .tv-hero-sub{margin:0;color:var(--muted);font-size:13px;max-width:470px;line-height:1.7}
 .tv-seg{display:inline-flex;padding:3px;gap:3px;background:var(--surface-2);border:1px solid var(--border);border-radius:999px}
@@ -258,6 +260,8 @@ export const componentsCss = String.raw`
 .tv-diag-key{flex:0 0 64px;white-space:nowrap;color:var(--muted)}
 .tv-diag-mono{font-family:var(--font-mono);word-break:break-all;white-space:pre-wrap;min-width:0}
 /* 登录表单 */
+.tv-login-brand{display:flex;align-items:center;justify-content:center;background:#fff;border-radius:12px;padding:8px 14px;margin-bottom:10px}
+.tv-login-logo{height:44px;width:auto;max-width:100%;display:block}
 .tv-login-title{font-size:18px;font-weight:700;margin:0 0 4px}
 .tv-login-sub{color:var(--muted);font-size:13px;margin:0 0 16px}
 .tv-login-field{margin-bottom:10px;display:flex;flex-direction:column;gap:4px}

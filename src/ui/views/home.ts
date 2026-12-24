@@ -38,7 +38,7 @@ function hmHtml(){
     '<div class="tv-rail-list" id="hmSessionList"></div></aside><section class="tv-home-pane" id="hmChatPanel">',
     '<div class="tv-pane-head"><b id="hmChatTitle">新对话</b><span class="tv-topbar-spacer"></span><span class="tv-muted" id="hmSessionHint"></span></div>',
     '<div class="tv-pane-body" id="hmMsgs"><div class="tv-home-welcome" id="hmWelcome"><div class="tv-hero">',
-    '<div class="tv-hero-badge">'+ico('shield',26)+'</div><h1 class="tv-hero-title">你好，我是 TeamVault 助手</h1>',
+    '<img src="/assets/logo-icon.png" alt="TeamVault" class="tv-hero-logo"><h1 class="tv-hero-title">你好，我是 TeamVault 助手</h1>',
     '<p class="tv-hero-sub" id="hmWelcomeHint"></p><div class="tv-seg" id="hmModeSeg" role="tablist">'+seg+'</div>',
     '<div class="tv-hero-row"><span class="tv-dept-pill">'+ico('building',14),
     '<select id="hmDeptSelect" aria-label="部门板块"><option value="">未指定部门板块</option></select></span>',

@@ -6,6 +6,7 @@
 import { kbDocsJs } from './kb-docs.js'
 import { kbDocDetailJs } from './kb-doc-detail.js'
 import { kbSpacesJs } from './kb-spaces.js'
+import { kbBatchMountJs } from './kb-batch-mount.js'
 
 const kbCoreJs = String.raw`
 (function(){
@@ -162,121 +163,6 @@ function kbWire(){
   });
   kbWireDocs();
 }
-function kbBatchMountModal(){
-  if(!can('is_admin')){TV.toast('权限不足，请联系管理员开通','warn');return}
-  var depts=(TV.state&&TV.state.departments)||[];
-  var bm={mode:'local',subPath:'',dirs:[],selected:{},loading:false};
-  function val(sel){var el=$(sel,content);return el?String(el.value||'').trim():''}
-  var html='<div class="tv-grid" style="display:grid;gap:8px"><div class="tv-row" style="display:flex;gap:10px;flex-wrap:wrap"><b>挂载来源</b>'
-   +'<label class="tv-row" style="display:flex;gap:4px;align-items:center"><input type="radio" name="bmMode" value="local" checked><span>本机共享目录</span></label>'
-   +'<label class="tv-row" style="display:flex;gap:4px;align-items:center"><input type="radio" name="bmMode" value="smb"><span>SMB 共享</span></label>'
-   +'<label class="tv-row" style="display:flex;gap:4px;align-items:center"><input type="radio" name="bmMode" value="webdav"><span>WebDAV</span></label></div>'
-   +'<div data-bm-sec="local"><label class="tv-row"><span class="tv-muted">本机共享目录（下拉选择，含 ZBJY / 推广部）</span>'
-   +'<select class="tv-select" id="bmRoot"><option value="">默认共享目录（含 ZBJY / 推广部）</option><option value="/mnt/nas_root/ZBJY">ZBJY</option><option value="/mnt/nas_root/推广部">推广部</option></select></label></div>'
-   +'<div data-bm-sec="smb" hidden><div class="tv-grid" style="display:grid;gap:6px;grid-template-columns:repeat(auto-fit,minmax(180px,1fr))">'
-   +'<label class="tv-row"><span class="tv-muted">SMB 主机</span><input class="tv-input" id="bmHost" placeholder="主机名或 IP"></label>'
-   +'<label class="tv-row"><span class="tv-muted">共享名（可选，留空先列共享）</span><input class="tv-input" id="bmShare"></label>'
-   +'<label class="tv-row"><span class="tv-muted">账号</span><input class="tv-input" id="bmUser"></label>'
-   +'<label class="tv-row"><span class="tv-muted">密码</span><input class="tv-input" id="bmPass" type="password"></label></div></div>'
-   +'<div data-bm-sec="webdav" hidden><div class="tv-grid" style="display:grid;gap:6px;grid-template-columns:repeat(auto-fit,minmax(180px,1fr))">'
-   +'<label class="tv-row"><span class="tv-muted">WebDAV 地址</span><input class="tv-input" id="bmEndpoint" placeholder="例如 nas.example.com/dav"></label>'
-   +'<label class="tv-row"><span class="tv-muted">账号</span><input class="tv-input" id="bmDavUser"></label>'
-   +'<label class="tv-row"><span class="tv-muted">密码</span><input class="tv-input" id="bmDavPass" type="password"></label></div></div>'
-   +'<div class="tv-row" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><button type="button" class="tv-btn tv-btn-primary" id="bmBrowse">浏览目录</button>'
-   +'<span class="tv-muted" id="bmSelCount">已选 0 个目录</span></div>'
-   +'<div class="tv-row" id="bmCrumbs" style="display:flex;gap:4px;align-items:center;flex-wrap:wrap"></div>'
-   +'<div class="tv-list" id="bmDirs" style="max-height:230px;overflow:auto;border:1px solid var(--border);border-radius:8px;padding:6px"><p class="tv-muted">点「浏览目录」开始选择要挂载的文件夹（可多选）。</p></div>'
-   +'<div class="tv-grid" style="display:grid;gap:8px;grid-template-columns:repeat(auto-fit,minmax(220px,1fr))">'
-   +'<div><div class="tv-muted" style="margin-bottom:4px">归属部门板块</div><div class="tv-row" style="display:flex;gap:8px;flex-wrap:wrap">'
-   +(depts.length?depts.map(function(d){return '<label class="tv-row" style="display:flex;gap:4px;align-items:center"><input type="checkbox" data-bm-dept="'+esc(d.id)+'"><span>'+esc(d.name||d.code||('部门 #'+d.id))+'</span></label>'}).join(''):'<span class="tv-muted">暂无部门板块，可稍后在设置中授权。</span>')
-   +'</div></div><label class="tv-row"><span class="tv-muted">工作模式</span><select class="tv-select" id="bmModeSel">'
-   +'<option value="'+esc(MODE_SEARCH)+'">仅查资料</option><option value="'+esc(MODE_LEDGER)+'">自动识别入账</option><option value="'+esc(MODE_BOTH)+'">资料与入账双开启</option></select></label></div>'
-   +'</div><div class="tv-row" style="margin-top:10px"><button type="button" class="tv-btn tv-btn-primary" id="bmSubmit">一键批量挂载</button></div>';
-  var content=TV.modal('批量挂载 NAS 目录',html);if(!content)return;
-  var modal=content.closest?content.closest('.tv-modal'):null;if(modal){modal.style.maxWidth='820px';modal.style.width='94vw'}
-  function renderCount(){var el=$('#bmSelCount',content);if(el)el.textContent='已选 '+Object.keys(bm.selected).length+' 个目录'}
-  function renderCrumbs(){
-    var el=$('#bmCrumbs',content);if(!el)return;
-    var html='<button type="button" class="tv-btn tv-btn-ghost" data-bm-crumb="">根目录</button>';
-    var acc='';String(bm.subPath||'').split('/').filter(Boolean).forEach(function(seg){
-      acc=acc?(acc+'/'+seg):seg;
-      html+='<span class="tv-muted">/</span><button type="button" class="tv-btn tv-btn-ghost" data-bm-crumb="'+esc(acc)+'">'+esc(seg)+'</button>';
-    });
-    el.innerHTML=html;
-  }
-  function renderDirs(message){
-    var el=$('#bmDirs',content);if(!el)return;
-    if(message){el.innerHTML=message;return}
-    if(!bm.dirs.length){el.innerHTML='<p class="tv-muted">该目录下没有可选子目录。</p>';return}
-    el.innerHTML=bm.dirs.map(function(d){
-      var key=d.fullPath||d.relPath||d.name;
-      var checked=bm.selected[key]?' checked':'';
-      return '<div class="tv-row" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:4px 0">'
-        +'<input type="checkbox" data-bm-dir="'+esc(key)+'" data-bm-name="'+esc(d.name||'')+'" data-bm-rel="'+esc(d.relPath||'')+'" data-bm-full="'+esc(d.fullPath||'')+'"'+checked+'>'
-        +'<button type="button" class="tv-btn tv-btn-ghost" data-bm-enter="'+esc(d.relPath||'')+'">'+((typeof TV.icon==='function')?TV.icon('folder',16):'')+' '+esc(d.name||'')+'</button>'
-        +(d.hasChildren?'<span class="tv-muted">可进入</span>':'')+'</div>';
-    }).join('');
-  }
-  async function browse(path){
-    if(bm.loading)return;
-    var body={sourceType:bm.mode,subPath:path||''};
-    if(bm.mode==='local'){var rv=val('#bmRoot');if(rv)body.rootDirs=[rv]}
-    else if(bm.mode==='smb'){body.host=val('#bmHost');body.share=val('#bmShare');body.user=val('#bmUser');body.password=val('#bmPass')}
-    else{body.endpointUrl=val('#bmEndpoint');body.user=val('#bmDavUser');body.password=val('#bmDavPass')}
-    bm.loading=true;renderDirs('<p class="tv-muted">正在读取目录…</p>');
-    try{
-      var res=await TV.api('POST','/api/spaces/browse-dirs',body);
-      bm.subPath=path||'';bm.dirs=(res&&(res.dirs||res.entries))||[];
-      renderCrumbs();renderDirs('');renderCount();
-    }catch(e){renderDirs('<p class="tv-error">'+esc((e&&e.message)||'读取目录失败')+'</p>')}
-    bm.loading=false;
-  }
-  content.onchange=function(ev){
-    var t=ev.target;if(!t)return;
-    if(t.name==='bmMode'){
-      bm.mode=t.value;bm.subPath='';bm.dirs=[];bm.selected={};
-      $$('[data-bm-sec]',content).forEach(function(sec){sec.hidden=sec.getAttribute('data-bm-sec')!==bm.mode});
-      renderCrumbs();renderDirs('<p class="tv-muted">点「浏览目录」选择文件夹。</p>');renderCount();return;
-    }
-    var cb=t.closest?t.closest('[data-bm-dir]'):null;
-    if(cb){
-      var key=cb.getAttribute('data-bm-dir');
-      if(cb.checked)bm.selected[key]={name:cb.getAttribute('data-bm-name')||'',relPath:cb.getAttribute('data-bm-rel')||'',fullPath:cb.getAttribute('data-bm-full')||key};
-      else delete bm.selected[key];
-      renderCount();
-    }
-  };
-  content.onclick=function(ev){
-    var t=ev.target;if(!t||!t.closest)return;
-    if(t.closest('#bmBrowse')){browse(bm.subPath);return}
-    var crumb=t.closest('[data-bm-crumb]');
-    if(crumb){browse(crumb.getAttribute('data-bm-crumb')||'');return}
-    var enter=t.closest('[data-bm-enter]');
-    if(enter){browse(enter.getAttribute('data-bm-enter')||'');return}
-    var submit=t.closest('#bmSubmit');
-    if(!submit)return;
-    var keys=Object.keys(bm.selected);
-    if(!keys.length){TV.toast('请先勾选至少一个目录','warn');return}
-    var deptIds=$$('[data-bm-dept]',content).filter(function(x){return x.checked}).map(function(x){return Number(x.getAttribute('data-bm-dept'))}).filter(function(n){return n>0});
-    var mode=val('#bmModeSel')||MODE_SEARCH;
-    var folders=keys.map(function(key){
-      var it=bm.selected[key]||{};
-      var f={name:it.name||'目录',ingestMode:mode,departmentIds:deptIds};
-      if(bm.mode==='local'){f.sourceType='local';f.hostMountPath=it.fullPath||it.relPath||''}
-      else if(bm.mode==='smb'){f.sourceType='smb';f.hostMountPath='';f.remoteHost=val('#bmHost');f.remoteShare=val('#bmShare');f.remoteSubpath=it.relPath||'';f.remoteUser=val('#bmUser');f.remotePass=val('#bmPass')}
-      else{f.sourceType='webdav';f.hostMountPath='';f.remoteHost=val('#bmEndpoint');f.remoteSubpath=it.relPath||'';f.remoteUser=val('#bmDavUser');f.remotePass=val('#bmDavPass')}
-      return f;
-    });
-    submit.disabled=true;submit.textContent='正在批量挂载…';
-    TV.api('POST','/api/spaces/batch',{folders:folders}).then(function(){
-      TV.closeModal();
-      TV.toast('已批量挂载 '+folders.length+' 个目录，后台开始同步','ok');
-      if(typeof TV.refreshSpaces==='function'){try{TV.refreshSpaces()}catch(e){}}
-      kbLoadSpaces();
-      if(TV.progress&&typeof TV.progress.open==='function')TV.progress.open();
-    }).catch(function(e){submit.disabled=false;submit.textContent='一键批量挂载';TV.toast((e&&e.message)||'批量挂载失败','err')});
-  };
-}
 
 `
 
@@ -296,4 +182,4 @@ TV.registerView('kb',{render:function(root){
 }});
 `
 
-export const kbViewJs = [kbCoreJs, kbSpacesJs, kbDocsJs, kbDocDetailJs, kbBootJs, '\n})();\n'].join('\n')
+export const kbViewJs = [kbCoreJs, kbSpacesJs, kbBatchMountJs, kbDocsJs, kbDocDetailJs, kbBootJs, '\n})();\n'].join('\n')

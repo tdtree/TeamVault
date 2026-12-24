@@ -38,7 +38,7 @@ const BODY_HTML = String.raw`<body>
 <div id="app">
   <header id="tv-topbar">
     <button type="button" id="tv-menu-btn" class="tv-icon-btn" aria-label="打开导航">` + MENU_SVG + String.raw`</button>
-    <div class="tv-brand">TeamVault <small>企业私有知识库与智能业务台账</small></div>
+    <div class="tv-brand"><img src="/assets/logo-icon.png" alt="TeamVault" class="tv-brand-logo"><span>TeamVault</span><small>企业私有知识库与智能业务台账</small></div>
     <span class="tv-topbar-spacer"></span>
     <button type="button" id="tv-search-btn" class="tv-capsule tv-search-btn" aria-label="搜索 Ctrl+K" title="搜索 Ctrl+K">` + SEARCH_SVG + String.raw`<span>搜索 Ctrl+K</span></button>
     <button type="button" id="tv-progress-capsule" class="tv-capsule">索引状态</button>
@@ -118,6 +118,7 @@ export function renderAppHtml(): string {
     '<meta name="viewport" content="width=device-width,initial-scale=1">',
     '<meta name="color-scheme" content="light dark">',
     '<title>TeamVault 企业私有知识库与智能业务台账</title>',
+    '<link rel="icon" type="image/png" href="/assets/logo-icon.png">',
     '<script>',
     themeNoFoucScript,
     '</script>',
