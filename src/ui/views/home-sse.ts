@@ -196,6 +196,7 @@ async function hmSendChat(opts,h){
     fd.append('message',opts.message||'请识别并解析该文件内容');
     fd.append('chatMode',String(opts.chatMode||'strict_kb'));
     fd.append('departmentId',opts.departmentId?String(opts.departmentId):'');
+    if(opts.department)fd.append('department',String(opts.department));
     fd.append('useDeptMemory',opts.useDeptMemory?'1':'0');
     fd.append('file',opts.file,opts.file.name||'attachment');
     body=fd;
@@ -203,6 +204,7 @@ async function hmSendChat(opts,h){
     var payload={message:opts.message||'',chatMode:String(opts.chatMode||'strict_kb')};
     if(opts.sessionId)payload.sessionId=opts.sessionId;
     payload.departmentId=opts.departmentId?Number(opts.departmentId):null;
+    if(opts.department)payload.department=String(opts.department);
     payload.useDeptMemory=Boolean(opts.useDeptMemory);
     headers['Content-Type']='application/json';
     body=JSON.stringify(payload);

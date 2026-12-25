@@ -105,6 +105,11 @@ export function registerDraftsRoutes(router: Router, _appCtx: AppContext): void 
         overrideContractId,
         rememberAlias,
       })
+      try {
+        ctx.db.prepare(`DELETE FROM chat_pending_drafts WHERE db_draft_id = ?`).run(id)
+      } catch {
+        /* 旧库缺表忽略 */
+      }
       ctx.ok(result)
     } catch (err: any) {
       throw ctx.fail(400, String(err?.message ?? '确认草稿失败'))
@@ -116,6 +121,11 @@ export function registerDraftsRoutes(router: Router, _appCtx: AppContext): void 
     const id = parseId(ctx)
     try {
       const draft = discardDraft(ctx.db, id, user.username)
+      try {
+        ctx.db.prepare(`DELETE FROM chat_pending_drafts WHERE db_draft_id = ?`).run(id)
+      } catch {
+        /* 旧库缺表忽略 */
+      }
       ctx.ok(draft)
     } catch (err: any) {
       throw ctx.fail(400, String(err?.message ?? '丢弃草稿失败'))

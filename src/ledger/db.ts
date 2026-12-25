@@ -303,6 +303,24 @@ CREATE TABLE IF NOT EXISTS chat_messages (
 );
 CREATE INDEX IF NOT EXISTS idx_chat_msg_session ON chat_messages(session_id, id ASC);
 
+CREATE TABLE IF NOT EXISTS chat_pending_drafts (
+  session_id INTEGER PRIMARY KEY REFERENCES chat_sessions(id) ON DELETE CASCADE,
+  draft_id TEXT NOT NULL,
+  db_draft_id INTEGER,
+  draft_type TEXT NOT NULL,
+  status TEXT NOT NULL CHECK(status IN ('draft_ready','draft_needs_info')),
+  summary TEXT NOT NULL DEFAULT '',
+  fields_json TEXT NOT NULL DEFAULT '{}',
+  missing_fields_json TEXT NOT NULL DEFAULT '[]',
+  assumptions_json TEXT NOT NULL DEFAULT '[]',
+  raw_inputs_json TEXT NOT NULL DEFAULT '[]',
+  department TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_chat_pending_drafts_expires ON chat_pending_drafts(expires_at);
+
 CREATE TABLE IF NOT EXISTS qa_feedback (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   message_id INTEGER NOT NULL REFERENCES chat_messages(id) ON DELETE CASCADE,

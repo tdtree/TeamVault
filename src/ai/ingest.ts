@@ -3,18 +3,28 @@ import { basename } from 'node:path'
 import { Readable } from 'node:stream'
 import type { Db } from '../ledger/db.js'
 import { writeAuditLog } from '../ledger/db.js'
-import { createDraft } from '../ledger/drafts.js'
+import { createDraft, updateDraftContent } from '../ledger/drafts.js'
 import { todayDateString } from '../ledger/queries.js'
 import { scoreContractsForRecord } from '../ledger/matcher.js'
 import { saveBlobStream, sha256Buffer } from '../perf/stream-blob.js'
 import { parseBufferToMarkdown, type ParseOptions, type ParseResult } from '../ingest-fs/parser.js'
-import { buildExtractionMessages } from './prompts.js'
+import { buildDraftUpdateMessages, buildExtractionMessages } from './prompts.js'
 import {
   createLlmClient,
   loadLlmConfig,
   parseJsonLoose,
   type LlmClient,
 } from './llm-client.js'
+import {
+  fieldLabel,
+  normalizeAmountValue,
+  normalizeDateValue,
+  isValidDateString,
+  shanghaiTodayString,
+  validateDraft,
+  type DraftValidationStatus,
+} from './draft-validator.js'
+import { mergeDraftFields, type PendingDraftState } from './pending-draft-state.js'
 
 // ==================== 对外类型（跨 agent 契约） ====================
 
@@ -24,6 +34,10 @@ export interface IngestOptions {
   fetchImpl?: typeof fetch
   today?: string
   userName?: string
+  /** 当前业务部门（用于 Draft 自动兜底补全） */
+  department?: string
+  /** 是否允许生成字段不全的草稿（chat/upload 默认 true，nas_auto 默认 false） */
+  allowIncomplete?: boolean
 }
 
 export interface IngestResult {
@@ -32,6 +46,10 @@ export interface IngestResult {
   reason?: string
   record_type?: string
   error?: string
+  status?: DraftValidationStatus
+  missing_fields?: string[]
+  assumptions?: string[]
+  department?: string
 }
 
 export interface ExtractTextInput {
@@ -44,6 +62,8 @@ export interface ExtractTextInput {
   created_by: string
   hints?: string[]
   fileName?: string
+  department?: string
+  allowIncomplete?: boolean
 }
 
 export interface IngestFileInput {
@@ -95,7 +115,6 @@ const RECORD_LABEL: Record<string, string> = {
 
 const VALID_EXTRACT_TYPES = new Set(['contract', 'invoice', 'payment', 'quote', 'expiration'])
 const DEFAULT_DATA_DIR = 'data'
-const DATE_RE = /^\d{4}-\d{2}-\d{2}$/
 
 function resolveDataDir(explicit?: string): string {
   const explicitTrim = typeof explicit === 'string' ? explicit.trim() : ''
@@ -110,34 +129,6 @@ function textOf(value: unknown): string {
   return ''
 }
 
-function isValidDateString(value: string): boolean {
-  if (!DATE_RE.test(value)) return false
-  const [y, m, d] = value.split('-').map(Number) as [number, number, number]
-  const dt = new Date(Date.UTC(y, m - 1, d))
-  return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d
-}
-
-// 日期原文归一化：仅接受原文中的 YYYY-MM-DD / YYYY/M/D / YYYY.M.D，不做日期推算
-function normalizeDateValue(raw: unknown): string {
-  const s = textOf(raw)
-  if (!s) return ''
-  const m = /^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})$/.exec(s)
-  if (!m) return s
-  return `${m[1]}-${m[2].padStart(2, '0')}-${m[3].padStart(2, '0')}`
-}
-
-function normalizeAmountValue(raw: unknown): number | null {
-  if (typeof raw === 'number') {
-    return Number.isFinite(raw) ? Math.round(raw * 100) / 100 : null
-  }
-  if (typeof raw !== 'string') return null
-  const cleaned = raw.replace(/[,，\s¥￥$元]/g, '')
-  if (!cleaned) return null
-  const n = Number(cleaned)
-  if (!Number.isFinite(n)) return null
-  return Math.round(n * 100) / 100
-}
-
 function clampConfidence(raw: unknown): number {
   const n = typeof raw === 'number' ? raw : Number(textOf(raw))
   if (!Number.isFinite(n)) return 0
@@ -145,157 +136,7 @@ function clampConfidence(raw: unknown): number {
   return Math.max(0, Math.min(1, Math.round(norm * 1000) / 1000))
 }
 
-function positiveIntOf(raw: unknown): number | null {
-  const n = typeof raw === 'number' ? raw : Number(textOf(raw))
-  return Number.isInteger(n) && n > 0 ? n : null
-}
-
-// ==================== 按类型字段校验与归一化 ====================
-
-interface NormalizedFields {
-  fields: Record<string, any>
-  errors: string[]
-}
-
-function normalizeExtractedFields(type: string, raw: Record<string, any>): NormalizedFields {
-  const errors: string[] = []
-  const f: Record<string, any> = {}
-
-  const reqText = (key: string, label: string, aliases: string[] = []): string => {
-    let v = ''
-    for (const k of [key, ...aliases]) {
-      const t = textOf(raw[k])
-      if (t) {
-        v = t
-        break
-      }
-    }
-    if (!v) errors.push(`缺少${label}（${key}）`)
-    else f[key] = v
-    return v
-  }
-  const optText = (key: string, aliases: string[] = []): string => {
-    for (const k of [key, ...aliases]) {
-      const t = textOf(raw[k])
-      if (t) {
-        f[key] = t
-        return t
-      }
-    }
-    return ''
-  }
-  const reqAmount = (key: string, label: string, aliases: string[] = []): void => {
-    let value: unknown
-    for (const k of [key, ...aliases]) {
-      const candidate = raw[k]
-      if (candidate !== undefined && candidate !== null && candidate !== '') {
-        value = candidate
-        break
-      }
-    }
-    const n = normalizeAmountValue(value)
-    if (n === null) errors.push(`${label}（${key}）缺失或不是有效数字`)
-    else if (n < 0) errors.push(`${label}（${key}）不能为负数`)
-    else f[key] = n
-  }
-  const reqDate = (key: string, label: string, aliases: string[] = []): void => {
-    let value: unknown
-    for (const k of [key, ...aliases]) {
-      const candidate = raw[k]
-      if (candidate !== undefined && candidate !== null && textOf(candidate) !== '') {
-        value = candidate
-        break
-      }
-    }
-    const s = normalizeDateValue(value)
-    if (!s) errors.push(`缺少${label}（${key}）`)
-    else if (!isValidDateString(s)) errors.push(`${label}（${key}）应为 YYYY-MM-DD 格式的有效日期`)
-    else f[key] = s
-  }
-  const optDate = (key: string, aliases: string[] = []): void => {
-    for (const k of [key, ...aliases]) {
-      const s = normalizeDateValue(raw[k])
-      if (!s) continue
-      if (isValidDateString(s)) {
-        f[key] = s
-        return
-      }
-      // 可选日期无法识别时直接丢弃，避免把原文噪音带入草稿
-    }
-  }
-  const optPositiveInt = (key: string, aliases: string[] = []): void => {
-    for (const k of [key, ...aliases]) {
-      const n = positiveIntOf(raw[k])
-      if (n !== null) {
-        f[key] = n
-        return
-      }
-    }
-  }
-
-  switch (type) {
-    case 'contract': {
-      optText('contract_no', ['contractNo', 'contract_number'])
-      optText('signing_entity', ['signingEntity'])
-      reqText('customer_name', '客户名称', ['customerName', 'customer'])
-      reqText('project_name', '项目名称', ['projectName', 'project'])
-      reqAmount('total_amount', '合同总额', ['totalAmount', 'amount'])
-      optDate('sign_date', ['signDate'])
-      optText('note')
-      break
-    }
-    case 'invoice': {
-      reqText('invoice_no', '发票号', ['invoiceNo'])
-      optText('issuer_entity', ['issuerEntity'])
-      reqText('buyer_name', '购买方名称', ['buyerName', 'customer_name', 'customerName', 'customer'])
-      reqAmount('amount', '开票金额', ['total_amount'])
-      reqDate('issue_date', '开票日期', ['issueDate'])
-      optText('contract_no', ['contractNo'])
-      optText('note')
-      break
-    }
-    case 'payment': {
-      optText('receiver_entity', ['receiverEntity'])
-      reqText('payer_name', '付款方名称', ['payerName', 'payer', 'customer_name', 'customerName'])
-      reqAmount('amount', '收款金额', ['total_amount'])
-      reqDate('pay_date', '收款日期', ['payDate'])
-      optText('contract_no', ['contractNo'])
-      optText('note')
-      break
-    }
-    case 'quote': {
-      reqText('customer_name', '客户名称', ['customerName', 'customer'])
-      reqText('project_or_product', '项目或产品', ['projectOrProduct', 'product', 'project'])
-      reqAmount('amount', '报价金额', ['total_amount'])
-      reqDate('quoted_date', '报价日期', ['quotedDate'])
-      optText('tax_note', ['taxNote'])
-      optText('owner_name', ['ownerName'])
-      optText('note')
-      break
-    }
-    case 'expiration': {
-      reqText('target_name', '到期对象', ['targetName', 'name'])
-      optText('category')
-      reqDate('expire_date', '到期日期', ['expireDate'])
-      optPositiveInt('remind_days', ['remindDays'])
-      optText('owner_name', ['ownerName'])
-      optText('note')
-      break
-    }
-    default:
-      errors.push(`不支持的台账类型：${type}`)
-  }
-
-  // 发票/收款允许模型给出显式 contract_id（后续还会走合同打分）
-  if (type === 'invoice' || type === 'payment') {
-    const cid = positiveIntOf(raw.contract_id ?? raw.contractId)
-    if (cid !== null) f.contract_id = cid
-  }
-  // 其余未知字段一律不保留，避免模型噪音写入草稿
-  return { fields: f, errors }
-}
-
-function fallbackSummary(type: string, fields: Record<string, any>): string {
+function fallbackSummary(type: string, fields: Record<string, any>, missing: string[] = []): string {
   const label = RECORD_LABEL[type] ?? type
   const subject =
     textOf(fields.customer_name) ||
@@ -306,12 +147,110 @@ function fallbackSummary(type: string, fields: Record<string, any>): string {
   const extra =
     textOf(fields.project_name) ||
     textOf(fields.project_or_product) ||
-    (fields.amount !== undefined ? `金额 ${fields.amount}` : '') ||
-    (fields.total_amount !== undefined ? `金额 ${fields.total_amount}` : '') ||
+    (typeof fields.amount === 'number' ? `金额 ${fields.amount}` : '') ||
+    (typeof fields.total_amount === 'number' ? `金额 ${fields.total_amount}` : '') ||
     textOf(fields.expire_date) ||
     ''
   const joined = [subject, extra].filter(Boolean).join(' / ')
-  return joined ? `${label}：${joined}` : `识别到一条${label}记录`
+  const suffix = missing.length > 0 ? `（待补充：${missing.map(fieldLabel).join('、')}）` : ''
+  return joined ? `${label}：${joined}${suffix}` : `识别到一条${label}记录${suffix}`
+}
+
+function resolveToday(raw?: string): string {
+  const t = textOf(raw)
+  return isValidDateString(t) ? t : shanghaiTodayString()
+}
+
+function offsetDateDays(baseDate: string, days: number): string {
+  const [y, m, d] = baseDate.split('-').map(Number) as [number, number, number]
+  const dt = new Date(Date.UTC(y, m - 1, d + days))
+  return `${dt.getUTCFullYear()}-${String(dt.getUTCMonth() + 1).padStart(2, '0')}-${String(dt.getUTCDate()).padStart(2, '0')}`
+}
+
+// 离线/兜底轻量补丁抽取（用于多轮草稿补充时没有模型或模型未给出完整字段）
+function heuristicPatchFields(draftType: string, text: string, today: string, missing: string[]): Record<string, any> {
+  const patch: Record<string, any> = {}
+  const t = String(text ?? '').trim()
+  if (!t) return patch
+
+  // 日期关键词
+  if (/今天|今日/.test(t)) {
+    if (draftType === 'quote') patch.quoted_date = today
+    else if (draftType === 'invoice') patch.issue_date = today
+    else if (draftType === 'payment') patch.pay_date = today
+    else if (draftType === 'contract') patch.sign_date = today
+  } else if (/明天|明日/.test(t)) {
+    const d = offsetDateDays(today, 1)
+    if (draftType === 'quote') patch.quoted_date = d
+    else if (draftType === 'expiration') patch.expire_date = d
+  } else if (/昨天|昨日/.test(t)) {
+    const d = offsetDateDays(today, -1)
+    if (draftType === 'quote') patch.quoted_date = d
+    else if (draftType === 'invoice') patch.issue_date = d
+    else if (draftType === 'payment') patch.pay_date = d
+  } else {
+    const dm = /(\d{4}[-/.]\d{1,2}[-/.]\d{1,2})/.exec(t)
+    if (dm) {
+      const norm = normalizeDateValue(dm[1])
+      if (isValidDateString(norm)) {
+        if (draftType === 'quote') patch.quoted_date = norm
+        else if (draftType === 'invoice') patch.issue_date = norm
+        else if (draftType === 'payment') patch.pay_date = norm
+        else if (draftType === 'expiration') patch.expire_date = norm
+        else if (draftType === 'contract') patch.sign_date = norm
+      }
+    }
+  }
+
+  // 金额提取（支持 3500 / 3500元 / 1.5万）
+  const wanMatch = /(\d+(?:\.\d+)?)\s*万(?:元)?/.exec(t)
+  const yuanMatch = /(?:金额|总价|总额|报价|价格|￥|¥)?\s*(\d+(?:,\d{3})*(?:\.\d+)?)\s*(?:元|块)/.exec(t)
+  const pureNumMatch = /^\s*￥?¥?\s*(\d+(?:,\d{3})*(?:\.\d+)?)\s*$/.exec(t)
+  let amount: number | null = null
+  if (wanMatch) {
+    const n = Number(wanMatch[1])
+    if (Number.isFinite(n)) amount = Math.round(n * 10000 * 100) / 100
+  } else if (yuanMatch) {
+    amount = normalizeAmountValue(yuanMatch[1])
+  } else if (pureNumMatch && (missing.includes('amount') || missing.includes('total_amount'))) {
+    amount = normalizeAmountValue(pureNumMatch[1])
+  }
+  if (amount !== null && amount >= 0) {
+    if (draftType === 'contract') patch.total_amount = amount
+    else if (draftType !== 'expiration') patch.amount = amount
+  }
+
+  // 显式字段标签
+  const custM = /(?:客户|甲方|买方|购买方|付款方)(?:名|名称)?(?:改成|改为|是|为|[:：])\s*([^\s，,。；;]+)/.exec(t)
+  if (custM) {
+    const val = custM[1].trim()
+    if (draftType === 'invoice') patch.buyer_name = val
+    else if (draftType === 'payment') patch.payer_name = val
+    else patch.customer_name = val
+  }
+  const projM = /(?:项目|产品|内容)(?:名称)?(?:改成|改为|是|为|[:：])\s*([^，,。；;]+)/.exec(t)
+  if (projM) {
+    const val = projM[1].trim()
+    if (draftType === 'contract') patch.project_name = val
+    else if (draftType === 'quote') patch.project_or_product = val
+  }
+  const invM = /(?:发票号|票号)(?:改成|改为|是|为|[:：])?\s*([A-Za-z0-9-]{4,})/.exec(t)
+  if (invM && draftType === 'invoice') patch.invoice_no = invM[1].trim()
+  const cnoM = /(?:合同号|合同编号)(?:改成|改为|是|为|[:：])?\s*([A-Za-z0-9-]{3,})/.exec(t)
+  if (cnoM) patch.contract_no = cnoM[1].trim()
+  const taxM = /(不含税|含税(?:\s*\d+(?:\.\d+)?%)?)/.exec(t)
+  if (taxM && draftType === 'quote') patch.tax_note = taxM[1].trim()
+  const noteM = /备注(?:改成|改为|加上|增加|为|是|[:：])\s*(.+)/.exec(t)
+  if (noteM) patch.note = noteM[1].trim()
+
+  // 如果仍未匹配且正好只缺 1 个文本类字段，直接把短句填入该字段
+  if (Object.keys(patch).length === 0 && missing.length === 1 && t.length <= 40) {
+    const only = missing[0]
+    if (['customer_name', 'buyer_name', 'payer_name', 'project_name', 'project_or_product', 'invoice_no', 'target_name'].includes(only)) {
+      patch[only] = t
+    }
+  }
+  return patch
 }
 
 // ==================== LLM 准备 ====================
@@ -333,7 +272,14 @@ export async function extractLedgerFromText(
   opts?: IngestOptions,
 ): Promise<IngestResult> {
   const createdBy = textOf(input.created_by) || textOf(opts?.userName) || 'system'
-  const today = /^\d{4}-\d{2}-\d{2}$/.test(textOf(opts?.today)) ? textOf(opts?.today) : todayDateString()
+  const today = resolveToday(opts?.today)
+  const department = textOf(input.department) || textOf(opts?.department)
+  const allowIncomplete =
+    typeof input.allowIncomplete === 'boolean'
+      ? input.allowIncomplete
+      : typeof opts?.allowIncomplete === 'boolean'
+        ? opts.allowIncomplete
+        : input.source_origin !== 'nas_auto'
   const text = typeof input.text === 'string' ? input.text.trim() : ''
   if (!text) {
     return { draft: null, skipped: true, reason: '待识别文本为空' }
@@ -391,21 +337,33 @@ export async function extractLedgerFromText(
     parsed.fields && typeof parsed.fields === 'object' && !Array.isArray(parsed.fields)
       ? (parsed.fields as Record<string, any>)
       : {}
-  const { fields, errors } = normalizeExtractedFields(recordType, rawFields)
-  if (errors.length > 0) {
+  const note = textOf(parsed.note)
+  if (note && !rawFields.note) rawFields.note = note
+
+  // Draft 宽进校验（自动兜底补全 quoted_date / department；缺项置 null 写入 missing_fields）
+  const validated = validateDraft(recordType, rawFields, { department, today })
+  const fields = validated.fields
+
+  // 后台 NAS 扫描保留严格过滤，避免无关文件刷屏草稿箱
+  if (!allowIncomplete && validated.missing_fields.length > 0) {
+    const missingText = validated.missing_fields.map((k) => `${fieldLabel(k)}（${k}）`).join('；')
     return {
       draft: null,
       skipped: true,
-      reason: `字段校验失败：${errors.join('；')}`,
+      reason: `字段校验失败：缺少${missingText}`,
       record_type: recordType,
-      error: errors.join('；'),
+      error: `缺少${missingText}`,
+      status: validated.status,
+      missing_fields: validated.missing_fields,
+      assumptions: validated.assumptions,
+      department: validated.department,
     }
   }
 
-  const note = textOf(parsed.note)
-  if (note && !fields.note) fields.note = note
-
-  const summary = textOf(parsed.summary) || fallbackSummary(recordType, fields)
+  const summary =
+    validated.missing_fields.length > 0
+      ? fallbackSummary(recordType, fields, validated.missing_fields)
+      : textOf(parsed.summary) || fallbackSummary(recordType, fields)
   const confidence = clampConfidence(parsed.confidence)
 
   // 发票/收款：合同自动匹配打分，高置信度自动预选
@@ -454,7 +412,16 @@ export async function extractLedgerFromText(
     }
   }
 
-  const draft = created.draft
+  const draft = {
+    ...created.draft,
+    draft_id: String(created.draft.id),
+    draft_type: recordType,
+    draft_status: validated.status,
+    missing_fields: validated.missing_fields,
+    assumptions: validated.assumptions,
+    department: validated.department,
+    raw_inputs: [text],
+  }
   try {
     writeAuditLog(db, {
       username: createdBy,
@@ -469,6 +436,9 @@ export async function extractLedgerFromText(
         file_hash: textOf(input.file_hash),
         confidence,
         fields,
+        draft_status: validated.status,
+        missing_fields: validated.missing_fields,
+        assumptions: validated.assumptions,
         suggested_contract_id: suggestedContractId,
       },
     })
@@ -476,7 +446,136 @@ export async function extractLedgerFromText(
     /* 审计失败不影响草稿返回 */
   }
 
-  return { draft, skipped: false, record_type: recordType }
+  return {
+    draft,
+    skipped: false,
+    record_type: recordType,
+    status: validated.status,
+    missing_fields: validated.missing_fields,
+    assumptions: validated.assumptions,
+    department: validated.department,
+  }
+}
+
+// ==================== 多轮草稿补充合并（Pending Draft 续填） ====================
+
+export interface ApplyDraftUpdateInput {
+  pending: PendingDraftState
+  newMessage: string
+  department?: string
+}
+
+export interface ApplyDraftUpdateResult {
+  draft: any | null
+  fields: Record<string, any>
+  status: DraftValidationStatus
+  missing_fields: string[]
+  assumptions: string[]
+  department: string
+  summary: string
+  raw_inputs: string[]
+  updated_keys: string[]
+}
+
+export async function applyDraftSupplement(
+  db: Db,
+  input: ApplyDraftUpdateInput,
+  opts?: IngestOptions,
+): Promise<ApplyDraftUpdateResult> {
+  const { pending, newMessage } = input
+  const today = resolveToday(opts?.today)
+  const department = textOf(input.department) || textOf(opts?.department) || pending.department
+  const rawInputs = [...pending.raw_inputs, newMessage]
+  const { llm, ready } = resolveLlm(db, opts)
+
+  let patch: Record<string, any> = {}
+  if (ready) {
+    try {
+      const messages = buildDraftUpdateMessages({
+        draftType: pending.draft_type,
+        currentFields: pending.fields,
+        missingFields: pending.missing_fields,
+        rawInputs,
+        newMessage,
+        today,
+        department,
+      })
+      const raw = await llm.chat(messages, { temperature: 0, maxTokens: 1200 })
+      const parsed: any = parseJsonLoose(raw)
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        const candidate =
+          parsed.fields && typeof parsed.fields === 'object' && !Array.isArray(parsed.fields)
+            ? parsed.fields
+            : parsed
+        if (candidate && typeof candidate === 'object') patch = candidate
+      }
+    } catch {
+      /* 降级到本地轻量字段识别 */
+    }
+  }
+  if (Object.keys(patch).length === 0) {
+    patch = heuristicPatchFields(pending.draft_type, newMessage, today, pending.missing_fields)
+  }
+
+  // 如果用户本次显式填了日期，合并时优先覆盖默认日期
+  const merged = mergeDraftFields(pending.fields, patch)
+  const validated = validateDraft(pending.draft_type, merged, {
+    department,
+    today,
+    assumptions: pending.assumptions,
+  })
+  const updatedKeys = Object.keys(patch).filter((k) => patch[k] !== null && patch[k] !== undefined && textOf(patch[k]) !== '')
+  const summary = fallbackSummary(pending.draft_type, validated.fields, validated.missing_fields)
+
+  let dbDraft: any = null
+  if (pending.db_draft_id) {
+    const synced = updateDraftContent(db, pending.db_draft_id, {
+      fields: validated.fields,
+      summary,
+    })
+    if (synced) {
+      dbDraft = {
+        ...synced,
+        draft_id: pending.draft_id,
+        draft_type: pending.draft_type,
+        draft_status: validated.status,
+        missing_fields: validated.missing_fields,
+        assumptions: validated.assumptions,
+        department: validated.department,
+        raw_inputs: rawInputs,
+      }
+    }
+  }
+
+  if (!dbDraft) {
+    dbDraft = {
+      id: pending.db_draft_id ?? pending.draft_id,
+      draft_id: pending.draft_id,
+      record_type: pending.draft_type,
+      draft_type: pending.draft_type,
+      source_origin: 'chat',
+      summary,
+      fields: validated.fields,
+      status: 'pending',
+      draft_status: validated.status,
+      missing_fields: validated.missing_fields,
+      assumptions: validated.assumptions,
+      department: validated.department,
+      raw_inputs: rawInputs,
+    }
+  }
+
+  return {
+    draft: dbDraft,
+    fields: validated.fields,
+    status: validated.status,
+    missing_fields: validated.missing_fields,
+    assumptions: validated.assumptions,
+    department: validated.department,
+    summary,
+    raw_inputs: rawInputs,
+    updated_keys: updatedKeys,
+  }
 }
 
 // 契约中提到的语义化别名（供对话路由调用）

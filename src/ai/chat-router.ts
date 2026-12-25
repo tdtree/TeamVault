@@ -34,6 +34,7 @@ import {
 } from '../departments/service.js'
 import {
   MEMORY_MAX_CHARS,
+  buildAgentAssistantMessages,
   buildGeneralOfficeMessages,
   buildRouterMessages,
   buildSummaryMessages,
@@ -41,7 +42,23 @@ import {
   proposeMemoryUpdate,
 } from './prompts.js'
 import { createLlmClient, loadLlmConfig, parseJsonLoose, type LlmClient } from './llm-client.js'
-import { extractLedgerFromText, ingestFileBuffer, type IngestOptions } from './ingest.js'
+import {
+  applyDraftSupplement,
+  extractLedgerFromText,
+  ingestFileBuffer,
+  type IngestOptions,
+} from './ingest.js'
+import { fieldLabel, shanghaiTodayString, validateCommit } from './draft-validator.js'
+import {
+  DEFAULT_PENDING_DRAFT_TTL_MS,
+  clearPendingDraft,
+  detectDraftControlAction,
+  getPendingDraft,
+  looksLikeDraftSupplement,
+  upsertPendingDraft,
+  type PendingDraftState,
+} from './pending-draft-state.js'
+import { confirmDraft, discardDraft } from '../ledger/drafts.js'
 
 // ==================== 对外类型（跨 agent 契约） ====================
 
@@ -69,6 +86,10 @@ export interface ChatSendInput {
   chatMode?: ChatMode
   /** 当前部门（用于注入部门记忆与记忆更新建议卡） */
   departmentId?: number | null
+  /** 当前部门名称（用于 Draft 自动兜底补全，如 业务部） */
+  department?: string
+  /** 短期草稿态 TTL（默认 10 分钟） */
+  pendingDraftTtlMs?: number
   /** 是否注入部门记忆（默认 true） */
   useDeptMemory?: boolean
   onEvent?: (ev: ChatEvent) => void
@@ -101,6 +122,7 @@ export interface ChatSendResult {
   citations: any[]
   cards: any[]
   draft?: any | null
+  pending_draft?: PendingDraftState | null
   events: ChatEvent[]
 }
 
@@ -1328,6 +1350,61 @@ interface HeuristicRoute {
   args: Record<string, any>
 }
 
+const AGENT_TASK_RE =
+  /(帮我|请|麻烦)?\s*(安排|规划|制定|梳理|拆解|排期|起草|写一封|写一份|写个|撰写|润色|改写|翻译|头脑风暴|整理待办|做个计划|出个方案|写周报|写纪要|跟进计划|催款计划|拜访计划|沟通话术)/
+
+function detectAgentTaskIntent(text: string): boolean {
+  const t = (text ?? '').trim()
+  if (!t) return false
+  // 明确的查制度 / 查知识库事实问题仍然走 query -> search_kb
+  if (/知识库里|制度.*怎么规定|规定是什么/.test(t)) return false
+  return AGENT_TASK_RE.test(t)
+}
+
+function buildDraftReplyText(
+  label: string,
+  draft: any,
+  opts: { isUpdate?: boolean; updatedKeys?: string[] } = {},
+): string {
+  const missing: string[] = Array.isArray(draft?.missing_fields) ? draft.missing_fields : []
+  const assumptions: string[] = Array.isArray(draft?.assumptions) ? draft.assumptions : []
+  const warn = draft?.duplicate_warning ? `注意：${draft.duplicate_warning}。` : ''
+  const parts: string[] = []
+  if (opts.isUpdate) {
+    const updatedText =
+      opts.updatedKeys && opts.updatedKeys.length > 0
+        ? `（已更新：${opts.updatedKeys.map(fieldLabel).join('、')}）`
+        : ''
+    parts.push(`已更新${label}草稿 #${draft.id}${updatedText}：${draft.summary}。`)
+  } else {
+    parts.push(`已为您生成${label}草稿（草稿 #${draft.id}）：${draft.summary}。`)
+  }
+  if (warn) parts.push(warn)
+  if (assumptions.length > 0) parts.push(`默认补全：${assumptions.join('；')}。`)
+  if (missing.length > 0) {
+    parts.push(
+      `还差：${missing.map(fieldLabel).join('、')}。您可以直接回复补充，或在草稿卡片中补全后再确认入库。`,
+    )
+  } else {
+    parts.push('关键信息已齐全，您可以点击「确认入库」或直接回复「确认入库」。')
+  }
+  return parts.join('')
+}
+
+function resolveDepartmentName(db: Db, explicit: unknown, departmentId: number | null): string {
+  const direct = typeof explicit === 'string' ? explicit.trim() : ''
+  if (direct) return direct
+  if (!departmentId) return ''
+  try {
+    const row = db.prepare(`SELECT name FROM departments WHERE id = ?`).get(departmentId) as
+      | { name?: string }
+      | undefined
+    return String(row?.name ?? '').trim()
+  } catch {
+    return ''
+  }
+}
+
 function heuristicRoute(question: string): HeuristicRoute {
   const q = (question ?? '').trim()
   // 1) 逾期应收
@@ -1518,7 +1595,7 @@ export async function handleChatSend(input: ChatSendInput): Promise<ChatSendResu
   const today =
     typeof input.today === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(input.today.trim())
       ? input.today.trim()
-      : todayDateString()
+      : shanghaiTodayString()
 
   const rawMessage = typeof input.message === 'string' ? input.message.trim() : ''
   const file = input.file && Buffer.isBuffer(input.file.buffer) ? input.file : null
@@ -1529,9 +1606,17 @@ export async function handleChatSend(input: ChatSendInput): Promise<ChatSendResu
     typeof input.departmentId === 'number' && Number.isInteger(input.departmentId) && input.departmentId > 0
       ? input.departmentId
       : null
+  const departmentName = resolveDepartmentName(db, input.department, departmentId)
+  const pendingDraftTtlMs =
+    typeof input.pendingDraftTtlMs === 'number' &&
+    Number.isFinite(input.pendingDraftTtlMs) &&
+    input.pendingDraftTtlMs > 0
+      ? Math.floor(input.pendingDraftTtlMs)
+      : DEFAULT_PENDING_DRAFT_TTL_MS
   const useDeptMemory = input.useDeptMemory !== false
 
   const sessionId = ensureSession(db, user, input.sessionId ?? null, now)
+  const activePending = getPendingDraft(db, sessionId, now)
   const maxRounds =
     typeof input.maxHistoryRounds === 'number' && Number.isFinite(input.maxHistoryRounds)
       ? Math.max(1, Math.min(20, Math.floor(input.maxHistoryRounds)))
@@ -1554,6 +1639,7 @@ export async function handleChatSend(input: ChatSendInput): Promise<ChatSendResu
       cards?: any[]
       draft?: any | null
       draftId?: number | null
+      pending_draft?: PendingDraftState | null
     } = {},
   ): ChatSendResult => {
     const citations = payload.citations ?? []
@@ -1567,7 +1653,7 @@ export async function handleChatSend(input: ChatSendInput): Promise<ChatSendResu
       draftId: payload.draftId ?? null,
       now: Date.now(),
     })
-    emit('done', { messageId })
+    emit('done', { messageId, sessionId })
     return {
       sessionId,
       messageId,
@@ -1575,6 +1661,8 @@ export async function handleChatSend(input: ChatSendInput): Promise<ChatSendResu
       citations,
       cards,
       draft: payload.draft ?? null,
+      pending_draft:
+        payload.pending_draft !== undefined ? payload.pending_draft : getPendingDraft(db, sessionId),
       events,
     }
   }
@@ -1597,6 +1685,8 @@ export async function handleChatSend(input: ChatSendInput): Promise<ChatSendResu
     secretKey: input.secretKey ?? null,
     today,
     userName: user.username,
+    department: departmentName,
+    allowIncomplete: true,
   }
 
   // ---------- 部门记忆（仅在部门可访问且允许注入时读取；绝不写盘） ----------
@@ -1657,6 +1747,109 @@ export async function handleChatSend(input: ChatSendInput): Promise<ChatSendResu
     return '模型响应失败，请稍后重试。'
   }
 
+  // Muse 式工作助手（安排工作 / 拆解计划 / 起草文书；涉及台账数字时先查白名单工具取真实依据）
+  const runAgentAssistant = async (): Promise<{ reply: string; citations: any[]; cards: any[] }> => {
+    const citations: any[] = []
+    const cards: any[] = []
+    const needOverdue = /(催款|逾期|回款|应收|尾款)/.test(userContent) && hasFeature(user, 'can_view_finance')
+    const needExp = /(到期|续期|资质|证书|续签)/.test(userContent)
+    const needQuotes = /报价/.test(userContent) && /(跟进|安排|汇总|整理|计划)/.test(userContent)
+    if (needOverdue) {
+      const tr = await executeTool(db, user, 'list_overdue_receivables', { today }, {
+        fetchImpl: input.fetchImpl,
+        secretKey: input.secretKey ?? null,
+      })
+      if (tr.ok) {
+        for (const c of tr.citations ?? []) citations.push({ ...c, index: citations.length + 1 })
+        cards.push(...(tr.cards ?? []))
+      }
+    } else if (needExp) {
+      const tr = await executeTool(db, user, 'list_all_expirations', { today, withinDays: 60 }, {
+        fetchImpl: input.fetchImpl,
+        secretKey: input.secretKey ?? null,
+      })
+      if (tr.ok) {
+        for (const c of tr.citations ?? []) citations.push({ ...c, index: citations.length + 1 })
+        cards.push(...(tr.cards ?? []))
+      }
+    } else if (needQuotes) {
+      const tr = await executeTool(db, user, 'search_quotes', { limit: 15 }, {
+        fetchImpl: input.fetchImpl,
+        secretKey: input.secretKey ?? null,
+      })
+      if (tr.ok) {
+        for (const c of tr.citations ?? []) citations.push({ ...c, index: citations.length + 1 })
+        cards.push(...(tr.cards ?? []))
+      }
+    }
+
+    if (!llmReady) {
+      if (citations.length > 0) {
+        const lines = citations.slice(0, 8).map((c) => `- [${c.index}] ${clipText(String(c.content ?? c.title ?? ''), 180)}`)
+        const reply = `已为您整理相关台账依据：\n${lines.join('\n')}\n\n（当前未配置模型，配置后可自动生成完整的工作安排与沟通文案。）`
+        emit('meta', { sessionId, citations, cards })
+        emit('delta', { text: reply })
+        return { reply, citations, cards }
+      }
+      const reply = '当前未配置模型，暂时无法生成工作安排或文书草稿。请在设置中配置模型后重试。'
+      emit('meta', { sessionId, citations: [], cards: [] })
+      emit('delta', { text: reply })
+      return { reply, citations: [], cards: [] }
+    }
+
+    const messages = buildAgentAssistantMessages({
+      question: userContent,
+      history,
+      today,
+      memoryMd: deptMemory?.contentMd,
+      departmentName: deptMemory?.name || departmentName,
+      groundedCitations: citations,
+      pendingDraft: activePending
+        ? {
+            draft_type: activePending.draft_type,
+            status: activePending.status,
+            missing_fields: activePending.missing_fields,
+            summary: activePending.summary,
+          }
+        : null,
+    })
+    emitStatus('generating', '正在帮您梳理方案与行动清单...')
+    emit('meta', { sessionId, citations, cards })
+    let streamed = ''
+    try {
+      if (typeof llm.chatStream === 'function') {
+        const finalText = await llm.chatStream(
+          messages,
+          (delta) => {
+            if (typeof delta === 'string' && delta.length > 0) {
+              streamed += delta
+              emit('delta', { text: delta })
+            }
+          },
+          { temperature: 0.3 },
+        )
+        const returned = typeof finalText === 'string' ? finalText.trim() : ''
+        if (returned) {
+          if (!streamed.trim()) emit('delta', { text: returned })
+          return { reply: returned, citations, cards }
+        }
+      } else {
+        const text = await llm.chat(messages, { temperature: 0.3 })
+        const reply = typeof text === 'string' ? text.trim() : ''
+        if (reply) {
+          emit('delta', { text: reply })
+          return { reply, citations, cards }
+        }
+      }
+    } catch {
+      /* 降级返回已流式内容 */
+    }
+    if (streamed.trim()) return { reply: streamed.trim(), citations, cards }
+    const fallback = '模型响应失败，请稍后重试。'
+    emit('delta', { text: fallback })
+    return { reply: fallback, citations, cards }
+  }
+
   // ---------- 路由开始 ----------
   // 空消息且无文件
   if (!userContent) {
@@ -1695,11 +1888,34 @@ export async function handleChatSend(input: ChatSendInput): Promise<ChatSendResu
     if (ingestResult.draft) {
       const draft = ingestResult.draft
       const label = RECORD_LABEL[draft.record_type] ?? draft.record_type
-      const warn = draft.duplicate_warning ? `注意：${draft.duplicate_warning}。` : ''
-      const reply = `已识别为${label}草稿（草稿 #${draft.id}）：${draft.summary}。${warn}请在待确认草稿中核对后再确认入账。`
-      emit('draft', { draft, reply })
+      const pendingState = upsertPendingDraft(
+        db,
+        {
+          session_id: sessionId,
+          draft_id: String(draft.draft_id ?? draft.id),
+          db_draft_id: Number(draft.id) || null,
+          draft_type: String(draft.record_type),
+          status: draft.draft_status === 'draft_ready' ? 'draft_ready' : 'draft_needs_info',
+          summary: String(draft.summary ?? ''),
+          fields: draft.fields ?? {},
+          missing_fields: Array.isArray(draft.missing_fields) ? draft.missing_fields : [],
+          assumptions: Array.isArray(draft.assumptions) ? draft.assumptions : [],
+          raw_inputs: [userContent],
+          department: departmentName,
+          ttlMs: pendingDraftTtlMs,
+        },
+        now,
+      )
+      const reply = buildDraftReplyText(label, draft)
+      emit('draft', { draft, pending_draft: pendingState, reply })
       emit('delta', { text: reply })
-      return finish(reply, { citations: [], cards: [], draft, draftId: draft.id })
+      return finish(reply, {
+        citations: [],
+        cards: [],
+        draft,
+        draftId: draft.id,
+        pending_draft: pendingState,
+      })
     }
 
     const reason = ingestResult.reason || ingestResult.error || '未能从文件中识别出可入账的台账信息'
@@ -1732,12 +1948,104 @@ export async function handleChatSend(input: ChatSendInput): Promise<ChatSendResu
     return finish(reply, { citations: [], cards: [memoryCard] })
   }
 
-  // 通用办公模式：跳过知识库检索与拒答闸门，直接调用模型
+  // ---------- 活跃 Pending Draft 控制指令（确认入库 / 取消草稿） ----------
+  if (activePending) {
+    const ctrl = detectDraftControlAction(userContent)
+    if (ctrl === 'cancel') {
+      clearPendingDraft(db, sessionId)
+      if (activePending.db_draft_id) {
+        try {
+          discardDraft(db, activePending.db_draft_id, user.username)
+        } catch {
+          /* 草稿可能已在弹窗中处理 */
+        }
+      }
+      const reply = `已取消当前${RECORD_LABEL[activePending.draft_type] ?? activePending.draft_type}草稿，未写入正式台账。`
+      emit('meta', { sessionId, citations: [], cards: [] })
+      emit('delta', { text: reply })
+      return finish(reply, { citations: [], cards: [], pending_draft: null })
+    }
+    if (ctrl === 'confirm') {
+      const commitCheck = validateCommit(activePending.draft_type, activePending.fields)
+      if (!commitCheck.ok) {
+        const reply = `还无法确认入库：${commitCheck.errors.join('；')}。请先补充缺失信息后再确认。`
+        emit('meta', { sessionId, citations: [], cards: [] })
+        emit('delta', { text: reply })
+        return finish(reply, { citations: [], cards: [], pending_draft: activePending })
+      }
+      if (!hasFeature(user, 'can_edit_ledger')) {
+        const reply = PERMISSION_DENIED_ERROR
+        emit('meta', { sessionId, citations: [], cards: [] })
+        emit('delta', { text: reply })
+        return finish(reply, { citations: [], cards: [], pending_draft: activePending })
+      }
+      if (activePending.db_draft_id) {
+        try {
+          const res = confirmDraft(db, activePending.db_draft_id, {
+            username: user.username,
+            fields: commitCheck.fields,
+          })
+          clearPendingDraft(db, sessionId)
+          const label = RECORD_LABEL[res.record_type] ?? res.record_type
+          const reply = `已确认入库：${label}记录 #${res.record_id} 已保存至正式台账。`
+          emit('meta', { sessionId, citations: [], cards: [] })
+          emit('delta', { text: reply })
+          return finish(reply, { citations: [], cards: [], pending_draft: null })
+        } catch (err: any) {
+          const reply = `确认入库未通过：${String(err?.message ?? err)}。草稿已保留，请修正后重试。`
+          emit('meta', { sessionId, citations: [], cards: [] })
+          emit('delta', { text: reply })
+          return finish(reply, { citations: [], cards: [], pending_draft: activePending })
+        }
+      }
+    }
+  }
+
+  // 通用办公模式：若用户正在续填草稿则优先续填，否则直接调用通用助手
   if (chatMode === 'general_office') {
+    if (activePending && looksLikeDraftSupplement(userContent, activePending)) {
+      const updated = await applyDraftSupplement(
+        db,
+        { pending: activePending, newMessage: userContent, department: departmentName },
+        ingestOpts,
+      )
+      const nextPending = upsertPendingDraft(
+        db,
+        {
+          session_id: sessionId,
+          draft_id: activePending.draft_id,
+          db_draft_id: activePending.db_draft_id,
+          draft_type: activePending.draft_type,
+          status: updated.status,
+          summary: updated.summary,
+          fields: updated.fields,
+          missing_fields: updated.missing_fields,
+          assumptions: updated.assumptions,
+          raw_inputs: updated.raw_inputs,
+          department: updated.department,
+          ttlMs: pendingDraftTtlMs,
+        },
+        now,
+      )
+      const label = RECORD_LABEL[activePending.draft_type] ?? activePending.draft_type
+      const reply = buildDraftReplyText(label, updated.draft, {
+        isUpdate: true,
+        updatedKeys: updated.updated_keys,
+      })
+      emit('draft', { draft: updated.draft, pending_draft: nextPending, reply })
+      emit('delta', { text: reply })
+      return finish(reply, {
+        citations: [],
+        cards: [],
+        draft: updated.draft,
+        draftId: activePending.db_draft_id,
+        pending_draft: nextPending,
+      })
+    }
     const reply = await runGeneralOffice()
     return finish(reply, { citations: [], cards: [] })
   }
-  let intent: 'query' | 'ingest' | 'smalltalk' | 'reject' = 'query'
+  let intent: 'query' | 'ingest' | 'draft_update' | 'agent_task' | 'smalltalk' | 'reject' = 'query'
   let routerTool: string | undefined
   let routerArgs: Record<string, any> = {}
   let routerReply = ''
@@ -1745,14 +2053,33 @@ export async function handleChatSend(input: ChatSendInput): Promise<ChatSendResu
 
   if (llmReady) {
     try {
-      const messages = buildRouterMessages({ question: userContent, history, today })
+      const messages = buildRouterMessages({
+        question: userContent,
+        history,
+        today,
+        pendingDraft: activePending
+          ? {
+              draft_type: activePending.draft_type,
+              status: activePending.status,
+              missing_fields: activePending.missing_fields,
+              summary: activePending.summary,
+            }
+          : null,
+      })
       // 路由决策步限制输出长度，适配慢响应网关（约 2s 延迟）并加速返回
       const raw = await llm.chat(messages, { temperature: 0, maxTokens: 256 })
       const parsed: any = parseJsonLoose(raw)
       if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
         routerUsed = true
         const it = String(parsed.intent ?? '').trim().toLowerCase()
-        if (it === 'ingest' || it === 'query' || it === 'smalltalk' || it === 'reject') {
+        if (
+          it === 'ingest' ||
+          it === 'draft_update' ||
+          it === 'agent_task' ||
+          it === 'query' ||
+          it === 'smalltalk' ||
+          it === 'reject'
+        ) {
           intent = it
         }
         if (typeof parsed.tool === 'string') routerTool = parsed.tool.trim()
@@ -1767,17 +2094,32 @@ export async function handleChatSend(input: ChatSendInput): Promise<ChatSendResu
   }
 
   if (!routerUsed) {
-    if (detectIngestIntent(userContent)) {
+    if (activePending && looksLikeDraftSupplement(userContent, activePending)) {
+      intent = 'draft_update'
+    } else if (detectIngestIntent(userContent)) {
       intent = 'ingest'
+    } else if (detectAgentTaskIntent(userContent)) {
+      intent = 'agent_task'
     } else {
       intent = 'query'
       const route = heuristicRoute(userContent)
       routerTool = route.tool
       routerArgs = route.args
     }
-  } else if (intent !== 'ingest' && detectIngestIntent(userContent)) {
-    // 文本明显录入意图时，即使路由未标 ingest 也走录入
-    intent = 'ingest'
+  } else {
+    if (activePending && intent !== 'draft_update' && intent !== 'ingest' && looksLikeDraftSupplement(userContent, activePending)) {
+      intent = 'draft_update'
+    } else if (intent !== 'ingest' && intent !== 'draft_update' && detectIngestIntent(userContent)) {
+      // 文本明显录入意图时，即使路由未标 ingest 也走录入
+      intent = 'ingest'
+    } else if (intent === 'reject' && !containsSql(userContent) && detectAgentTaskIntent(userContent)) {
+      // 安排工作/写作等通用任务不拒答，转为工作助手
+      intent = 'agent_task'
+    }
+  }
+
+  if (intent === 'draft_update' && !activePending) {
+    intent = detectIngestIntent(userContent) ? 'ingest' : 'agent_task'
   }
 
   if (intent === 'query') {
@@ -1790,7 +2132,48 @@ export async function handleChatSend(input: ChatSendInput): Promise<ChatSendResu
     }
   }
 
-  // ---------- 录入意图 ----------
+  // ---------- 多轮草稿续填意图 ----------
+  if (intent === 'draft_update' && activePending) {
+    const updated = await applyDraftSupplement(
+      db,
+      { pending: activePending, newMessage: userContent, department: departmentName },
+      ingestOpts,
+    )
+    const nextPending = upsertPendingDraft(
+      db,
+      {
+        session_id: sessionId,
+        draft_id: activePending.draft_id,
+        db_draft_id: activePending.db_draft_id,
+        draft_type: activePending.draft_type,
+        status: updated.status,
+        summary: updated.summary,
+        fields: updated.fields,
+        missing_fields: updated.missing_fields,
+        assumptions: updated.assumptions,
+        raw_inputs: updated.raw_inputs,
+        department: updated.department,
+        ttlMs: pendingDraftTtlMs,
+      },
+      now,
+    )
+    const label = RECORD_LABEL[activePending.draft_type] ?? activePending.draft_type
+    const reply = buildDraftReplyText(label, updated.draft, {
+      isUpdate: true,
+      updatedKeys: updated.updated_keys,
+    })
+    emit('draft', { draft: updated.draft, pending_draft: nextPending, reply })
+    emit('delta', { text: reply })
+    return finish(reply, {
+      citations: [],
+      cards: [],
+      draft: updated.draft,
+      draftId: activePending.db_draft_id,
+      pending_draft: nextPending,
+    })
+  }
+
+  // ---------- 录入意图（Draft 宽进，绝不因缺单字段阻塞） ----------
   if (intent === 'ingest') {
     const extracted = await extractLedgerFromText(
       db,
@@ -1801,6 +2184,8 @@ export async function handleChatSend(input: ChatSendInput): Promise<ChatSendResu
         source_ref: `chat:${sessionId}`,
         created_by: user.username,
         hints: [],
+        department: departmentName,
+        allowIncomplete: true,
       },
       ingestOpts,
     )
@@ -1808,24 +2193,53 @@ export async function handleChatSend(input: ChatSendInput): Promise<ChatSendResu
     if (extracted.draft) {
       const draft = extracted.draft
       const label = RECORD_LABEL[draft.record_type] ?? draft.record_type
-      const warn = draft.duplicate_warning ? `注意：${draft.duplicate_warning}。` : ''
-      const reply = `已为您生成${label}草稿（草稿 #${draft.id}）：${draft.summary}。${warn}请到待确认草稿中核对后再确认入账。`
-      emit('draft', { draft, reply })
+      const pendingState = upsertPendingDraft(
+        db,
+        {
+          session_id: sessionId,
+          draft_id: String(draft.draft_id ?? draft.id),
+          db_draft_id: Number(draft.id) || null,
+          draft_type: String(draft.record_type),
+          status: draft.draft_status === 'draft_ready' ? 'draft_ready' : 'draft_needs_info',
+          summary: String(draft.summary ?? ''),
+          fields: draft.fields ?? {},
+          missing_fields: Array.isArray(draft.missing_fields) ? draft.missing_fields : [],
+          assumptions: Array.isArray(draft.assumptions) ? draft.assumptions : [],
+          raw_inputs: [userContent],
+          department: departmentName,
+          ttlMs: pendingDraftTtlMs,
+        },
+        now,
+      )
+      const reply = buildDraftReplyText(label, draft)
+      emit('draft', { draft, pending_draft: pendingState, reply })
       emit('delta', { text: reply })
-      return finish(reply, { citations: [], cards: [], draft, draftId: draft.id })
+      return finish(reply, {
+        citations: [],
+        cards: [],
+        draft,
+        draftId: draft.id,
+        pending_draft: pendingState,
+      })
     }
 
     const reason = extracted.reason || extracted.error || '未能识别出可入账的台账信息'
-    const reply = `未能生成草稿：${reason}。您可以补充客户、金额、日期等关键信息后重试。`
+    const reply = `暂时未能识别出明确的单据类型（${reason}）。您可以直接说明是报价、合同、发票还是收款，或告诉我客户和金额，我先帮您起草草稿。`
     emit('delta', { text: reply })
     return finish(reply, { citations: [], cards: [], draft: null })
   }
 
-  // ---------- 闲聊 / 拒绝 ----------
+  // ---------- 通用工作助手意图（Muse 式助理：安排工作 / 写邮件 / 拆解计划） ----------
+  if (intent === 'agent_task') {
+    const out = await runAgentAssistant()
+    return finish(out.reply, { citations: out.citations, cards: out.cards })
+  }
+
+  // ---------- 闲聊 / 安全拒绝 ----------
   if (intent === 'smalltalk' || intent === 'reject') {
     const fallbackReply =
       intent === 'smalltalk'
-        ? '您好，我可以帮您查询合同台账、财务汇总、报价、到期信息以及企业知识库文档。'
+        ? '您好，我是 TeamVault 助手。我可以帮您查合同发票和财务数据、录入并续填业务草稿，也可以帮您安排工作、起草邮件和方案。'
         : '仅支持台账与知识库查询相关问题。'
     const reply = routerReply || fallbackReply
     emit('meta', { sessionId, citations: [], cards: [] })

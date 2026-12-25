@@ -28,13 +28,13 @@ function resolveToday(today?: string): string {
 export const EXTRACTION_SYSTEM = `你是企业台账信息抽取助手。严格按以下规则执行：
 1. 只输出一个 JSON 对象，禁止输出 Markdown 代码块、解释或任何其他文字。
 2. JSON 结构固定为：{"record_type":"contract|invoice|payment|quote|expiration|none","confidence":0到1之间的小数,"summary":"一句话中文摘要","fields":{...},"note":"可选说明"}
-3. 金额、日期、编号、公司/人名必须逐字来自原文，禁止心算、换算、四舍五入、推断或编造；原文未出现的字段不要填写或留空字符串。
-4. 原文资料不足以判断为合同、发票、收款、报价、到期中的任一种时，record_type 必须为 "none"，fields 为 {}。
-5. fields 字段要求（金额只输出纯数字，不带货币符号与千分位；日期为 YYYY-MM-DD）：
+3. 金额、日期、编号、公司/人名必须逐字来自原文，禁止心算、换算、四舍五入、推断或编造；原文未出现的字段设为 null，不要因为个别字段缺失就丢弃整条记录或改写为 "none"。
+4. 只有原文完全不是合同、发票、收款、报价、到期中的任一种（如纯闲聊）时，record_type 才为 "none"，fields 为 {}。
+5. fields 字段要求（金额只输出纯数字，不带货币符号与千分位；日期为 YYYY-MM-DD；缺失项填 null）：
    - contract（合同）: contract_no? / customer_name（客户名称） / project_name（项目名称） / signing_entity?（签约主体） / total_amount（合同总额） / sign_date? / note?
    - invoice（发票）: invoice_no（发票号） / buyer_name（购买方名称） / amount（开票金额） / issue_date（开票日期） / issuer_entity?（开票主体） / contract_no? / note?
    - payment（收款/付款）: payer_name（付款方名称） / amount（金额） / pay_date（收款日期） / receiver_entity?（收款主体） / contract_no? / note?
-   - quote（报价）: customer_name（客户名称） / project_or_product（项目或产品） / amount（报价金额） / quoted_date（报价日期） / tax_note? / owner_name? / note?
+   - quote（报价）: customer_name（客户名称） / project_or_product（项目或产品） / amount（报价金额） / quoted_date（报价日期，原文未写时填 null，系统会自动默认今日） / tax_note? / owner_name? / note?
    - expiration（到期）: target_name（到期对象） / category?（如人员证书/资质/合同） / expire_date（到期日期） / remind_days? / owner_name? / note?
 6. summary 用简洁中文概括这条记录（含关键对象与金额/日期原文），confidence 反映抽取可信度（0-1）。`
 
@@ -64,6 +64,37 @@ export function buildExtractionMessages(input: ExtractionPromptInput): PromptMes
   ]
 }
 
+export interface DraftUpdatePromptInput {
+  draftType: string
+  currentFields: Record<string, any>
+  missingFields: string[]
+  rawInputs: string[]
+  newMessage: string
+  today?: string
+  department?: string
+}
+
+export function buildDraftUpdateMessages(input: DraftUpdatePromptInput): PromptMessage[] {
+  const today = resolveToday(input.today)
+  const lines = [
+    `TODAY=${today}`,
+    `草稿类型=${input.draftType}`,
+    ...(input.department ? [`默认部门=${input.department}`] : []),
+    `当前已提取字段=${JSON.stringify(input.currentFields ?? {})}`,
+    `当前缺失必填项=${JSON.stringify(input.missingFields ?? [])}`,
+    `历史原始输入=${JSON.stringify(input.rawInputs ?? [])}`,
+    `本轮用户补充=${String(input.newMessage ?? '').trim()}`,
+    '请只输出一个 JSON 对象：{"fields":{...}}，仅包含本轮新增或明确修改的字段（金额用纯数字，日期 YYYY-MM-DD；不要编造用户没说的值）。',
+  ]
+  return [
+    {
+      role: 'system',
+      content: '你是企业台账草稿续填助手。只输出一个 JSON 对象 {"fields":{...}}，严禁编造数字或日期。',
+    },
+    { role: 'user', content: lines.join('\n') },
+  ]
+}
+
 // ==================== 2) 视觉 OCR ====================
 
 export function buildVisionPrompt(): string {
@@ -76,14 +107,16 @@ export function buildVisionPrompt(): string {
 
 // ==================== 3) 多轮工具路由 ====================
 
-export const ROUTER_SYSTEM = `你是企业知识库与业务台账助手的路由器。只输出一个 JSON 对象，禁止输出 Markdown 代码块、解释或任何其他文字。
-JSON 结构固定为：{"intent":"query|ingest|smalltalk|reject","tool":"白名单工具名(可选)","args":{...},"reply":"可选简短中文回复"}
+export const ROUTER_SYSTEM = `你是企业智能工作台助手的路由器（类似 Muse 的多能力助理，以企业知识库与台账为底座）。只输出一个 JSON 对象，禁止输出 Markdown 代码块、解释或任何其他文字。
+JSON 结构固定为：{"intent":"query|ingest|draft_update|agent_task|smalltalk|reject","tool":"白名单工具名(可选)","args":{...},"reply":"可选简短中文回复"}
 
 意图判定：
-- 用户想查询合同、发票、收款、报价、到期、财务汇总、知识库文档 → intent 为 "query" 并选择下面白名单中的一个 tool。
-- 用户想录入/登记/记录一条新合同、发票、收款、报价或到期信息 → intent 为 "ingest"，不要选 tool。
+- 用户想查询严谨的合同、发票、收款、报价、到期、财务汇总、银行流水、资质、人员或内部知识库制度 → intent 为 "query" 并选择下面白名单中的一个 tool。
+- 用户想录入/登记/记录一条新合同、发票、收款、报价或到期信息（即使信息不全） → intent 为 "ingest"，不要选 tool。
+- 若上下文存在待补充草稿且用户本轮在补充/修改字段（如客户名、金额、日期、备注、税率等） → intent 为 "draft_update"，不要选 tool。
+- 用户想安排工作、拆解任务、制定计划/排期、起草邮件/通知/方案/纪要、润色、翻译、整理待办或头脑风暴 → intent 为 "agent_task"，不要选 tool（需要内部数据支撑时系统会自动补全上下文）。
 - 问候、寒暄 → intent 为 "smalltalk"，在 reply 给出简短友好回复。
-- 与台账、知识库无关的请求 → intent 为 "reject"，在 reply 说明仅支持台账与知识库查询。
+- 仅在涉及 SQL 注入、越权探测或危险操作时才用 "reject"，普通工作事务一律走 "agent_task"。
 
 白名单工具（只能从中选择一个，严禁输出 SQL、代码或数据库语句，严禁编造金额）：
 1. search_contracts：查询合同台账进度。args: {"search"?:合同号/客户/项目关键词,"customer"?:客户名,"signingEntity"?:签约主体,"onlyOverdueMilestones"?:true,"onlyInvoicedUnpaid"?:true,"limit"?:数字}
@@ -106,6 +139,7 @@ export interface RouterPromptInput {
   question: string
   history?: RouterHistoryItem[]
   today?: string
+  pendingDraft?: { draft_type: string; status: string; missing_fields: string[]; summary: string } | null
 }
 
 const MAX_HISTORY_MESSAGES = 12
@@ -128,14 +162,17 @@ export function buildRouterMessages(input: RouterPromptInput): PromptMessage[] {
   const recent = normalized.slice(-MAX_HISTORY_MESSAGES)
   for (const m of recent) messages.push(m)
 
+  const extra = input.pendingDraft
+    ? `\n当前会话存在活跃草稿：type=${input.pendingDraft.draft_type}，status=${input.pendingDraft.status}，missing_fields=${JSON.stringify(input.pendingDraft.missing_fields)}，summary=${input.pendingDraft.summary}`
+    : ''
   messages.push({
     role: 'user',
-    content: `TODAY=${today}\n当前用户问题：${String(input.question ?? '').trim()}`,
+    content: `TODAY=${today}${extra}\n当前用户问题：${String(input.question ?? '').trim()}`,
   })
   return messages
 }
 
-// ==================== 4) 通用办公模式（不检索知识库，不做拒答拦截） ====================
+// ==================== 4) 通用办公 / Muse 式工作助手模式 ====================
 
 export const MEMORY_MAX_CHARS = 3000
 
@@ -181,6 +218,68 @@ export function buildGeneralOfficeMessages(input: GeneralOfficePromptInput): Pro
   messages.push({
     role: 'user',
     content: `TODAY=${today}\n当前用户问题：${String(input.question ?? '').trim()}`,
+  })
+  return messages
+}
+
+export const AGENT_ASSISTANT_SYSTEM = `你是 TeamVault 的智能工作助理（类似 Muse：能干、清晰、主动推进事情），以企业本地台账和知识库为底座。
+工作原则：
+1. 安排工作、拆解任务、制定排期、写邮件/通知/方案/纪要时，直接给出可直接使用的成品、清单与下一步行动建议。
+2. 严谨数字底线：凡涉及合同金额、发票、回款、逾期、日期、编号，只能逐字引用下方提供的「已授权参考资料」并标注 [n]；没有提供的数字一律用【待补充】占位，绝不编造或心算。
+3. 语气简洁、务实、有条理，默认中文；若存在「部门记忆」，在不违背本轮要求的前提下自然遵守。
+4. 若存在未确认的草稿上下文，可提醒用户还需要补哪些关键项或确认入库。`
+
+export interface AgentAssistantPromptInput {
+  question: string
+  history?: RouterHistoryItem[]
+  today?: string
+  memoryMd?: string
+  departmentName?: string
+  groundedCitations?: Array<{ index?: number; title?: string; content?: string }>
+  pendingDraft?: { draft_type: string; status: string; missing_fields: string[]; summary: string } | null
+}
+
+export function buildAgentAssistantMessages(input: AgentAssistantPromptInput): PromptMessage[] {
+  const today = resolveToday(input.today)
+  const memoryRaw = String(input.memoryMd ?? '').trim()
+  const memory = memoryRaw.slice(0, MEMORY_MAX_CHARS)
+  const systemParts = [AGENT_ASSISTANT_SYSTEM]
+  if (memory) {
+    const deptLabel = String(input.departmentName ?? '').trim() || '当前部门'
+    systemParts.push(
+      `以下为${deptLabel}的部门记忆（MEMORY.md，已截断至 ${MEMORY_MAX_CHARS} 字以内）：\n--- 部门记忆开始 ---\n${memory}\n--- 部门记忆结束 ---`,
+    )
+  }
+  const citations = Array.isArray(input.groundedCitations) ? input.groundedCitations : []
+  if (citations.length > 0) {
+    const refLines = citations.map(
+      (c, i) => `[${c.index ?? i + 1}] ${String(c.title ?? '').trim()}：${String(c.content ?? '').trim()}`,
+    )
+    systemParts.push(
+      `已授权参考资料（引用数字时请逐字照搬并标注 [n]）：\n--- 参考资料开始 ---\n${refLines.join('\n')}\n--- 参考资料结束 ---`,
+    )
+  }
+  if (input.pendingDraft) {
+    systemParts.push(
+      `当前会话待确认草稿：type=${input.pendingDraft.draft_type}，status=${input.pendingDraft.status}，missing_fields=${JSON.stringify(input.pendingDraft.missing_fields)}，summary=${input.pendingDraft.summary}`,
+    )
+  }
+  const messages: PromptMessage[] = [{ role: 'system', content: systemParts.join('\n\n') }]
+  const history = Array.isArray(input.history) ? input.history : []
+  const normalized: PromptMessage[] = []
+  for (const item of history) {
+    if (!item || typeof item !== 'object') continue
+    const roleRaw = String(item.role ?? '').trim().toLowerCase()
+    const role = roleRaw === 'assistant' ? 'assistant' : roleRaw === 'user' ? 'user' : ''
+    if (!role) continue
+    const content = String(item.content ?? item.text ?? '').trim()
+    if (!content) continue
+    normalized.push({ role, content })
+  }
+  for (const m of normalized.slice(-MAX_HISTORY_MESSAGES)) messages.push(m)
+  messages.push({
+    role: 'user',
+    content: `TODAY=${today}\n当前用户请求：${String(input.question ?? '').trim()}`,
   })
   return messages
 }

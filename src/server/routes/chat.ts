@@ -1,4 +1,5 @@
 import { handleChatSend, type ChatMode } from '../../ai/chat-router.js'
+import { getPendingDraft } from '../../ai/pending-draft-state.js'
 import type { SessionUserRow } from '../../auth/session.js'
 import type { ChatMessageRow, ChatSessionRow } from '../../ledger/types.js'
 import type { ApiContext, AppContext, Router } from '../http.js'
@@ -37,6 +38,7 @@ interface SendInput {
   file?: { buffer: Buffer; filename: string; mimeType: string } | null
   chatMode: ChatMode
   departmentId: number | null
+  department: string
   useDeptMemory: boolean
 }
 
@@ -86,8 +88,9 @@ async function parseSendInput(ctx: ApiContext): Promise<SendInput> {
     if (!message && !file) throw ctx.fail(400, '请输入消息内容或上传文件')
     const chatMode = parseChatMode(ctx, fields.chatMode ?? fields.chat_mode)
     const departmentId = parseDepartmentId(ctx, fields.departmentId ?? fields.department_id)
+    const department = String(fields.department ?? '').trim()
     const useDeptMemory = parseUseDeptMemory(fields.useDeptMemory ?? fields.use_dept_memory)
-    return { sessionId, message: message || '请识别并解析该文件内容', file, chatMode, departmentId, useDeptMemory }
+    return { sessionId, message: message || '请识别并解析该文件内容', file, chatMode, departmentId, department, useDeptMemory }
   }
 
   const body = await ctx.readJson()
@@ -102,8 +105,9 @@ async function parseSendInput(ctx: ApiContext): Promise<SendInput> {
   if (!message) throw ctx.fail(400, '请输入消息内容')
   const chatMode = parseChatMode(ctx, body?.chatMode ?? body?.chat_mode)
   const departmentId = parseDepartmentId(ctx, body?.departmentId ?? body?.department_id)
+  const department = String(body?.department ?? '').trim()
   const useDeptMemory = parseUseDeptMemory(body?.useDeptMemory ?? body?.use_dept_memory)
-  return { sessionId, message, file: null, chatMode, departmentId, useDeptMemory }
+  return { sessionId, message, file: null, chatMode, departmentId, department, useDeptMemory }
 }
 
 function writeSseEvent(ctx: ApiContext, event: string, data: unknown): boolean {
@@ -175,6 +179,14 @@ export function registerChatRoutes(router: Router, _appCtx: AppContext): void {
     ctx.ok(messages)
   })
 
+  // ---------- 会话当前短期草稿态（TTL 10 分钟） ----------
+  router.add('GET', '/api/chat/sessions/:id/pending-draft', async (ctx) => {
+    const user = ctx.requireUser()
+    const sessionId = parseIdParam(ctx)
+    loadOwnedSession(ctx, user, sessionId)
+    ctx.ok(getPendingDraft(ctx.db, sessionId, ctx.nowMs()))
+  })
+
   // ---------- 发送消息（支持 JSON 与 multipart，支持 SSE） ----------
   router.add('POST', '/api/chat/send', async (ctx) => {
     const user = ctx.requireUser()
@@ -204,6 +216,7 @@ export function registerChatRoutes(router: Router, _appCtx: AppContext): void {
       mimeType: input.file?.mimeType,
       chatMode: input.chatMode,
       departmentId: input.departmentId,
+      department: input.department,
       useDeptMemory: input.useDeptMemory,
     }
 

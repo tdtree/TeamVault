@@ -21,7 +21,7 @@ function can(k){return TV.can?TV.can(k):false}
 var hmState={sessionId:null,sessions:[],mode:'auto',chatMode:'strict_kb',deptId:null,useMemory:true,files:[],sending:false};
 var hmContractsCache=null;
 var HM_MODES=[
-  {key:'strict_kb',label:'严审查库查账',icon:'shield',hint:'一句话记账、上传票据照片、查合同尾款或内部资料；识别结果都会先给出确认卡片，核对后才写入正式台账。'},
+  {key:'strict_kb',label:'查账查库 · 智能助理',icon:'shield',hint:'查合同发票与内部资料严谨核对数字；录入单据自动生成可续填草稿；也能帮您安排工作、起草邮件与方案。'},
   {key:'general_office',label:'常规办公助手',icon:'sparkles',hint:'通用办公问答与写作，不检索内部资料，也不会写入台账。'}
 ];
 var HM_MODE_HINT={auto:'直接说事或粘贴票据信息，也可以直接提问',entry:'用一句话记录一笔台账，例如：记一笔 给上海云帆贸易开票 3500 元 今天',query:'直接提问，例如：哪些合同还有尾款没收？'};
@@ -124,8 +124,10 @@ function hmRenderAttach(){
   }).join('');
 }
 function hmChatPayload(file,text){
+  var dept=hmDeptById();
   var out={sessionId:hmState.sessionId,message:text,file:file||null,chatMode:hmState.chatMode};
   out.departmentId=hmState.deptId?Number(hmState.deptId):null;
+  out.department=dept?String(dept.name||dept.code||''):'';
   out.useDeptMemory=Boolean(hmState.deptId&&hmState.useMemory);
   return out;
 }

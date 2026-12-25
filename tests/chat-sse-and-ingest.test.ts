@@ -866,21 +866,36 @@ describe('Phase 3 · 全类型草稿提取与三层防重', () => {
     expect(noneRes.record_type).toBe('none')
     expect(countRows(w.db, 'pending_drafts')).toBe(5)
 
-    // 字段校验失败的提取也应静默跳过不入库
+    // Draft 宽进：chat 来源缺字段时不再阻塞打回，而是写入 null + missing_fields 并返回 draft_needs_info
     w.llmState.extractHandler = () => ({
       record_type: 'contract',
       confidence: 0.5,
       summary: '缺字段合同',
       fields: { customer_name: '某客户' },
     })
-    const badRes = await extractLedgerFromText(
+    const incompleteChat = await extractLedgerFromText(
       w.db,
       { text: '缺字段', source_origin: 'chat', created_by: 'admin' },
       { llm: w.llm },
     )
-    expect(badRes.draft).toBeNull()
-    expect(badRes.skipped).toBe(true)
-    expect(countRows(w.db, 'pending_drafts')).toBe(5)
+    expect(incompleteChat.skipped).toBe(false)
+    expect(incompleteChat.draft).not.toBeNull()
+    expect(incompleteChat.status).toBe('draft_needs_info')
+    expect(incompleteChat.missing_fields).toEqual(['project_name', 'total_amount'])
+    expect(incompleteChat.draft.fields.project_name).toBeNull()
+    expect(incompleteChat.draft.fields.total_amount).toBeNull()
+    expect(countRows(w.db, 'pending_drafts')).toBe(6)
+    expect(countRows(w.db, 'contracts')).toBe(0)
+
+    // nas_auto 后台扫描仍保留严格过滤，缺字段文件静默跳过避免刷屏草稿箱
+    const nasSkipIncomplete = await extractLedgerFromText(
+      w.db,
+      { text: 'NAS 缺字段扫描', source_origin: 'nas_auto', created_by: 'nas_scanner' },
+      { llm: w.llm },
+    )
+    expect(nasSkipIncomplete.draft).toBeNull()
+    expect(nasSkipIncomplete.skipped).toBe(true)
+    expect(countRows(w.db, 'pending_drafts')).toBe(6)
   })
 
   it('发票与收款草稿经 matcher 生成合同候选并自动预选合同', async () => {

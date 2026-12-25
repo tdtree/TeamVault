@@ -3,6 +3,9 @@ import type { Db } from './db.js'
 import { getManualPublicSpace, writeAuditLog } from './db.js'
 import { assertCanConfirm, computeBusinessFp, detectDuplicate, type DupResult } from './dedup.js'
 import { learnAlias } from './matcher.js'
+import { validateCommit } from '../ai/draft-validator.js'
+
+export { validateCommit }
 import type {
   DraftRecordType,
   DraftRow,
@@ -565,6 +568,10 @@ export function confirmDraft(
     const draft = parseDraftRow(raw)
     const merged: Record<string, any> = { ...(draft.fields as Record<string, any>), ...(opts.fields ?? {}) }
 
+    // 确认入库阶段强制执行 validateCommit 强校验（严出底线）
+    const commitCheck = validateCommit(draft.record_type, merged)
+    if (!commitCheck.ok) throw new Error(commitCheck.errors.join('；'))
+
     // 确认前重查唯一票号，命中正式表则禁止覆盖
     const check = assertCanConfirm(db, { record_type: draft.record_type, fields: merged })
     if (!check.ok) throw new Error(check.error)
@@ -646,6 +653,32 @@ export function confirmDraft(
   const draft = getDraft(db, draftId)
   if (!draft) throw new Error(`草稿 #${draftId} 确认后读取失败`)
   return { ok: true, draft, record_id: result.record_id, record_type: result.record_type }
+}
+
+// ==================== 更新待确认草稿内容（多轮补充） ====================
+
+export function updateDraftContent(
+  db: Db,
+  draftId: number,
+  patch: { fields: Record<string, any>; summary?: string; confidence?: number },
+): DraftRow | null {
+  const raw = getDraftRaw(db, draftId)
+  if (!raw || raw.status !== 'pending') return null
+  const fields =
+    patch.fields && typeof patch.fields === 'object' && !Array.isArray(patch.fields) ? patch.fields : {}
+  const summary = typeof patch.summary === 'string' && patch.summary.trim() ? patch.summary.trim() : raw.summary
+  const confidence =
+    typeof patch.confidence === 'number' && Number.isFinite(patch.confidence) ? patch.confidence : raw.confidence
+  const businessFp =
+    raw.record_type === 'payment' || raw.record_type === 'quote'
+      ? computeBusinessFp(raw.record_type, fields)
+      : raw.business_fp
+  db.prepare(
+    `UPDATE pending_drafts
+     SET fields_json = ?, summary = ?, confidence = ?, business_fp = ?
+     WHERE id = ? AND status = 'pending'`,
+  ).run(JSON.stringify(fields), summary, confidence, businessFp, draftId)
+  return getDraft(db, draftId)
 }
 
 // ==================== 丢弃草稿 ====================

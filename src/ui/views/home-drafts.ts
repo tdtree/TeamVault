@@ -49,19 +49,29 @@ function hmContractOptions(selectedId,candidates,contracts){
 
 function hmDraftCardHtml(d,opts){
   opts=opts||{};
-  var id=d.draft_id||d.id;
-  var type=d.record_type||'contract';
+  var id=d.id||d.draft_id;
+  var type=d.record_type||d.draft_type||'contract';
   var fields=d.fields||{};
   var status=d.status||'pending';
+  var missing=Array.isArray(d.missing_fields)?d.missing_fields:[];
+  var missingMap={};for(var mi=0;mi<missing.length;mi++)missingMap[missing[mi]]=1;
+  var assumptions=Array.isArray(d.assumptions)?d.assumptions:[];
+  var ds=d.draft_status||(missing.length?'draft_needs_info':'draft_ready');
   var html='<div class="tv-card tv-draft" data-draft-id="'+esc(id)+'">';
-  html+='<div class="tv-row"><span class="tv-badge blue">'+esc(DRAFT_TYPE_LABEL[type]||type)+'</span><b>'+esc(d.summary||'待确认记录')+'</b>';
-  html+='<span class="tv-muted">'+esc(hmOriginLabel(d.source_origin))+(d.confidence?(' · 把握度 '+Math.round(Number(d.confidence)*100)+'%'):'')+'</span></div>';
+  html+='<div class="tv-row"><span class="tv-badge blue">'+esc(DRAFT_TYPE_LABEL[type]||type)+'</span>';
+  html+='<span class="tv-badge '+(ds==='draft_ready'?'green':'amber')+'">'+(ds==='draft_ready'?'信息齐全':'待补充信息')+'</span>';
+  html+='<b>'+esc(d.summary||'待确认记录')+'</b>';
+  html+='<span class="tv-muted">'+esc(hmOriginLabel(d.source_origin))+(d.department?(' · '+esc(d.department)):'')+(d.confidence?(' · 把握度 '+Math.round(Number(d.confidence)*100)+'%'):'')+'</span></div>';
+  if(assumptions.length)html+='<div class="tv-muted" style="margin-top:4px">默认补全：'+esc(assumptions.join('；'))+'</div>';
+  if(missing.length)html+='<div class="tv-muted" style="margin-top:2px;color:var(--amber)">可直接回复补充缺失信息，或在下方填写后再确认入库。</div>';
   if(d.duplicate_warning)html+='<div class="tv-error">提示：'+esc(d.duplicate_warning)+'</div>';
   if(status!=='pending'){html+='<div class="tv-muted">该草稿已处理，无需再次确认。</div></div>';return html}
   html+='<div class="tv-grid tv-draft-fields">';
   (DRAFT_FIELD_META[type]||[]).forEach(function(m){
     var v=fields[m[0]];if(v==null)v='';
-    html+='<label class="tv-row"><span class="tv-muted">'+esc(m[1])+'</span><input class="tv-input" data-f="'+esc(m[0])+'" value="'+esc(v)+'"></label>';
+    var isMiss=Boolean(missingMap[m[0]]||(!String(v).trim()&&missingMap[m[0]]));
+    html+='<label class="tv-row"><span class="tv-muted">'+esc(m[1])+(isMiss?' <span class="tv-badge amber">待补充</span>':'')+'</span>';
+    html+='<input class="tv-input"'+(isMiss?' style="border-color:var(--amber)"':'')+' data-f="'+esc(m[0])+'" value="'+esc(v)+'"'+(isMiss?' placeholder="请填写'+esc(m[1])+'"':'')+'></label>';
   });
   html+='</div>';
   if(type==='invoice'||type==='payment'){
