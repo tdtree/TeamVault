@@ -58,6 +58,7 @@ import {
   upsertPendingDraft,
   type PendingDraftState,
 } from './pending-draft-state.js'
+import { listCustomCategories, listCustomRecords } from '../ledger/custom-records.js'
 import { confirmDraft, discardDraft } from '../ledger/drafts.js'
 
 // ==================== 对外类型（跨 agent 契约） ====================
@@ -166,6 +167,8 @@ const TOOL_WHITELIST = new Set<string>([
   'search_registered_staff',
   'search_employees',
   'list_all_expirations',
+  'list_custom_categories',
+  'search_custom_records',
 ])
 
 const FINANCE_TOOLS = new Set<string>([
@@ -1235,6 +1238,64 @@ export async function executeTool(
         }
       }
 
+      case 'list_custom_categories': {
+        const cats = listCustomCategories(db)
+        const citations: Citation[] = cats.map((c, i) => ({
+          index: i + 1,
+          type: 'custom_category',
+          title: `业务分类：${c.name}`,
+          content: `分类「${c.name}」（代码：${c.code}）｜记录数：${c.record_count ?? 0}｜来源：${c.auto_created ? 'AI自动创建' : '人工创建'}${c.description ? `｜说明：${c.description}` : ''}`,
+          ref_id: c.id,
+        }))
+        return {
+          ok: true,
+          data: { categories: cats, count: cats.length },
+          citations,
+          cards: cats.length > 0 ? [{
+            type: 'custom_category_list',
+            title: '自定义业务分类',
+            columns: [
+              { key: 'name', label: '分类名称' },
+              { key: 'code', label: '代码' },
+              { key: 'record_count', label: '记录数' },
+            ],
+            rows: cats,
+          }] : [],
+        }
+      }
+
+      case 'search_custom_records': {
+        const category = argString(safeArgs, ['category', 'category_code', 'categoryCode'])
+        const search = argString(safeArgs, ['search', 'keyword', 'query'])
+        const limit = argInt(safeArgs, ['limit'], 1, 100) ?? 30
+        const rows = listCustomRecords(db, { category_code: category, search, limit })
+        const citations: Citation[] = rows.map((r, i) => ({
+          index: i + 1,
+          type: 'custom_record',
+          title: `${r.category_name || r.category_code}：${r.title}`,
+          content: `自定义记录 #${r.id}｜分类：${r.category_name || r.category_code}｜标题：${r.title}${r.counterparty ? `｜对方：${r.counterparty}` : ''}${r.amount !== null ? `｜金额：${fmtAmount(r.amount)} 元` : ''}${r.record_date ? `｜日期：${r.record_date}` : ''}${r.line_items.length ? `｜明细项：${r.line_items.length} 项` : ''}${r.note ? `｜备注：${r.note}` : ''}`,
+          ref_id: r.id,
+        }))
+        return {
+          ok: true,
+          data: { records: rows, count: rows.length },
+          citations,
+          cards: rows.length > 0 ? [{
+            type: 'custom_record_list',
+            title: category ? `自定义记录（${category}）` : '自定义业务记录',
+            columns: [
+              { key: 'category_name', label: '分类' },
+              { key: 'title', label: '标题' },
+              { key: 'counterparty', label: '对方' },
+              { key: 'amount', label: '金额' },
+              { key: 'record_date', label: '日期' },
+              { key: 'note', label: '备注' },
+            ],
+            rows,
+          }] : [],
+        }
+      }
+
       default:
         return { ok: false, error: '不支持的查询工具；仅支持台账与知识库查询' }
     }
@@ -1324,6 +1385,7 @@ const RECORD_LABEL: Record<string, string> = {
   quote: '报价',
   expiration: '到期',
   kb_doc: '知识库文档',
+  custom: '自定义业务记录',
 }
 
 // ==================== 离线启发式：录入意图识别与工具路由 ====================

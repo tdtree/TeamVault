@@ -3,6 +3,7 @@
  * 一体化画布：左侧历史会话栏（1px 分隔线）+ 右侧对话区；欢迎态为居中起始画面（双模式切换 + 部门板块选择），
  * 底部悬浮输入台。流式请求在 home-sse.ts，草稿与记忆迭代卡片在 home-drafts.ts，会话与提醒在 home-sessions.ts。
  */
+import { homeDraftItemsJs } from './home-draft-items.js'
 import { homeDraftsJs } from './home-drafts.js'
 import { homeSseJs } from './home-sse.js'
 import { homeSessionsJs } from './home-sessions.js'
@@ -287,4 +288,4 @@ TV.registerView('home',{render:function(root){
 }});
 `
 
-export const homeViewJs = [homeCoreJs, homeSessionsJs, homeDraftsJs, homeSseJs, homeBootJs, '\n})();\n'].join('\n')
+export const homeViewJs = [homeCoreJs, homeSessionsJs, homeDraftItemsJs, homeDraftsJs, homeSseJs, homeBootJs, '\n})();\n'].join('\n')

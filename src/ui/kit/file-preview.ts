@@ -43,6 +43,14 @@ function barHtml(){
     h+='<span class="tv-muted" id="fpZoom" style="margin-left:auto"></span>';
     return h;
   }
+  if(S.kind==='pdf'){
+    h+=actBtn('pdfmode',(S.pdfMode==='pages')?'原生 PDF 预览':'高清图片翻页');
+    if(S.pdfMode==='pages'){
+      h+=actBtn('pdfprev','上一页')+actBtn('pdfnext','下一页')
+        +'<span class="tv-muted" id="fpPdfInfo">第 '+(S.pdfPage||1)+' / '+(S.pdfTotal||'?')+' 页</span>';
+    }
+    h+='<a class="tv-btn tv-btn-ghost" href="'+esc(X.previewUrl(S.ref,false))+'" target="_blank" rel="noopener">新窗口打开</a>';
+  }
   if(S.kind==='doc')h+=actBtn('toggle',(S.view==='layout')?'查看原文':'排版视图');
   h+='<span class="tv-muted" style="margin-left:auto">'+esc(String(S.ext||'').toUpperCase()||'文件')+' 预览</span>';
   return h;
@@ -58,10 +66,8 @@ function paint(){
   var v=vw(); if(!v)return;
   v.innerHTML='<p class="tv-muted">正在加载预览…</p>';
   if(S.kind==='image'){ renderImage(); return; }
-  if(S.kind==='pdf'){
-    v.innerHTML='<iframe title="PDF 预览" src="'+esc(X.previewUrl(S.ref,false))+'" style="width:100%;height:66vh;border:1px solid var(--border);border-radius:8px;background:#fff"></iframe>';
-    return;
-  }
+  if(S.kind==='video'||S.kind==='audio'){ v.innerHTML=X.mediaHtml(S.kind,S.ref); return; }
+  if(S.kind==='pdf'){ if(S.pdfMode==='pages'){ loadPdfPages(); return; } v.innerHTML=X.mediaHtml('pdf',S.ref); return; }
   if(S.kind==='sheet'){ loadSheet(); return; }
   if(S.kind==='doc'||S.kind==='code'){ loadText(); return; }
   if(S.kind==='zip'){ loadZip(); return; }
@@ -120,6 +126,17 @@ function step(delta){
   TV.previewFile(next.sourceRef,next.title||next.sourceRef,S.lanPath,{siblings:list,lanPath:S.lanPath});
 }
 /* ---------- 表格 / 文本 / 压缩包 / 发票 ---------- */
+function renderPdfPage(){
+  var v=vw(); if(!v||!S)return;
+  v.innerHTML=X.pdfPageHtml(S.ref,S.pdfPage||1);
+  var el=rootEl(); var bar=el&&el.querySelector('#fpBar'); if(bar)bar.innerHTML=barHtml();
+}
+function loadPdfPages(){
+  S.pdfPage=S.pdfPage||1;
+  TV.api('GET','/api/files/pdf-pages?source_ref='+encodeURIComponent(S.ref)).then(function(res){
+    if(!S)return; S.pdfTotal=Math.max(1,Number((res&&res.pageCount)||1)); renderPdfPage();
+  }).catch(function(e){ fail(e,'PDF 图片模式加载失败'); });
+}
 function renderSheet(){
   var v=vw(); if(!v||!S)return;
   var sheets=S.sheets||[];
@@ -225,6 +242,9 @@ function onClick(ev){
   if(act==='zoom100'){ setZoom(100); return; }
   if(act==='rotl'){ S.rot=(S.rot+270)%360; applyImage(); return; }
   if(act==='rotr'){ S.rot=(S.rot+90)%360; applyImage(); return; }
+  if(act==='pdfmode'){ S.pdfMode=(S.pdfMode==='pages')?'iframe':'pages'; paint(); return; }
+  if(act==='pdfprev'){ if((S.pdfPage||1)>1){ S.pdfPage--; renderPdfPage(); } return; }
+  if(act==='pdfnext'){ if((S.pdfPage||1)<(S.pdfTotal||1)){ S.pdfPage++; renderPdfPage(); } return; }
   if(act==='toggle'){
     S.view=(S.view==='layout')?'raw':'layout';
     var bar=el.querySelector('#fpBar');
@@ -240,6 +260,7 @@ TV.previewFile = function(sourceRef, title, lanPath, opts){
   var c=X.classify(ref,rawTitle);
   S={ ref:ref, title:rawTitle, lanPath:String(lanPath||o.lanPath||''), ext:c.ext, kind:c.kind,
       siblings:Array.isArray(o.siblings)?o.siblings:[], zoom:100, rot:0,
+      pdfMode:'iframe', pdfPage:1, pdfTotal:1,
       view:(c.kind==='doc')?'layout':'raw' };
   var el=rootEl();
   if(!el){ el=document.createElement('div'); el.id='tv-preview-overlay'; document.body.appendChild(el); }
@@ -258,5 +279,11 @@ document.addEventListener('keydown',function(ev){
     step(k==='ArrowRight'?1:-1);
   }
 },true);
+document.addEventListener('dblclick',function(ev){
+  var t=ev.target; var node=t&&t.closest?t.closest('[data-preview-ref]'):null;
+  if(!node||!TV.previewFile)return; var ref=node.getAttribute('data-preview-ref')||'';
+  if(!ref)return; ev.preventDefault();
+  TV.previewFile(ref,node.getAttribute('data-preview-title')||'原件预览',node.getAttribute('data-preview-lan')||'');
+});
 })();
 `

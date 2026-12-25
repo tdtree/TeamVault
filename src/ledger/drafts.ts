@@ -4,6 +4,7 @@ import { getManualPublicSpace, writeAuditLog } from './db.js'
 import { assertCanConfirm, computeBusinessFp, detectDuplicate, type DupResult } from './dedup.js'
 import { learnAlias } from './matcher.js'
 import { validateCommit } from '../ai/draft-validator.js'
+import { createCustomRecord, normalizeExtraFields, normalizeLineItems } from './custom-records.js'
 
 export { validateCommit }
 import type {
@@ -23,6 +24,7 @@ export const DRAFT_RECORD_TYPES: DraftRecordType[] = [
   'quote',
   'expiration',
   'kb_doc',
+  'custom',
 ]
 export const DRAFT_SOURCE_ORIGINS: DraftSourceOrigin[] = ['chat', 'upload', 'nas_auto']
 export const UNDO_WINDOW_MS = 10_000
@@ -35,6 +37,7 @@ const DELETE_RECORD_SQL: Record<string, string> = {
   quote: `DELETE FROM quotes WHERE id = ?`,
   expiration: `DELETE FROM expirations WHERE id = ?`,
   kb_doc: `DELETE FROM kb_documents WHERE id = ?`,
+  custom: `DELETE FROM custom_records WHERE id = ?`,
 }
 
 const RECORD_TYPE_LABEL: Record<string, string> = {
@@ -44,6 +47,7 @@ const RECORD_TYPE_LABEL: Record<string, string> = {
   quote: '报价',
   expiration: '到期',
   kb_doc: '知识库文档',
+  custom: '自定义业务记录',
 }
 
 // ==================== 字段读取与校验 ====================
@@ -374,11 +378,14 @@ function insertContractRecord(
   const contractNo = optionalText(merged, 'contract_no')
   const rawStatus = optionalText(merged, 'status')
   const status = ['active', 'completed', 'terminated'].includes(rawStatus) ? rawStatus : 'active'
+  const lineItemsJson = JSON.stringify(normalizeLineItems(merged.line_items ?? merged.items))
+  const extraFieldsJson = JSON.stringify(normalizeExtraFields(merged.extra_fields ?? merged.custom_fields))
+  const category = optionalText(merged, 'category')
   const info = db
     .prepare(
       `INSERT INTO contracts (contract_no, customer_name, project_name, signing_entity, total_amount,
-         sign_date, status, source_ref, file_hash, note, created_by, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         sign_date, status, source_ref, file_hash, note, category, line_items_json, extra_fields_json, created_by, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
     .run(
       contractNo || null,
@@ -391,6 +398,9 @@ function insertContractRecord(
       optionalText(merged, 'source_ref', draft.source_ref),
       optionalText(merged, 'file_hash', draft.file_hash),
       optionalText(merged, 'note'),
+      category,
+      lineItemsJson,
+      extraFieldsJson,
       username,
       now,
     )
@@ -470,11 +480,14 @@ function insertQuoteRecord(
   now: number,
 ): number {
   const businessFp = optionalText(merged, 'business_fp') || computeBusinessFp('quote', merged)
+  const lineItemsJson = JSON.stringify(normalizeLineItems(merged.line_items ?? merged.items))
+  const extraFieldsJson = JSON.stringify(normalizeExtraFields(merged.extra_fields ?? merged.custom_fields))
+  const category = optionalText(merged, 'category')
   const info = db
     .prepare(
       `INSERT INTO quotes (customer_name, project_or_product, amount, tax_note, quoted_date,
-         owner_name, source_ref, business_fp, note, created_by, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         owner_name, source_ref, business_fp, note, category, line_items_json, extra_fields_json, created_by, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
     .run(
       requireText(merged, 'customer_name', '客户名称'),
@@ -486,6 +499,9 @@ function insertQuoteRecord(
       optionalText(merged, 'source_ref', draft.source_ref),
       businessFp,
       optionalText(merged, 'note'),
+      category,
+      lineItemsJson,
+      extraFieldsJson,
       username,
       now,
     )
@@ -597,6 +613,31 @@ export function confirmDraft(
       case 'kb_doc':
         recordId = insertKbDocRecord(db, draft, merged, username, now)
         break
+      case 'custom': {
+        const created = createCustomRecord(
+          db,
+          {
+            category_name: optionalText(merged, 'custom_category_name') || optionalText(merged, 'category') || '其他业务记录',
+            title: requireText(merged, 'title', '记录标题'),
+            summary: draft.summary,
+            amount:
+              merged.amount === undefined || merged.amount === null || asText(merged.amount) === ''
+                ? null
+                : parseNumberValue(merged.amount, '金额'),
+            record_date: optionalDate(merged, 'record_date', '日期'),
+            counterparty: optionalText(merged, 'counterparty'),
+            fields: normalizeExtraFields(merged.extra_fields ?? merged.custom_fields),
+            line_items: normalizeLineItems(merged.line_items ?? merged.items),
+            note: optionalText(merged, 'note'),
+            source_ref: optionalText(merged, 'source_ref', draft.source_ref),
+            created_by: username,
+            auto_create_category: true,
+          },
+          now,
+        )
+        recordId = created.id
+        break
+      }
       default:
         throw new Error(`未知的台账类型: ${String(draft.record_type)}`)
     }

@@ -4,14 +4,15 @@
  * 本文件导出的 JS 片段被 home.ts 拼进同一个闭包，直接复用 home.ts 里的辅助函数。
  */
 export const homeDraftsJs = String.raw`
-var DRAFT_TYPE_LABEL={contract:'合同',invoice:'发票',payment:'实收款',quote:'报价',expiration:'到期提醒',kb_doc:'知识文档'};
+var DRAFT_TYPE_LABEL={contract:'合同',invoice:'发票',payment:'实收款',quote:'报价',expiration:'到期提醒',kb_doc:'知识文档',custom:'自定义业务'};
 var DRAFT_FIELD_META={
   contract:[['customer_name','客户名称'],['project_name','项目名称'],['contract_no','合同编号'],['total_amount','合同总额'],['sign_date','签约日期'],['signing_entity','签约主体']],
   invoice:[['buyer_name','购买方'],['invoice_no','发票号'],['amount','开票金额'],['issue_date','开票日期'],['issuer_entity','开票方']],
   payment:[['payer_name','付款方'],['amount','收款金额'],['pay_date','收款日期'],['receiver_entity','收款主体']],
-  quote:[['customer_name','客户名称'],['project_or_product','项目/产品'],['amount','报价金额'],['quoted_date','报价日期'],['tax_note','税率说明']],
+  quote:[['customer_name','客户名称'],['project_or_product','项目/产品'],['amount','报价金额'],['quoted_date','报价日期'],['tax_note','税率说明'],['owner_name','负责人']],
   expiration:[['target_name','人员/资质名称'],['category','类别'],['expire_date','到期日期'],['remind_days','提醒天数'],['owner_name','负责人']],
-  kb_doc:[['title','文档标题'],['category','分类']]
+  kb_doc:[['title','文档标题'],['category','分类']],
+  custom:[['custom_category_name','分类名称（可新创）'],['title','记录标题'],['counterparty','对方单位/联系人'],['amount','金额'],['record_date','日期']]
 };
 function hmOriginLabel(o){return o==='nas_auto'?'NAS 自动识别':(o==='upload'?'上传文件':'聊天录入')}
 
@@ -74,6 +75,7 @@ function hmDraftCardHtml(d,opts){
     html+='<input class="tv-input"'+(isMiss?' style="border-color:var(--amber)"':'')+' data-f="'+esc(m[0])+'" value="'+esc(v)+'"'+(isMiss?' placeholder="请填写'+esc(m[1])+'"':'')+'></label>';
   });
   html+='</div>';
+  html+=hmFlexSectionHtml(fields,type);
   if(type==='invoice'||type==='payment'){
     var sel=d.suggested_contract_id||fields.contract_id||'';
     var matched=hmFindContract(sel,opts);
@@ -84,7 +86,9 @@ function hmDraftCardHtml(d,opts){
     html+='<div class="tv-row"><input class="tv-input" data-role="alias-name" placeholder="客户简称（如 云帆贸易）" value="'+esc(baseName)+'"><input class="tv-input" data-role="alias-canonical" placeholder="标准客户全称" value="'+esc(canonical)+'"></div>';
   }
   if(d.source_ref){
-    html+='<div class="tv-row tv-muted">来源：'+esc(hmSourceLabel(d.source_ref))+' <a href="/api/files/preview?source_ref='+encodeURIComponent(d.source_ref)+'" target="_blank" rel="noopener">查看原件</a></div>';
+    var isChat=String(d.source_ref).indexOf('chat:')===0;
+    if(isChat)html+='<div class="tv-row tv-muted">来源：对话录入 <button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-act="raw">查看原文</button></div>';
+    else html+='<div class="tv-row tv-muted">来源：'+esc(hmSourceLabel(d.source_ref))+' <button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-act="preview">预览原件</button></div>';
   }
   html+='<div class="tv-row"><button type="button" class="tv-btn tv-btn-primary" data-act="confirm">确认入库</button><button type="button" class="tv-btn tv-btn-ghost" data-act="discard">丢弃</button></div>';
   html+='</div>';
@@ -102,6 +106,9 @@ function hmSourceLabel(ref){
 function hmCollectDraftFields(el){
   var out={};
   $$('[data-f]',el).forEach(function(inp){out[inp.getAttribute('data-f')]=String(inp.value||'').trim()});
+  var flex=hmCollectFlex(el);
+  if(flex.line_items.length)out.line_items=flex.line_items;
+  if(Object.keys(flex.extra_fields).length)out.extra_fields=flex.extra_fields;
   return out;
 }
 
@@ -130,6 +137,11 @@ function hmShowUndo(draftId,onAfter){
 
 function hmWireDraft(el,draft,opts){
   opts=opts||{};
+  hmWireFlex(el);
+  var rawBtn=$('[data-act="raw"]',el);
+  if(rawBtn)rawBtn.onclick=function(){hmShowChatRawModal(draft)};
+  var pvBtn=$('[data-act="preview"]',el);
+  if(pvBtn)pvBtn.onclick=function(){if(TV.previewFile)TV.previewFile(draft.source_ref,draft.summary||'原件预览')};
   var id=draft.id||draft.draft_id;
   var okBtn=$('[data-act="confirm"]',el);
   var discardBtn=$('[data-act="discard"]',el);

@@ -21,7 +21,7 @@ function rowHtml(r){
   var ext=extOf(r);
   var latest=isLatest(r);
   var vLabel='v'+Number(r.version_no||1);
-  var html='<tr>';
+  var html='<tr data-preview-ref="'+esc('output:'+r.id)+'" data-preview-title="'+esc(r.file_name||'成果预览')+'" style="cursor:pointer">';
   html+='<td><b>'+esc(r.file_name||('成果 #'+r.id))+'</b><div class="tv-muted">'+esc(r.description||'')+'</div></td>';
   html+='<td><span class="tv-badge '+(latest?'green':'amber')+'">'+(latest?'现行最新版':'历史归档')+' '+esc(vLabel)+'</span></td>';
   html+='<td class="num">'+esc(fmtTime(r.updated_at))+'</td>';

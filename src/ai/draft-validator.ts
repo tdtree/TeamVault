@@ -1,5 +1,7 @@
 // 草稿宽进 / 入库严出校验拆层 + Asia/Shanghai 日期兜底补全
 
+import { normalizeExtraFields, normalizeLineItems } from '../ledger/custom-records.js'
+
 export type DraftValidationStatus = 'draft_ready' | 'draft_needs_info'
 
 export interface DraftValidationResult {
@@ -53,9 +55,14 @@ export const FIELD_LABELS: Record<string, string> = {
   category: '类别',
   expire_date: '到期日期',
   remind_days: '提醒天数',
-  title: '文档标题',
+  title: '标题',
   content_md: '文档内容',
+  custom_category_name: '分类名称',
+  counterparty: '对方单位/联系人',
+  record_date: '日期',
   department: '所属部门',
+  line_items: '明细项次',
+  extra_fields: '扩展项次',
   note: '备注',
 }
 
@@ -107,16 +114,86 @@ export function normalizeDateValue(raw: unknown): string {
   return `${m[1]}-${m[2].padStart(2, '0')}-${m[3].padStart(2, '0')}`
 }
 
+const CN_DIGIT: Record<string, number> = {
+  零: 0, 〇: 0, 一: 1, 壹: 1, 二: 2, 贰: 2, 两: 2, 三: 3, 叁: 3,
+  四: 4, 肆: 4, 五: 5, 伍: 5, 六: 6, 陆: 6, 七: 7, 柒: 7, 八: 8, 捌: 8, 九: 9, 玖: 9,
+}
+const CN_UNIT: Record<string, number> = { 十: 10, 拾: 10, 百: 100, 佰: 100, 千: 1000, 仟: 1000 }
+
+function parseSimpleChineseNumber(raw: string): number | null {
+  const s = raw.replace(/[圆元整块人民币\s,，￥¥$]/g, '')
+  if (!s || !/^[零〇一壹二贰两三叁四肆五伍六陆七柒八捌九玖十拾百佰千仟万亿点.0-9]+$/.test(s)) return null
+  const parseSection = (sec: string): number | null => {
+    let total = 0
+    let num = 0
+    let lastUnit = 10000
+    let sawAny = false
+    for (let i = 0; i < sec.length; i++) {
+      const ch = sec[i]
+      if (ch in CN_DIGIT) {
+        num = CN_DIGIT[ch]
+        sawAny = true
+      } else if (/\d/.test(ch)) {
+        let j = i
+        while (j < sec.length && /[\d.]/.test(sec[j])) j++
+        const parsed = Number(sec.slice(i, j))
+        if (!Number.isFinite(parsed)) return null
+        num = parsed
+        i = j - 1
+        sawAny = true
+      } else if (ch in CN_UNIT) {
+        const u = CN_UNIT[ch]
+        total += (num === 0 && u === 10 && !sawAny ? 1 : num) * u
+        lastUnit = u
+        num = 0
+        sawAny = true
+      } else {
+        return null
+      }
+    }
+    if (num > 0) {
+      if (lastUnit >= 100 && lastUnit <= 10000 && num < 10 && total > 0) total += num * (lastUnit / 10)
+      else total += num
+    }
+    return sawAny ? total : null
+  }
+  if (s.includes('万')) {
+    const [hi, lo] = s.split('万')
+    if (hi === undefined) return null
+    const hiNum = hi ? parseSection(hi) : 1
+    if (hiNum === null) return null
+    if (!lo) return hiNum * 10000
+    const loNum = parseSection(lo)
+    if (loNum === null) return null
+    const add = /^[一壹二贰两三叁四肆五伍六陆七柒八捌九玖]$/.test(lo) ? loNum * 1000 : loNum
+    return hiNum * 10000 + add
+  }
+  return parseSection(s)
+}
+
 export function normalizeAmountValue(raw: unknown): number | null {
   if (typeof raw === 'number') {
     return Number.isFinite(raw) ? Math.round(raw * 100) / 100 : null
   }
   if (typeof raw !== 'string') return null
-  const cleaned = raw.replace(/[,，\s¥￥$元]/g, '')
+  const trimmed = raw.trim()
+  if (!trimmed) return null
+  const wanM = /^[,，\s¥￥$]*(\d+(?:,\d{3})*(?:\.\d+)?)\s*(?:万|w|W)(?:元|圆|块)?\s*$/.exec(trimmed)
+  if (wanM) {
+    const n = Number(wanM[1].replace(/,/g, ''))
+    return Number.isFinite(n) ? Math.round(n * 10000 * 100) / 100 : null
+  }
+  const qianM = /^[,，\s¥￥$]*(\d+(?:,\d{3})*(?:\.\d+)?)\s*(?:千|k|K)(?:元|圆|块)?\s*$/.exec(trimmed)
+  if (qianM) {
+    const n = Number(qianM[1].replace(/,/g, ''))
+    return Number.isFinite(n) ? Math.round(n * 1000 * 100) / 100 : null
+  }
+  const cleaned = trimmed.replace(/[,，\s¥￥$元圆块整]/g, '')
   if (!cleaned) return null
   const n = Number(cleaned)
-  if (!Number.isFinite(n)) return null
-  return Math.round(n * 100) / 100
+  if (Number.isFinite(n)) return Math.round(n * 100) / 100
+  const cn = parseSimpleChineseNumber(trimmed)
+  return cn !== null && Number.isFinite(cn) ? Math.round(cn * 100) / 100 : null
 }
 
 function positiveIntOf(raw: unknown): number | null {
@@ -193,6 +270,15 @@ const SCHEMA_BY_TYPE: Record<string, FieldSpec[]> = {
     { key: 'title', label: '文档标题', kind: 'text', required: true },
     { key: 'content_md', label: '文档内容', kind: 'text', required: true },
     { key: 'category', label: '分类', kind: 'text', required: false },
+  ],
+  custom: [
+    { key: 'title', label: '记录标题', kind: 'text', required: true, aliases: ['project_name', 'project_or_product', 'name'] },
+    { key: 'counterparty', label: '对方单位/联系人', kind: 'text', required: false, aliases: ['customer_name', 'customer', 'payer_name', 'buyer_name'] },
+    { key: 'amount', label: '金额', kind: 'amount', required: false, aliases: ['total_amount'] },
+    { key: 'record_date', label: '日期', kind: 'date', required: false, aliases: ['date', 'quoted_date', 'sign_date'] },
+    { key: 'category', label: '业务分类', kind: 'text', required: false, aliases: ['custom_category_name'] },
+    { key: 'custom_category_name', label: '分类名称', kind: 'text', required: false },
+    { key: 'note', label: '备注', kind: 'text', required: false },
   ],
 }
 
@@ -308,6 +394,16 @@ export function validateDraft(
   }
   // 保留部门元数据（若存在）
   if (filled.department) fields.department = filled.department
+  // 保留自动归类 / 自定义分类名
+  const catText = textOf(src.category) || textOf(src.custom_category_name)
+  if (catText) fields.category = catText
+  if (type === 'custom' && catText) fields.custom_category_name = textOf(src.custom_category_name) || catText
+  // 保留明细项次（报价 / 合同 / 发票 / 自定义记录均可自由增减）
+  const lineItems = normalizeLineItems(src.line_items ?? src.lineItems ?? src.items)
+  if (lineItems.length > 0) fields.line_items = lineItems
+  // 保留自由自定义扩展项次（key -> value）
+  const extraFields = normalizeExtraFields(src.extra_fields ?? src.extraFields ?? src.custom_fields)
+  if (Object.keys(extraFields).length > 0) fields.extra_fields = extraFields
   // 允许合同保留合法状态
   if (type === 'contract') {
     const st = textOf(src.status)

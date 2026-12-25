@@ -4,6 +4,7 @@
  */
 import { ledgerAliasesJs } from './ledger-aliases.js'
 import { ledgerInlineEditJs } from './ledger-inline-edit.js'
+import { ledgerCustomJs } from './ledger-custom.js'
 
 const ledgerCoreJs = String.raw`
 (function(){
@@ -19,6 +20,7 @@ var lgState={tab:'quotes',quotes:[],exps:[],aliasList:[],aliasEditId:0,quoteEdit
 
 var LG_HTML='<div class="tv-tabs" id="lgTabs">'
  +'<button type="button" class="tv-tab active" data-ltab="quotes">客户报价</button>'
+ +'<button type="button" class="tv-tab" data-ltab="custom">自定义分类台账</button>'
  +'<button type="button" class="tv-tab" data-ltab="exp">人员与资质到期</button>'
  +'<button type="button" class="tv-tab" data-ltab="aliases">客户别名库</button></div>'
  +'<div class="tv-card" data-lpanel="quotes" style="margin-top:10px">'
@@ -26,8 +28,9 @@ var LG_HTML='<div class="tv-tabs" id="lgTabs">'
  +'<input class="tv-input" id="lgQuoteSearch" placeholder="搜索客户或项目，报价前先查历史" style="flex:1;min-width:180px">'
  +'<button type="button" class="tv-btn tv-btn-primary" id="lgQuoteAdd">+ 新增报价</button></div>'
  +'<div style="overflow-x:auto;margin-top:8px"><table class="tv-table"><thead><tr>'
- +'<th>客户</th><th>项目 / 产品</th><th>金额</th><th>报价日期</th><th>负责人</th><th>税率说明</th><th>操作</th></tr></thead>'
+ +'<th>客户</th><th>项目 / 产品</th><th>金额</th><th>日期</th><th>明细 / 分类</th><th>备注</th><th>操作</th></tr></thead>'
  +'<tbody id="lgQuoteBody"></tbody></table></div></div>'
+ +'<div class="tv-card" data-lpanel="custom" hidden style="margin-top:10px">'+lgCustomHtml()+'</div>'
  +'<div class="tv-card" data-lpanel="exp" hidden style="margin-top:10px">'
  +'<div class="tv-row" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">'
  +'<span class="tv-muted">红色=已过期 · 琥珀=提醒期内 · 绿色=正常</span><span style="flex:1"></span>'
@@ -54,6 +57,7 @@ function lgSwitchTab(name){
     if(on)p.removeAttribute('hidden');else p.setAttribute('hidden','hidden');
   });
   if(lgState.tab==='quotes')lgLoadQuotes();
+  else if(lgState.tab==='custom')lgLoadCustom();
   else if(lgState.tab==='exp')lgLoadExps();
   else lgLoadAliases();
 }
@@ -61,10 +65,16 @@ function lgSwitchTab(name){
 /* ---------- 客户报价 ---------- */
 function lgQuoteRowHtml(q){
   if(Number(lgState.quoteEditId)===Number(q.id))return lgQuoteEditRowHtml(q);
+  var items=Array.isArray(q.line_items)?q.line_items:[];
+  var extra=q.extra_fields&&typeof q.extra_fields==='object'?Object.keys(q.extra_fields):[];
+  var meta=(q.category?('<span class="tv-badge">'+esc(q.category)+'</span> '):'')
+    +(items.length?('<span class="tv-badge blue">'+items.length+' 项明细</span> '):'')
+    +(extra.length?('<span class="tv-badge">'+extra.length+' 项扩展</span>'):'');
   return '<tr><td>'+esc(q.customer_name||'')+'</td><td>'+esc(q.project_or_product||'')+'</td>'
-    +'<td>'+money(q.amount)+'</td><td>'+esc(q.quoted_date||'')+'</td>'
-    +'<td>'+esc(q.owner_name||'-')+'</td><td>'+esc(q.tax_note||'-')+'</td>'
-    +'<td><button type="button" class="tv-btn tv-btn-ghost" data-quote-edit="'+esc(q.id)+'">编辑</button></td></tr>';
+    +'<td class="num">'+money(q.amount)+'</td><td>'+esc(q.quoted_date||'')+'</td>'
+    +'<td>'+(meta||esc(q.tax_note||'-'))+'</td><td style="max-width:220px">'+esc(q.note||'-')+'</td>'
+    +'<td style="white-space:nowrap"><button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-quote-detail="'+esc(q.id)+'">明细/编辑</button> '
+    +'<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-quote-edit="'+esc(q.id)+'">改行</button></td></tr>';
 }
 function lgRenderQuotes(){
   var body=$('#lgQuoteBody');if(!body)return;
@@ -81,28 +91,35 @@ async function lgLoadQuotes(){
     lgRenderQuotes();
   }catch(e){body.innerHTML='<tr><td colspan="7" class="tv-error">'+esc(e.message||'加载失败')+'</td></tr>'}
 }
-function lgQuoteModal(){
-  var q={};
+function lgQuoteModal(existing){
+  var q=existing||{};
+  var isEdit=Boolean(q.id);
+  var flex=TV.flexEditor;
+  var fObj={category:q.category||'',line_items:q.line_items||[],extra_fields:q.extra_fields||{},note:q.note||''};
   var html='<div class="tv-grid" style="display:grid;gap:8px">'
-   +'<label class="tv-row"><span class="tv-muted">客户名称</span><input class="tv-input" data-k="customer_name" value="'+esc(q.customer_name||'')+'"></label>'
-   +'<label class="tv-row"><span class="tv-muted">项目 / 产品</span><input class="tv-input" data-k="project_or_product" value="'+esc(q.project_or_product||'')+'"></label>'
-   +'<label class="tv-row"><span class="tv-muted">报价金额</span><input class="tv-input" data-k="amount" value=""></label>'
-   +'<label class="tv-row"><span class="tv-muted">报价日期</span><input class="tv-input" data-k="quoted_date" type="date" value="'+today()+'"></label>'
-   +'<label class="tv-row"><span class="tv-muted">税率说明</span><input class="tv-input" data-k="tax_note" value="" placeholder="如 13% 专票"></label>'
-   +'<label class="tv-row"><span class="tv-muted">负责人</span><input class="tv-input" data-k="owner_name" value=""></label>'
-   +'<label class="tv-row"><span class="tv-muted">备注</span><input class="tv-input" data-k="note" value=""></label>'
-   +'</div><div class="tv-row" style="margin-top:10px"><button type="button" class="tv-btn tv-btn-primary" id="lgQuoteSave">保存报价</button></div>';
-  var content=TV.modal('新增报价',html);
+   +'<label class="tv-row"><span class="tv-muted">客户名称</span><input class="tv-input" data-f="customer_name" value="'+esc(q.customer_name||'')+'"></label>'
+   +'<label class="tv-row"><span class="tv-muted">项目 / 产品</span><input class="tv-input" data-f="project_or_product" value="'+esc(q.project_or_product||'')+'"></label>'
+   +'<label class="tv-row"><span class="tv-muted">报价金额</span><input class="tv-input" data-f="amount" value="'+esc(q.amount!=null?q.amount:'')+'"></label>'
+   +'<label class="tv-row"><span class="tv-muted">报价日期</span><input class="tv-input" data-f="quoted_date" type="date" value="'+esc(q.quoted_date||today())+'"></label>'
+   +'<label class="tv-row"><span class="tv-muted">税率说明</span><input class="tv-input" data-f="tax_note" value="'+esc(q.tax_note||'')+'" placeholder="如 1% 普票 / 13% 专票"></label>'
+   +'<label class="tv-row"><span class="tv-muted">负责人</span><input class="tv-input" data-f="owner_name" value="'+esc(q.owner_name||'')+'"></label>'
+   +'</div>'+(flex?flex.sectionHtml(fObj,'quote'):'')
+   +'<div class="tv-row" style="margin-top:10px"><button type="button" class="tv-btn tv-btn-primary" id="lgQuoteSave">保存报价</button></div>';
+  var content=TV.modal(isEdit?'编辑报价明细':'新增报价',html);
   if(!content)return;
+  if(flex)flex.wire(content);
   var btn=content.querySelector('#lgQuoteSave');
   if(!btn)return;
   btn.onclick=function(){
-    var f=lgCollect(content);
+    var f={};
+    $$('[data-f]',content).forEach(function(inp){f[inp.getAttribute('data-f')]=String(inp.value||'').trim()});
+    if(flex){var fx=flex.collect(content);f.line_items=fx.line_items;f.extra_fields=fx.extra_fields}
     if(!f.customer_name||!f.project_or_product||!f.amount){TV.toast('请填写客户、项目与金额','warn');return}
-    f.amount=Number(String(f.amount).replace(/[,，\s¥￥]/g,''));
+    f.amount=Number(String(f.amount).replace(/[,，\s¥￥元]/g,''));
     if(!isFinite(f.amount)){TV.toast('报价金额请填写数字','warn');return}
     btn.disabled=true;
-    TV.api('POST','/api/quotes',f).then(function(){TV.toast('报价已保存','ok');TV.closeModal();lgLoadQuotes()})
+    var req=isEdit?TV.api('PUT','/api/quotes/'+q.id,f):TV.api('POST','/api/quotes',f);
+    req.then(function(){TV.toast('报价已保存','ok');TV.closeModal();lgLoadQuotes()})
       .catch(function(e){btn.disabled=false;TV.toast(e.message||'保存失败','err')});
   };
 }
@@ -217,6 +234,13 @@ function lgRender(ro, presetTab){
     if(saveBtn){lgQuoteSaveRow(saveBtn);return}
     var cancelBtn=t&&t.closest?t.closest('[data-quote-cancel]'):null;
     if(cancelBtn){lgState.quoteEditId=0;lgRenderQuotes();return}
+    var detailBtn=t&&t.closest?t.closest('[data-quote-detail]'):null;
+    if(detailBtn){
+      var did=Number(detailBtn.getAttribute('data-quote-detail'));
+      var qrow=lgState.quotes.filter(function(x){return Number(x.id)===did})[0];
+      if(qrow)lgQuoteModal(qrow);
+      return;
+    }
     var editBtn=t&&t.closest?t.closest('[data-quote-edit]'):null;
     if(!editBtn)return;
     lgState.quoteEditId=Number(editBtn.getAttribute('data-quote-edit'));
@@ -244,6 +268,7 @@ function lgRender(ro, presetTab){
       lgRenderExps();
     }
   };
+  lgWireCustom();
   lgWireAliases();
   lgSwitchTab(lgState.tab);
 }
@@ -258,4 +283,4 @@ TV.registerView('ledger',{render:function(root){
 }});
 `
 
-export const ledgerViewJs = [ledgerCoreJs, ledgerInlineEditJs, ledgerAliasesJs, ledgerBootJs, '\n})();\n'].join('\n')
+export const ledgerViewJs = [ledgerCoreJs, ledgerCustomJs, ledgerInlineEditJs, ledgerAliasesJs, ledgerBootJs, '\n})();\n'].join('\n')

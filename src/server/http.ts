@@ -30,10 +30,12 @@ import { resolveBlobPath } from '../perf/stream-blob.js'
 import { extractEntryToBuffer } from '../ingest-fs/archive.js'
 import { canAccessDepartment } from '../departments/service.js'
 import { getOutputFile, resolveStoredOutputPath } from '../ledger/workspace-outputs.js'
-import { buildArchiveTree, buildStructuredPreview, extractArchiveEntryBuffer } from './file-preview-ext.js'
+import { buildArchiveTree, buildStructuredPreview, extractArchiveEntryBuffer, resolvePreviewSource } from './file-preview-ext.js'
+import { getPdfPageCount, renderPdfPagePng } from './pdf-preview.js'
 import { registerAuthRoutes } from './routes/auth.js'
 import { registerCertsRoutes } from './routes/certs.js'
 import { registerChatRoutes } from './routes/chat.js'
+import { registerCustomRecordsRoutes } from './routes/custom-records.js'
 import { registerDepartmentsRoutes } from './routes/departments.js'
 import { registerDraftsRoutes } from './routes/drafts.js'
 import { registerFinanceExtRoutes } from './routes/finance-ext.js'
@@ -320,6 +322,21 @@ const MIME_BY_EXT: Record<string, string> = {
   '.jpeg': 'image/jpeg',
   '.webp': 'image/webp',
   '.gif': 'image/gif',
+  '.bmp': 'image/bmp',
+  '.svg': 'image/svg+xml',
+  '.mp4': 'video/mp4',
+  '.m4v': 'video/mp4',
+  '.webm': 'video/webm',
+  '.mov': 'video/quicktime',
+  '.mkv': 'video/x-matroska',
+  '.avi': 'video/x-msvideo',
+  '.mp3': 'audio/mpeg',
+  '.wav': 'audio/wav',
+  '.m4a': 'audio/mp4',
+  '.ogg': 'audio/ogg',
+  '.aac': 'audio/aac',
+  '.flac': 'audio/flac',
+  '.opus': 'audio/ogg',
   '.txt': 'text/plain; charset=utf-8',
   '.md': 'text/markdown; charset=utf-8',
   '.csv': 'text/csv; charset=utf-8',
@@ -366,6 +383,61 @@ async function pathIsFile(p: string): Promise<boolean> {
     return info.isFile()
   } catch {
     return false
+  }
+}
+
+// 支持 HTTP Range (206 Partial Content) 的流式输出，确保视频/音频拖拽播放丝滑
+async function streamFileWithRange(
+  ctx: ApiContext,
+  filePath: string,
+  totalSize: number,
+  contentType: string,
+  disposition: 'inline' | 'attachment',
+  filename: string,
+): Promise<void> {
+  const res = ctx.res
+  res.setHeader('Content-Type', contentType)
+  res.setHeader('Accept-Ranges', 'bytes')
+  res.setHeader('Content-Disposition', contentDisposition(disposition, filename))
+  res.setHeader('X-Content-Type-Options', 'nosniff')
+
+  const rangeHeader = String(ctx.req.headers.range ?? '').trim()
+  if (disposition === 'inline' && rangeHeader && totalSize > 0) {
+    const m = /^bytes=(\d*)-(\d*)$/i.exec(rangeHeader)
+    if (m) {
+      let start = m[1] ? Number(m[1]) : 0
+      let end = m[2] ? Number(m[2]) : totalSize - 1
+      if (!m[1] && m[2]) {
+        start = Math.max(0, totalSize - Number(m[2]))
+        end = totalSize - 1
+      }
+      if (Number.isInteger(start) && Number.isInteger(end) && start >= 0 && start < totalSize) {
+        end = Math.min(end, totalSize - 1)
+        if (end >= start) {
+          res.statusCode = 206
+          res.setHeader('Content-Range', `bytes ${start}-${end}/${totalSize}`)
+          res.setHeader('Content-Length', String(end - start + 1))
+          try {
+            await pipeline(createReadStream(filePath, { start, end }), res)
+          } catch {
+            if (!res.writableEnded) res.end()
+          }
+          return
+        }
+      }
+      res.statusCode = 416
+      res.setHeader('Content-Range', `bytes */${totalSize}`)
+      res.end()
+      return
+    }
+  }
+
+  res.statusCode = 200
+  res.setHeader('Content-Length', String(totalSize))
+  try {
+    await pipeline(createReadStream(filePath), res)
+  } catch {
+    if (!res.writableEnded) res.end()
   }
 }
 
@@ -438,16 +510,7 @@ async function handleFilePreview(ctx: ApiContext): Promise<void> {
     const contentType = blobMeta?.mime_type && blobMeta.mime_type !== 'application/octet-stream'
       ? blobMeta.mime_type
       : mimeOf(filename)
-    ctx.res.statusCode = 200
-    ctx.res.setHeader('Content-Type', contentType)
-    ctx.res.setHeader('Content-Length', String(info.size))
-    ctx.res.setHeader('Content-Disposition', contentDisposition(disposition, filename))
-    ctx.res.setHeader('X-Content-Type-Options', 'nosniff')
-    try {
-      await pipeline(createReadStream(filePath), ctx.res)
-    } catch {
-      if (!ctx.res.writableEnded) ctx.res.end()
-    }
+    await streamFileWithRange(ctx, filePath, info.size, contentType, disposition, filename)
     return
   }
 
@@ -469,16 +532,14 @@ async function handleFilePreview(ctx: ApiContext): Promise<void> {
     }
     if (!(await pathIsFile(filePath))) throw ctx.fail(404, '成果文件不存在')
     const info = await stat(filePath)
-    ctx.res.statusCode = 200
-    ctx.res.setHeader('Content-Type', row.mime_type || mimeOf(row.file_name))
-    ctx.res.setHeader('Content-Length', String(info.size))
-    ctx.res.setHeader('Content-Disposition', contentDisposition(disposition, row.file_name))
-    ctx.res.setHeader('X-Content-Type-Options', 'nosniff')
-    try {
-      await pipeline(createReadStream(filePath), ctx.res)
-    } catch {
-      if (!ctx.res.writableEnded) ctx.res.end()
-    }
+    await streamFileWithRange(
+      ctx,
+      filePath,
+      info.size,
+      row.mime_type || mimeOf(row.file_name),
+      disposition,
+      row.file_name,
+    )
     return
   }
 
@@ -541,16 +602,7 @@ async function handleFilePreview(ctx: ApiContext): Promise<void> {
     if (!(await pathIsFile(physicalPath))) throw ctx.fail(404, '文件不存在')
     const info = await stat(physicalPath)
     const filename = basename(relPath.replace(/\\/g, '/')) || 'file.bin'
-    ctx.res.statusCode = 200
-    ctx.res.setHeader('Content-Type', mimeOf(filename))
-    ctx.res.setHeader('Content-Length', String(info.size))
-    ctx.res.setHeader('Content-Disposition', contentDisposition(disposition, filename))
-    ctx.res.setHeader('X-Content-Type-Options', 'nosniff')
-    try {
-      await pipeline(createReadStream(physicalPath), ctx.res)
-    } catch {
-      if (!ctx.res.writableEnded) ctx.res.end()
-    }
+    await streamFileWithRange(ctx, physicalPath, info.size, mimeOf(filename), disposition, filename)
     return
   }
 
@@ -606,6 +658,7 @@ export function createApp(ctx: AppContext): { server: Server; handler: (req: Inc
   registerChatRoutes(router, appCtx)
   registerDraftsRoutes(router, appCtx)
   registerLedgerRoutes(router, appCtx)
+  registerCustomRecordsRoutes(router, appCtx)
   registerFinanceExtRoutes(router, appCtx)
   registerCertsRoutes(router, appCtx)
   registerTemplatesRoutes(router, appCtx)
@@ -638,6 +691,55 @@ export function createApp(ctx: AppContext): { server: Server; handler: (req: Inc
       if (status >= 400 && status < 600) throw ctx.fail(status, String(err?.message ?? '预览失败'))
       throw ctx.fail(400, String(err?.message ?? '预览失败'))
     }
+  })
+
+  // PDF 稳定图片翻页渲染（当浏览器 iframe 受限或用户点击「高清图片模式」时使用）
+  router.add('GET', '/api/files/pdf-pages', async (ctx) => {
+    const user = ctx.requireUser()
+    const sourceRef = (ctx.query.get('source_ref') ?? ctx.query.get('ref') ?? '').trim()
+    if (!sourceRef) throw ctx.fail(400, '缺少 source_ref 参数')
+    try {
+      const source = await resolvePreviewSource(ctx.db, ctx.dataDir, user, sourceRef)
+      if (!source.physicalPath) throw ctx.fail(400, '请先解压或下载该压缩包内 PDF 后查看')
+      const pageCount = await getPdfPageCount(source.physicalPath)
+      ctx.ok({ sourceRef, pageCount })
+    } catch (err: any) {
+      const status = Number(err?.status)
+      if (status >= 400 && status < 600) throw ctx.fail(status, String(err?.message ?? '读取 PDF 页数失败'))
+      throw ctx.fail(400, String(err?.message ?? '读取 PDF 页数失败'))
+    }
+  })
+
+  router.add('GET', '/api/files/pdf-page', async (ctx) => {
+    const user = ctx.requireUser()
+    const sourceRef = (ctx.query.get('source_ref') ?? ctx.query.get('ref') ?? '').trim()
+    const page = Number(ctx.query.get('page') ?? '1')
+    if (!sourceRef) throw ctx.fail(400, '缺少 source_ref 参数')
+    try {
+      const source = await resolvePreviewSource(ctx.db, ctx.dataDir, user, sourceRef)
+      if (!source.physicalPath) throw ctx.fail(400, '请先解压或下载该压缩包内 PDF 后查看')
+      const info = await stat(source.physicalPath)
+      const buf = await renderPdfPagePng(
+        source.physicalPath,
+        page,
+        `${sourceRef}:${info.size}:${Math.floor(info.mtimeMs)}`,
+      )
+      ctx.res.statusCode = 200
+      ctx.res.setHeader('Content-Type', 'image/png')
+      ctx.res.setHeader('Content-Length', String(buf.length))
+      ctx.res.setHeader('Cache-Control', 'private, max-age=300')
+      ctx.res.end(buf)
+    } catch (err: any) {
+      const status = Number(err?.status)
+      if (status >= 400 && status < 600) throw ctx.fail(status, String(err?.message ?? '渲染 PDF 页面失败'))
+      throw ctx.fail(400, String(err?.message ?? '渲染 PDF 页面失败'))
+    }
+  })
+
+  router.add('GET', '/api/files/preview-config', async (ctx) => {
+    ctx.requireUser()
+    const externalUrl = String(process.env.OFFICE_PREVIEW_URL ?? '').trim()
+    ctx.ok({ externalPreviewUrl: externalUrl })
   })
 
   const handleApiRequest = async (

@@ -39,8 +39,8 @@ export const componentsCss = String.raw`
 .tv-chip{display:inline-flex;align-items:center;gap:5px;border:1px solid var(--border);background:var(--card);border-radius:999px;padding:4px 11px;font-size:12.5px;cursor:pointer;color:var(--text);transition:all 150ms cubic-bezier(0.2,0,0,1)}
 .tv-chip:hover{border-color:var(--primary);color:var(--primary)}
 .tv-chip.active{background:var(--primary-soft);border-color:var(--primary);color:var(--primary);font-weight:600}
-.tv-tabs{display:flex;gap:4px;border-bottom:1px solid var(--border);flex-wrap:wrap}
-.tv-tab{border:none;background:transparent;padding:8px 14px;font-size:14px;cursor:pointer;color:var(--muted);border-bottom:2px solid transparent;margin-bottom:-1px;transition:all 150ms cubic-bezier(0.2,0,0,1)}
+.tv-tabs{display:flex;gap:4px;border-bottom:1px solid var(--border);flex-wrap:nowrap;overflow-x:auto;scrollbar-width:thin;-webkit-overflow-scrolling:touch}
+.tv-tab{border:none;background:transparent;padding:8px 14px;font-size:14px;cursor:pointer;color:var(--muted);border-bottom:2px solid transparent;margin-bottom:-1px;white-space:nowrap;flex:0 0 auto;transition:all 150ms cubic-bezier(0.2,0,0,1)}
 .tv-tab:hover{color:var(--text)}
 .tv-tab.active{color:var(--primary);border-bottom-color:var(--primary);font-weight:600}
 .tv-progress{height:8px;background:var(--border);border-radius:999px;overflow:hidden}
@@ -115,6 +115,9 @@ export const componentsCss = String.raw`
 .tv-msg-status:empty,.tv-msg-draft:empty,.tv-msg-cites:empty,.tv-msg-cards:empty,.tv-msg-acts:empty{display:none}
 .tv-chat-card{margin-top:8px;padding:10px;background:var(--card);border:1px solid var(--border);border-radius:var(--radius-sm)}
 .tv-draft-fields{display:grid;gap:8px;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));margin:8px 0}
+.tv-flex-box{margin:8px 0;padding:8px 10px;background:var(--surface-2);border:1px solid var(--border);border-radius:var(--radius-sm)}.tv-li-sm{min-width:0;text-align:right}
+.tv-li-row{display:grid;grid-template-columns:minmax(130px,2fr) 64px 56px 76px 76px minmax(110px,1.5fr) auto;gap:5px;align-items:center}
+.tv-kv-row{display:grid;grid-template-columns:minmax(120px,1fr) minmax(160px,2fr) auto;gap:5px;align-items:center}@media (max-width:720px){.tv-li-row,.tv-kv-row{grid-template-columns:1fr 1fr}}
 /* 部门记忆 Diff 卡片 */
 .tv-diff-box{display:flex;flex-direction:column;margin-top:8px;border:1px solid var(--border);border-radius:var(--radius-sm);overflow:hidden;font-family:var(--font-mono);font-size:12px;max-height:300px;overflow-y:auto}
 .tv-diff-line{display:flex;gap:8px;padding:3px 10px;line-height:1.55;white-space:pre-wrap;word-break:break-word}
@@ -287,12 +290,8 @@ export const componentsCss = String.raw`
   .tv-model-fields{grid-template-columns:1fr;overflow-x:auto}
   .tv-model-input-wide,.tv-model-wide{min-width:360px}
   .tv-diag-key{flex:0 0 56px}
-  .tv-help-btn-label{display:none}
-  #tv-help-btn{padding:5px 9px}
-  .tv-help-drawer{width:100vw;max-width:100vw}
-  .tv-view-as-select{max-width:104px;height:28px}
-  .tv-view-as-inner{padding:6px 10px}
-  #tv-topbar{gap:6px;padding:0 10px}
-  #tv-user-chip{display:none}
+  .tv-help-btn-label{display:none}#tv-help-btn{padding:5px 9px}.tv-help-drawer{width:100vw;max-width:100vw}
+  .tv-view-as-select{max-width:104px;height:28px}.tv-view-as-inner{padding:6px 10px}
+  #tv-topbar{gap:6px;padding:0 10px}#tv-user-chip{display:none}
 }
 `

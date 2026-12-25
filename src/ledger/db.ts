@@ -268,7 +268,7 @@ CREATE TABLE IF NOT EXISTS pending_drafts (
   file_hash TEXT NOT NULL DEFAULT '',
   business_fp TEXT NOT NULL DEFAULT '',
   duplicate_warning TEXT NOT NULL DEFAULT '',
-  record_type TEXT NOT NULL CHECK(record_type IN ('contract','invoice','payment','quote','expiration','kb_doc')),
+  record_type TEXT NOT NULL CHECK(record_type IN ('contract','invoice','payment','quote','expiration','kb_doc','custom')),
   summary TEXT NOT NULL,
   fields_json TEXT NOT NULL,
   candidates_json TEXT NOT NULL DEFAULT '[]',
@@ -281,6 +281,37 @@ CREATE TABLE IF NOT EXISTS pending_drafts (
   resolved_at INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_drafts_status ON pending_drafts(status, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS custom_categories (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  code TEXT NOT NULL UNIQUE,
+  name TEXT NOT NULL,
+  description TEXT NOT NULL DEFAULT '',
+  icon TEXT NOT NULL DEFAULT 'tag',
+  schema_json TEXT NOT NULL DEFAULT '[]',
+  auto_created INTEGER NOT NULL DEFAULT 0,
+  created_by TEXT NOT NULL DEFAULT 'system',
+  created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS custom_records (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  category_code TEXT NOT NULL,
+  title TEXT NOT NULL,
+  summary TEXT NOT NULL DEFAULT '',
+  amount REAL,
+  record_date TEXT NOT NULL DEFAULT '',
+  counterparty TEXT NOT NULL DEFAULT '',
+  fields_json TEXT NOT NULL DEFAULT '{}',
+  line_items_json TEXT NOT NULL DEFAULT '[]',
+  note TEXT NOT NULL DEFAULT '',
+  source_ref TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'active',
+  created_by TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_custom_records_cat ON custom_records(category_code, updated_at DESC);
 
 -- ==================== 6. 对话、反馈、加密配置与审计 ====================
 CREATE TABLE IF NOT EXISTS chat_sessions (
@@ -646,6 +677,61 @@ const VERSION_CHAIN_MIGRATE_COLUMNS: Array<[string, string]> = [
   ['is_latest', `INTEGER NOT NULL DEFAULT 1`],
 ]
 
+// 灵活扩展字段与明细项（quotes / contracts / invoices / payments / expirations）
+const FLEX_META_MIGRATE_COLUMNS: Array<[string, string]> = [
+  ['category', `TEXT NOT NULL DEFAULT ''`],
+  ['line_items_json', `TEXT NOT NULL DEFAULT '[]'`],
+  ['extra_fields_json', `TEXT NOT NULL DEFAULT '{}'`],
+]
+
+function ensurePendingDraftsAllowsCustom(db: Db): void {
+  const row = db
+    .prepare(`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'pending_drafts'`)
+    .get() as { sql?: string } | undefined
+  if (!row?.sql || row.sql.includes("'custom'")) return
+  db.pragma('foreign_keys = OFF')
+  try {
+    db.transaction(() => {
+      db.exec(`
+        CREATE TABLE pending_drafts_v2 (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          source_origin TEXT NOT NULL CHECK(source_origin IN ('chat','upload','nas_auto')),
+          space_id INTEGER REFERENCES mount_spaces(id) ON DELETE SET NULL,
+          source_ref TEXT NOT NULL DEFAULT '',
+          file_hash TEXT NOT NULL DEFAULT '',
+          business_fp TEXT NOT NULL DEFAULT '',
+          duplicate_warning TEXT NOT NULL DEFAULT '',
+          record_type TEXT NOT NULL CHECK(record_type IN ('contract','invoice','payment','quote','expiration','kb_doc','custom')),
+          summary TEXT NOT NULL,
+          fields_json TEXT NOT NULL,
+          candidates_json TEXT NOT NULL DEFAULT '[]',
+          suggested_contract_id INTEGER,
+          confidence REAL NOT NULL DEFAULT 0,
+          status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','confirmed','discarded')),
+          confirmed_record_id INTEGER,
+          created_by TEXT NOT NULL,
+          created_at INTEGER NOT NULL,
+          resolved_at INTEGER
+        );
+        INSERT INTO pending_drafts_v2 (
+          id, source_origin, space_id, source_ref, file_hash, business_fp, duplicate_warning,
+          record_type, summary, fields_json, candidates_json, suggested_contract_id, confidence,
+          status, confirmed_record_id, created_by, created_at, resolved_at
+        ) SELECT
+          id, source_origin, space_id, source_ref, file_hash, business_fp, duplicate_warning,
+          record_type, summary, fields_json, candidates_json, suggested_contract_id, confidence,
+          status, confirmed_record_id, created_by, created_at, resolved_at
+        FROM pending_drafts;
+        DROP TABLE pending_drafts;
+        ALTER TABLE pending_drafts_v2 RENAME TO pending_drafts;
+        CREATE INDEX IF NOT EXISTS idx_drafts_status ON pending_drafts(status, created_at DESC);
+      `)
+    })()
+  } finally {
+    db.pragma('foreign_keys = ON')
+  }
+}
+
 function ensureColumns(db: Db, table: string, columns: Array<[string, string]>): void {
   const existing = new Set(
     (db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>).map((c) => c.name),
@@ -692,6 +778,15 @@ export function initSchema(db: Db, now: number = Date.now()): void {
   ensureColumns(db, 'kb_documents', VERSION_CHAIN_MIGRATE_COLUMNS)
   ensureColumns(db, 'company_certs', VERSION_CHAIN_MIGRATE_COLUMNS)
   ensureColumns(db, 'registered_staff', VERSION_CHAIN_MIGRATE_COLUMNS)
+  ensureColumns(db, 'quotes', FLEX_META_MIGRATE_COLUMNS)
+  ensureColumns(db, 'contracts', FLEX_META_MIGRATE_COLUMNS)
+  ensureColumns(db, 'invoices', FLEX_META_MIGRATE_COLUMNS)
+  ensureColumns(db, 'payments', FLEX_META_MIGRATE_COLUMNS)
+  ensureColumns(db, 'expirations', [
+    ['line_items_json', `TEXT NOT NULL DEFAULT '[]'`],
+    ['extra_fields_json', `TEXT NOT NULL DEFAULT '{}'`],
+  ])
+  ensurePendingDraftsAllowsCustom(db)
   migrateDepartmentRoles(db)
   seedDefaults(db, now)
   migrateLegacySettings(db)

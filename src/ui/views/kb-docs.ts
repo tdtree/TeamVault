@@ -45,7 +45,8 @@ function kbSpaceOptionsHtml(selectedId,spaces){
 function kbDocItemHtml(d,manage){
   var isNas=kbDocIsNas(d);
   var active=Number(kbState.activeId)===Number(d.id);
-  var html='<div class="tv-row" data-doc-open="'+esc(d.id)+'" style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;padding:6px 8px;border-bottom:1px solid #F1F5F9;cursor:pointer'+(active?';background:#EEF4FF':'')+'">';
+  var pvAttr=(isNas&&d.source_path)?(' data-preview-ref="'+esc('nas:'+String(d.space_id||'')+':'+String(d.source_path))+'" data-preview-title="'+esc(d.title||'原件预览')+'"'):'';
+  var html='<div class="tv-row" data-doc-open="'+esc(d.id)+'"'+pvAttr+' style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;padding:6px 8px;border-bottom:1px solid #F1F5F9;cursor:pointer'+(active?';background:#EEF4FF':'')+'">';
   html+='<b style="flex:1;min-width:120px">'+esc(d.title||'未命名文档')+'</b>';
   html+='<span class="tv-badge">'+esc(d.category||'通用')+'</span>';
   html+='<span class="tv-badge '+(isNas?'amber':'blue')+'">'+(isNas?'来自 NAS 挂载资料':'网页手写文档')+'</span>';

@@ -27,22 +27,31 @@ function resolveToday(today?: string): string {
 
 export const EXTRACTION_SYSTEM = `你是企业台账信息抽取助手。严格按以下规则执行：
 1. 只输出一个 JSON 对象，禁止输出 Markdown 代码块、解释或任何其他文字。
-2. JSON 结构固定为：{"record_type":"contract|invoice|payment|quote|expiration|none","confidence":0到1之间的小数,"summary":"一句话中文摘要","fields":{...},"note":"可选说明"}
-3. 金额、日期、编号、公司/人名必须逐字来自原文，禁止心算、换算、四舍五入、推断或编造；原文未出现的字段设为 null，不要因为个别字段缺失就丢弃整条记录或改写为 "none"。
-4. 只有原文完全不是合同、发票、收款、报价、到期中的任一种（如纯闲聊）时，record_type 才为 "none"，fields 为 {}。
-5. fields 字段要求（金额只输出纯数字，不带货币符号与千分位；日期为 YYYY-MM-DD；缺失项填 null）：
-   - contract（合同）: contract_no? / customer_name（客户名称） / project_name（项目名称） / signing_entity?（签约主体） / total_amount（合同总额） / sign_date? / note?
-   - invoice（发票）: invoice_no（发票号） / buyer_name（购买方名称） / amount（开票金额） / issue_date（开票日期） / issuer_entity?（开票主体） / contract_no? / note?
-   - payment（收款/付款）: payer_name（付款方名称） / amount（金额） / pay_date（收款日期） / receiver_entity?（收款主体） / contract_no? / note?
-   - quote（报价）: customer_name（客户名称） / project_or_product（项目或产品） / amount（报价金额） / quoted_date（报价日期，原文未写时填 null，系统会自动默认今日） / tax_note? / owner_name? / note?
-   - expiration（到期）: target_name（到期对象） / category?（如人员证书/资质/合同） / expire_date（到期日期） / remind_days? / owner_name? / note?
-6. summary 用简洁中文概括这条记录（含关键对象与金额/日期原文），confidence 反映抽取可信度（0-1）。`
+2. JSON 结构固定为：
+{"record_type":"contract|invoice|payment|quote|expiration|custom|none","custom_category_name":"仅custom时填短中文分类名","category":"业务子分类(可选)","confidence":0到1之间的小数,"summary":"一句话中文摘要","fields":{...},"line_items":[{"name":"项次名称","qty":null,"unit":"","unit_price":null,"amount":null,"spec":"说明"}],"extra_fields":{"任意项次名":"对应内容"},"note":"重要补充与无法归类的原文信息"}
+3. 金额、日期、编号、公司/人名必须逐字来自原文，禁止编造；原文未出现的必填字段设为 null，不要因为个别字段缺失就丢弃整条记录或改写为 "none"。
+4. 金额规则：
+   - 出现总金额（如 "18300"、"1.83万"、"18,300元"、"一万八千三"）时，换算为纯数字填入 amount / total_amount。
+   - 若用户列举了多项内容及各自单价/小计，把每项完整放入 line_items（绝不丢明细），未明确写总价时 amount 填 null，由人工核对确认。
+5. 灵活变通规则（非常重要）：
+   - 只要原文提到多个子项/工作内容（如“做四个内容：效果图、冲孔铝板结构图、接电大样、盖章图审”），必须逐项拆入 line_items！
+   - 遇到内置字段放不下的关键信息（如专业负责人、交付要求、付款方式、工期、联系人、盖章要求、税票细节等），全部放入 extra_fields（自由键值对）和 note，绝不丢失！
+   - 若明显是业务记录但不属于合同/发票/收款/报价/到期（如投标保证金、报销登记、印章借用、车辆维修、物业费、合作协议等），请设 record_type 为 "custom"，并在 custom_category_name 给出简洁中文分类名（优先复用提示中的已有分类，没有合适分类时建议新分类名）。
+6. 只有原文完全不是业务记录（如纯闲聊/问候/纯粹提问）时，record_type 才为 "none"，fields 为 {}。
+7. fields 字段要求（金额纯数字，日期 YYYY-MM-DD；缺失项填 null）：
+   - contract（合同）: contract_no? / customer_name / project_name / signing_entity? / total_amount / sign_date? / category? / note?
+   - invoice（发票）: invoice_no / buyer_name / amount / issue_date / issuer_entity? / contract_no? / category? / note?
+   - payment（收款/付款）: payer_name / amount / pay_date / receiver_entity? / contract_no? / category? / note?
+   - quote（报价）: customer_name / project_or_product / amount / quoted_date（未写填 null，系统默认今日） / tax_note? / owner_name? / category? / note?
+   - expiration（到期）: target_name / category? / expire_date / remind_days? / owner_name? / note?
+   - custom（动态分类记录）: title / counterparty? / amount? / record_date? / category? / note?`
 
 export interface ExtractionPromptInput {
   text: string
   today?: string
   hints?: string[]
   fileName?: string
+  existingCategories?: string[]
 }
 
 export function buildExtractionMessages(input: ExtractionPromptInput): PromptMessage[] {
@@ -50,14 +59,18 @@ export function buildExtractionMessages(input: ExtractionPromptInput): PromptMes
   const hints = Array.isArray(input.hints)
     ? input.hints.map((h) => String(h ?? '').trim()).filter(Boolean)
     : []
+  const existingCats = Array.isArray(input.existingCategories)
+    ? input.existingCategories.map((c) => String(c ?? '').trim()).filter(Boolean)
+    : []
   const fileName = String(input.fileName ?? '').trim()
   const lines: string[] = [`TODAY=${today}`]
   if (fileName) lines.push(`文件名=${fileName}`)
   if (hints.length > 0) lines.push(`提示类型=${hints.join(', ')}`)
+  if (existingCats.length > 0) lines.push(`已有自定义分类=${existingCats.join('、')}`)
   lines.push('--- 原文开始 ---')
   lines.push(String(input.text ?? '').trim())
   lines.push('--- 原文结束 ---')
-  lines.push('请只输出上述规定的一个 JSON 对象，金额与日期必须逐字来自原文，资料不足时 record_type 用 "none"。')
+  lines.push('请只输出规定的一个 JSON 对象，保留全部明细项（line_items）、扩展项次（extra_fields）和重要备注（note），未出现的金额或日期设为 null。')
   return [
     { role: 'system', content: EXTRACTION_SYSTEM },
     { role: 'user', content: lines.join('\n') },
@@ -84,12 +97,12 @@ export function buildDraftUpdateMessages(input: DraftUpdatePromptInput): PromptM
     `当前缺失必填项=${JSON.stringify(input.missingFields ?? [])}`,
     `历史原始输入=${JSON.stringify(input.rawInputs ?? [])}`,
     `本轮用户补充=${String(input.newMessage ?? '').trim()}`,
-    '请只输出一个 JSON 对象：{"fields":{...}}，仅包含本轮新增或明确修改的字段（金额用纯数字，日期 YYYY-MM-DD；不要编造用户没说的值）。',
+    '请只输出一个 JSON 对象：{"fields":{...},"line_items":[...],"extra_fields":{...}}，仅包含本轮新增或明确修改的字段/明细项/扩展项次（金额用纯数字，日期 YYYY-MM-DD；不要编造用户没说的值）。',
   ]
   return [
     {
       role: 'system',
-      content: '你是企业台账草稿续填助手。只输出一个 JSON 对象 {"fields":{...}}，严禁编造数字或日期。',
+      content: '你是企业台账草稿续填助手。只输出一个 JSON 对象 {"fields":{...},"line_items":[...],"extra_fields":{...}}，严禁编造数字或日期。',
     },
     { role: 'user', content: lines.join('\n') },
   ]
@@ -132,6 +145,8 @@ JSON 结构固定为：{"intent":"query|ingest|draft_update|agent_task|smalltalk
 11. search_registered_staff：查询注册人员（仅返回脱敏身份证号）。args: {"search"?:姓名/专业/证书号/注册单位,"specialty"?:专业,"status"?:"active"|"renewing"|"inactive","limit"?:数字}
 12. search_employees：查询员工花名册（入职/试用期/合同到期）。args: {"search"?:姓名/岗位/部门代码,"departmentCode"?:部门代码,"status"?:"active"|"probation"|"resigned","limit"?:数字}
 13. list_all_expirations：一次汇总全部到期与逾期事项（注册人员、公司资质、员工合同、逾期收款节点、超期未回款合同、到期台账）。args: {"withinDays"?:剩余天数,"limit"?:数字}
+14. list_custom_categories：查询全部自定义业务分类（含 AI 自动创建的新分类）。args: {}
+15. search_custom_records：查询任意自定义业务分类下的记录（含明细项次、扩展字段与备注）。args: {"category"?:分类名或代码,"search"?:关键词,"limit"?:数字}
 
 规则：金额只能来自工具结果；不要编造参数；不需要参数时 args 用 {}。`
 

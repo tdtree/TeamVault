@@ -17,6 +17,7 @@ import {
   type QuoteQueryOptions,
 } from '../../ledger/queries.js'
 import { renewExpiration, setInvoiceStatus } from '../../ledger/drafts.js'
+import { normalizeExtraFields, normalizeLineItems } from '../../ledger/custom-records.js'
 import { writeAuditLog } from '../../ledger/db.js'
 import type {
   ContractMilestoneRow,
@@ -819,7 +820,20 @@ export function registerLedgerRoutes(router: Router, _appCtx: AppContext): void 
       },
       opts,
     )
-    ctx.ok(rows)
+    const hydrated = rows.map((r: any) => {
+      let lineItems: unknown[] = []
+      let extraFields: Record<string, string> = {}
+      try {
+        const parsed = JSON.parse(String(r.line_items_json || '[]'))
+        if (Array.isArray(parsed)) lineItems = parsed
+      } catch { /* ignore */ }
+      try {
+        const parsed = JSON.parse(String(r.extra_fields_json || '{}'))
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) extraFields = parsed
+      } catch { /* ignore */ }
+      return { ...r, line_items: lineItems, extra_fields: extraFields }
+    })
+    ctx.ok(hydrated)
   })
 
   router.add('POST', '/api/quotes', async (ctx) => {
@@ -837,12 +851,15 @@ export function registerLedgerRoutes(router: Router, _appCtx: AppContext): void 
       const businessFp =
         asText(body?.business_fp ?? body?.businessFp) ||
         computeBusinessFp('quote', { customer_name: customerName, amount, quoted_date: quotedDate })
+      const category = asText(body?.category)
+      const lineItemsJson = JSON.stringify(normalizeLineItems(body?.line_items ?? body?.lineItems))
+      const extraFieldsJson = JSON.stringify(normalizeExtraFields(body?.extra_fields ?? body?.extraFields))
       const now = ctx.nowMs()
       const info = ctx.db
         .prepare(
           `INSERT INTO quotes (customer_name, project_or_product, amount, tax_note, quoted_date,
-             owner_name, source_ref, business_fp, note, created_by, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+             owner_name, source_ref, business_fp, note, category, line_items_json, extra_fields_json, created_by, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           customerName,
@@ -854,6 +871,9 @@ export function registerLedgerRoutes(router: Router, _appCtx: AppContext): void 
           asText(body?.source_ref ?? body?.sourceRef),
           businessFp,
           asText(body?.note),
+          category,
+          lineItemsJson,
+          extraFieldsJson,
           user.username,
           now,
         )
@@ -920,11 +940,21 @@ export function registerLedgerRoutes(router: Router, _appCtx: AppContext): void 
       const businessFp =
         asText(body?.business_fp ?? body?.businessFp) ||
         computeBusinessFp('quote', { customer_name: customerName, amount, quoted_date: quotedDate })
+      const category = hasOwn(body, 'category') ? asText(body?.category) : String(existing.category ?? '')
+      const lineItemsJson =
+        hasOwn(body, 'line_items') || hasOwn(body, 'lineItems')
+          ? JSON.stringify(normalizeLineItems(body?.line_items ?? body?.lineItems))
+          : String(existing.line_items_json ?? '[]')
+      const extraFieldsJson =
+        hasOwn(body, 'extra_fields') || hasOwn(body, 'extraFields')
+          ? JSON.stringify(normalizeExtraFields(body?.extra_fields ?? body?.extraFields))
+          : String(existing.extra_fields_json ?? '{}')
       const now = ctx.nowMs()
       ctx.db
         .prepare(
           `UPDATE quotes SET customer_name = ?, project_or_product = ?, amount = ?, tax_note = ?,
-             quoted_date = ?, owner_name = ?, source_ref = ?, business_fp = ?, note = ?
+             quoted_date = ?, owner_name = ?, source_ref = ?, business_fp = ?, note = ?,
+             category = ?, line_items_json = ?, extra_fields_json = ?
            WHERE id = ?`,
         )
         .run(
@@ -937,6 +967,9 @@ export function registerLedgerRoutes(router: Router, _appCtx: AppContext): void 
           sourceRef,
           businessFp,
           note,
+          category,
+          lineItemsJson,
+          extraFieldsJson,
           id,
         )
       writeAuditLog(

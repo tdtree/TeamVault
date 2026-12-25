@@ -10,6 +10,8 @@ var BT = String.fromCharCode(96);
 var FENCE = new RegExp('^\\s*' + BT + BT + BT);
 var INLINE_CODE = new RegExp(BT + '([^' + BT + ']+)' + BT, 'g');
 var IMG=['png','jpg','jpeg','webp','gif','bmp','svg'];
+var VIDEO=['mp4','webm','mov','m4v','mkv','avi'];
+var AUDIO=['mp3','wav','m4a','ogg','aac','flac','opus'];
 var DOC=['md','markdown','docx','doc','pptx','ppt'];
 var CODE=['txt','json','log','xml','yaml','yml','sql'];
 function escAttr(v){ return esc(v).replace(/\n/g,' '); }
@@ -23,6 +25,8 @@ function classify(ref, title){
   var e=extOf(title);
   if(!e)e=extOf(String(ref||'').split('::').pop());
   if(IMG.indexOf(e)>=0)return {ext:e,kind:'image'};
+  if(VIDEO.indexOf(e)>=0)return {ext:e,kind:'video'};
+  if(AUDIO.indexOf(e)>=0)return {ext:e,kind:'audio'};
   if(e==='pdf')return {ext:e,kind:'pdf'};
   if(e==='xlsx'||e==='xls'||e==='csv')return {ext:e,kind:'sheet'};
   if(DOC.indexOf(e)>=0)return {ext:e,kind:'doc'};
@@ -189,8 +193,18 @@ function mdToHtml(src){
   }
   return out.join('\n');
 }
+function mediaHtml(kind, ref){
+  var url=previewUrl(ref,false);
+  if(kind==='video')return '<video controls playsinline preload="metadata" src="'+esc(url)+'" style="width:100%;max-height:66vh;border-radius:8px;background:#000"></video>';
+  if(kind==='audio')return '<div style="padding:24px 12px"><audio controls preload="metadata" src="'+esc(url)+'" style="width:100%"></audio></div>';
+  return '<iframe title="PDF 预览" src="'+esc(url)+'" style="width:100%;height:66vh;border:1px solid var(--border);border-radius:8px;background:#fff"></iframe>';
+}
+function pdfPageHtml(ref, page){
+  var url='/api/files/pdf-page?source_ref='+encodeURIComponent(String(ref||''))+'&page='+Number(page||1);
+  return '<div style="overflow:auto;max-height:66vh;text-align:center;background:var(--surface-2);padding:8px;border-radius:8px"><img alt="PDF 第 '+Number(page||1)+' 页" src="'+esc(url)+'" style="max-width:100%;height:auto;border-radius:4px;box-shadow:var(--shadow-sm)"></div>';
+}
 TV.fpExt={escAttr:escAttr,extOf:extOf,classify:classify,previewUrl:previewUrl,bytesText:bytesText,
   timeText:timeText,tableHtml:tableHtml,sheetsOf:sheetsOf,sheetTabsHtml:sheetTabsHtml,binaryHtml:binaryHtml,
-  mdToHtml:mdToHtml};
+  mdToHtml:mdToHtml,mediaHtml:mediaHtml,pdfPageHtml:pdfPageHtml};
 })();
 `

@@ -178,6 +178,18 @@ export function mergeDraftFields(
   for (const [k, v] of Object.entries(patch ?? {})) {
     if (v === undefined || v === null) continue
     if (typeof v === 'string' && v.trim() === '') continue
+    if (k === 'extra_fields' && typeof v === 'object' && !Array.isArray(v)) {
+      const prevExtra =
+        out.extra_fields && typeof out.extra_fields === 'object' && !Array.isArray(out.extra_fields)
+          ? out.extra_fields
+          : {}
+      out.extra_fields = { ...prevExtra, ...v }
+      continue
+    }
+    if (k === 'line_items' && Array.isArray(v)) {
+      if (v.length > 0) out.line_items = v
+      continue
+    }
     out[k] = typeof v === 'string' ? v.trim() : v
   }
   return out

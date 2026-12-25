@@ -25,6 +25,7 @@ import {
   type DraftValidationStatus,
 } from './draft-validator.js'
 import { mergeDraftFields, type PendingDraftState } from './pending-draft-state.js'
+import { listCustomCategories, normalizeExtraFields, normalizeLineItems } from '../ledger/custom-records.js'
 
 // ==================== 对外类型（跨 agent 契约） ====================
 
@@ -111,9 +112,10 @@ const RECORD_LABEL: Record<string, string> = {
   quote: '报价',
   expiration: '到期',
   kb_doc: '知识库文档',
+  custom: '自定义业务记录',
 }
 
-const VALID_EXTRACT_TYPES = new Set(['contract', 'invoice', 'payment', 'quote', 'expiration'])
+const VALID_EXTRACT_TYPES = new Set(['contract', 'invoice', 'payment', 'quote', 'expiration', 'custom'])
 const DEFAULT_DATA_DIR = 'data'
 
 function resolveDataDir(explicit?: string): string {
@@ -137,16 +139,19 @@ function clampConfidence(raw: unknown): number {
 }
 
 function fallbackSummary(type: string, fields: Record<string, any>, missing: string[] = []): string {
-  const label = RECORD_LABEL[type] ?? type
+  const label = type === 'custom' ? (textOf(fields.custom_category_name) || textOf(fields.category) || '自定义业务') : (RECORD_LABEL[type] ?? type)
   const subject =
     textOf(fields.customer_name) ||
     textOf(fields.buyer_name) ||
     textOf(fields.payer_name) ||
     textOf(fields.target_name) ||
+    textOf(fields.counterparty) ||
+    textOf(fields.title) ||
     ''
   const extra =
     textOf(fields.project_name) ||
     textOf(fields.project_or_product) ||
+    (textOf(fields.counterparty) && textOf(fields.title) ? textOf(fields.title) : '') ||
     (typeof fields.amount === 'number' ? `金额 ${fields.amount}` : '') ||
     (typeof fields.total_amount === 'number' ? `金额 ${fields.total_amount}` : '') ||
     textOf(fields.expire_date) ||
@@ -202,10 +207,10 @@ function heuristicPatchFields(draftType: string, text: string, today: string, mi
     }
   }
 
-  // 金额提取（支持 3500 / 3500元 / 1.5万）
-  const wanMatch = /(\d+(?:\.\d+)?)\s*万(?:元)?/.exec(t)
-  const yuanMatch = /(?:金额|总价|总额|报价|价格|￥|¥)?\s*(\d+(?:,\d{3})*(?:\.\d+)?)\s*(?:元|块)/.exec(t)
-  const pureNumMatch = /^\s*￥?¥?\s*(\d+(?:,\d{3})*(?:\.\d+)?)\s*$/.exec(t)
+  // 金额提取（支持 3500 / 3500元 / 1.83万 / 2.5w / 一万八千三）
+  const wanMatch = /(\d+(?:\.\d+)?)\s*(?:万|w|W)(?:元|圆|块)?/.exec(t)
+  const yuanMatch = /(?:金额|总价|总额|总费用|报价|价格|￥|¥)?\s*(\d+(?:,\d{3})*(?:\.\d+)?)\s*(?:元|圆|块)/.exec(t)
+  const pureNumMatch = /^\s*￥?¥?\s*(\d+(?:,\d{3})*(?:\.\d+)?|[零〇一壹二贰两三叁四肆五伍六陆七柒八捌九玖十拾百佰千仟万]+)\s*(?:元|圆|块)?\s*$/.exec(t)
   let amount: number | null = null
   if (wanMatch) {
     const n = Number(wanMatch[1])
@@ -292,11 +297,18 @@ export async function extractLedgerFromText(
 
   let raw: string
   try {
+    let existingCategories: string[] = []
+    try {
+      existingCategories = listCustomCategories(db).map((c) => c.name)
+    } catch {
+      existingCategories = []
+    }
     const messages = buildExtractionMessages({
       text,
       today,
       hints: input.hints,
       fileName: input.fileName,
+      existingCategories,
     })
     raw = await llm.chat(messages, { temperature: 0, maxTokens: 2000 })
   } catch (err: any) {
@@ -335,10 +347,25 @@ export async function extractLedgerFromText(
 
   const rawFields =
     parsed.fields && typeof parsed.fields === 'object' && !Array.isArray(parsed.fields)
-      ? (parsed.fields as Record<string, any>)
+      ? ({ ...(parsed.fields as Record<string, any>) } as Record<string, any>)
       : {}
   const note = textOf(parsed.note)
   if (note && !rawFields.note) rawFields.note = note
+  // 透传顶层明细项次、扩展项次与自动归类结果
+  const topLineItems = normalizeLineItems(parsed.line_items ?? parsed.lineItems ?? rawFields.line_items ?? rawFields.items)
+  if (topLineItems.length > 0) rawFields.line_items = topLineItems
+  const topExtraFields = normalizeExtraFields(
+    parsed.extra_fields ?? parsed.extraFields ?? rawFields.extra_fields ?? rawFields.custom_fields,
+  )
+  if (Object.keys(topExtraFields).length > 0) rawFields.extra_fields = topExtraFields
+  const topCategory = textOf(parsed.custom_category_name) || textOf(parsed.category) || textOf(rawFields.category)
+  if (topCategory && !rawFields.category) rawFields.category = topCategory
+  if (recordType === 'custom' && topCategory && !rawFields.custom_category_name) {
+    rawFields.custom_category_name = topCategory
+  }
+  if (recordType === 'custom' && !textOf(rawFields.title)) {
+    rawFields.title = textOf(parsed.title) || textOf(parsed.summary) || text.slice(0, 30)
+  }
 
   // Draft 宽进校验（自动兜底补全 quoted_date / department；缺项置 null 写入 missing_fields）
   const validated = validateDraft(recordType, rawFields, { department, today })
@@ -505,8 +532,17 @@ export async function applyDraftSupplement(
       if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
         const candidate =
           parsed.fields && typeof parsed.fields === 'object' && !Array.isArray(parsed.fields)
-            ? parsed.fields
-            : parsed
+            ? { ...parsed.fields }
+            : { ...parsed }
+        if (Array.isArray(parsed.line_items) && parsed.line_items.length > 0) {
+          candidate.line_items = parsed.line_items
+        }
+        if (parsed.extra_fields && typeof parsed.extra_fields === 'object' && !Array.isArray(parsed.extra_fields)) {
+          candidate.extra_fields = {
+            ...(pending.fields.extra_fields ?? {}),
+            ...parsed.extra_fields,
+          }
+        }
         if (candidate && typeof candidate === 'object') patch = candidate
       }
     } catch {

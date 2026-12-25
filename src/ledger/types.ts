@@ -1,6 +1,6 @@
 // TeamVault 台账域类型定义（与 WORK-ORDER §3 完整 DDL 一一对应）
 
-export type RecordType = 'contract' | 'invoice' | 'payment' | 'quote' | 'expiration' | 'kb_doc'
+export type RecordType = 'contract' | 'invoice' | 'payment' | 'quote' | 'expiration' | 'kb_doc' | 'custom'
 export type DraftRecordType = RecordType
 export type DraftSourceOrigin = 'chat' | 'upload' | 'nas_auto'
 export type DraftStatus = 'pending' | 'confirmed' | 'discarded'
@@ -139,6 +139,9 @@ export interface QuoteRow {
   source_ref: string
   business_fp: string
   note: string
+  category?: string
+  line_items_json?: string
+  extra_fields_json?: string
   created_by: string
   created_at: number
 }
