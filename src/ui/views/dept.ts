@@ -4,6 +4,7 @@
  */
 import { deptMemoryJs } from './dept-memory.js'
 import { deptFinanceJs } from './dept-finance.js'
+import { deptCertsGuideJs } from './dept-certs-guide.js'
 import { deptCertsJs } from './dept-certs.js'
 import { deptDrafterJs } from './dept-drafter.js'
 import { deptOutputsJs } from './dept-outputs.js'
@@ -11,6 +12,7 @@ import { deptPrivateLedgerJs } from './dept-private-ledger.js'
 import { deptDesignNasJs } from './dept-design-nas.js'
 import { deptDesignKbJs } from './dept-design-kb.js'
 import { deptDesignGanttJs } from './dept-design-gantt.js'
+import { deptBoardJs } from './dept-board.js'
 
 const deptCoreJs = String.raw`
 (function(){
@@ -21,6 +23,7 @@ function $$(s,r){return Array.prototype.slice.call((r||document).querySelectorAl
 function ic(name,fb){try{return (typeof TV.icon==='function'&&TV.icon(name))||fb||''}catch(e){return fb||''}}
 function fmtMoney(v){var n=Number(v||0);if(!isFinite(n))n=0;return n.toLocaleString('zh-CN',{minimumFractionDigits:2,maximumFractionDigits:2})}
 var PLUGIN_LABEL={
+  _board:'资料看板',
   contracts:'合同与收款',invoices:'发票与账龄',bank_flows:'银行流水',branch_fees:'分公司管理费',
   quotes:'历史报价',aliases:'客户主体别名',contract_drafter:'合同起草',kb_docs:'知识库文档',nas_spaces:'NAS 空间',
   doc_templates:'Word 模板库',company_certs:'企业证照',registered_staff:'注册人员',employees:'员工档案',cert_packager:'证照打包',outputs:'部门成果库',private_ledger:'私账记账',
@@ -87,6 +90,7 @@ function renderPanel(container){
   var panel=$('#dpPanel',container);if(!panel||!dp.dept)return;
   var plugin=dp.tab;
   if(!plugin){panel.innerHTML='<div class="tv-card tv-muted">该部门尚未启用任何业务插件，请联系管理员在设置页勾选。</div>';return}
+  if(plugin==='_board'&&TV.deptBoard&&TV.deptBoard.panel){TV.deptBoard.panel(panel,dp.dept);return}
   if(plugin==='bank_flows'&&TV.deptFinance&&TV.deptFinance.bankPanel){TV.deptFinance.bankPanel(panel,dp.dept);return}
   if(plugin==='branch_fees'&&TV.deptFinance&&TV.deptFinance.branchPanel){TV.deptFinance.branchPanel(panel,dp.dept);return}
   if((plugin==='company_certs'||plugin==='registered_staff'||plugin==='employees'||plugin==='cert_packager')&&TV.deptCerts&&TV.deptCerts.panel){TV.deptCerts.panel(plugin,panel,dp.dept);return}
@@ -101,9 +105,13 @@ function renderPanel(container){
   panel.innerHTML=quickCardHtml(plugin);
   if(plugin==='contracts'||plugin==='invoices')loadContractPreview(panel);
 }
+function deptTabList(dept){
+  var plugins=(dept&&Array.isArray(dept.enabledPlugins))?dept.enabledPlugins.slice():[];
+  return ['_board'].concat(plugins);
+}
 function renderTabs(container){
   var tabs=$('#dpTabs',container);if(!tabs)return;
-  var plugins=(dp.dept&&dp.dept.enabledPlugins)||[];
+  var plugins=deptTabList(dp.dept);
   tabs.innerHTML=plugins.map(function(p){
     var active=p===dp.tab;
     return '<button type="button" class="tv-tab'+(active?' active':'')+'" data-dp-tab="'+esc(p)+'">'+esc(pluginLabel(p))+'</button>';
@@ -166,8 +174,8 @@ async function loadDept(root){
     var prev=dp.dept;
     var switched=!prev||Number(prev.id)!==Number(hit.id)||String(prev.code||'')!==String(hit.code||'');
     dp.dept=hit;
-    var plugins=hit.enabledPlugins||[];
-    if(switched||plugins.indexOf(dp.tab)<0)dp.tab=plugins[0]||'';
+    var plugins=deptTabList(hit);
+    if(switched||plugins.indexOf(dp.tab)<0)dp.tab=plugins[0]||'_board';
     dp.loading=false;
     renderHeader(root);
   }catch(e){
@@ -178,4 +186,4 @@ async function loadDept(root){
 TV.registerView('dept',{render:function(root){return loadDept(root)}});
 })();
 `
-export const deptViewJs = [deptMemoryJs, deptFinanceJs, deptCertsJs, deptDrafterJs, deptOutputsJs, deptPrivateLedgerJs, deptDesignNasJs, deptDesignKbJs, deptDesignGanttJs, deptCoreJs].join('\n')
+export const deptViewJs = [deptMemoryJs, deptFinanceJs, deptCertsGuideJs, deptCertsJs, deptDrafterJs, deptOutputsJs, deptPrivateLedgerJs, deptDesignNasJs, deptDesignKbJs, deptDesignGanttJs, deptBoardJs, deptCoreJs].join('\n')

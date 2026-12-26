@@ -104,16 +104,49 @@ async function kbScanSpace(spaceId,btn){
     TV.toast(e.message||'同步失败','err');
   }
 }
-async function kbReindex(spaceId,fileId,btn){
+async function kbRunReindex(spaceId,fileId,maxOcrPages,btn){
   if(btn){btn.disabled=true;btn.textContent='识别中…'}
   try{
-    await TV.api('POST','/api/spaces/'+spaceId+'/files/'+fileId+'/reindex',{});
-    TV.toast('已重新解析该文件','ok');
+    var res=await TV.api('POST','/api/spaces/'+spaceId+'/files/'+fileId+'/reindex',{maxOcrPages:maxOcrPages||200});
+    var st=res&&res.status?String(res.status):'';
+    if(st==='indexed'){
+      TV.toast('已重新解析完成（识字 '+Number(res.ocr_pages_used||0)+' 页）','ok');
+    }else if(st===ST_CAPPED||st==='error'){
+      TV.toast('仍未全部识别：'+String(res.error_msg||'请检查视觉模型配置与服务端渲染组件'),'warn');
+    }else if(st==='missing'){
+      TV.toast('未在挂载目录中找到该文件，请确认文件是否被移动或忽略','warn');
+    }else{
+      TV.toast('已重新解析该文件','ok');
+    }
+    var prevOpen=Boolean(kbState.files[spaceId]&&kbState.files[spaceId].open);
     await kbLoadSpaces();
+    if(prevOpen)await kbRenderFiles(spaceId);
   }catch(e){
     if(btn){btn.disabled=false;btn.textContent='手动识字'}
     TV.toast(e.message||'重新解析失败','err');
   }
+}
+function kbReindex(spaceId,fileId,btn){
+  var stObj=kbState.files[spaceId];
+  var row=stObj&&Array.isArray(stObj.items)?stObj.items.filter(function(x){return Number(x.id)===Number(fileId)})[0]:null;
+  if(!row||row.status!==ST_CAPPED){kbRunReindex(spaceId,fileId,200,btn);return}
+  var reason=String(row.error_msg||'可能超过默认单文件 20 页识字上限');
+  var html='<div class="tv-grid" style="display:grid;gap:8px">'
+    +'<div class="tv-card" style="background:var(--surface-2);padding:8px 10px"><b>当前原因提示</b><div class="tv-muted" style="margin-top:4px">'+esc(reason)+'</div></div>'
+    +'<div class="tv-muted">点击执行将仅重新解析该文件（临时放宽本文件页数上限并跳过每日预算限制），不会重扫整个空间。若提示缺少渲染组件或视觉模型失败，请先在「系统设置」检查视觉识字模型并确认容器已安装 pdftoppm。</div>'
+    +'<label class="tv-row"><span class="tv-muted">本次允许最大识字页数</span>'
+    +'<select class="tv-select" id="kbOcrCapSel"><option value="50">50 页</option><option value="200" selected>200 页（推荐）</option><option value="500">500 页（上限）</option></select></label>'
+    +'</div><div class="tv-row" style="margin-top:10px;justify-content:flex-end;gap:8px">'
+    +'<button type="button" class="tv-btn tv-btn-ghost" id="kbOcrCancel">取消</button>'
+    +'<button type="button" class="tv-btn tv-btn-primary" id="kbOcrGo">开始手动识字</button></div>';
+  var c=TV.modal('手动识字 · '+kbRelPath(row.rel_path),html);if(!c)return;
+  var cancel=c.querySelector('#kbOcrCancel');if(cancel)cancel.onclick=function(){TV.closeModal()};
+  var go=c.querySelector('#kbOcrGo');if(go)go.onclick=function(){
+    var sel=c.querySelector('#kbOcrCapSel');
+    var cap=sel?Number(sel.value)||200:200;
+    TV.closeModal();
+    kbRunReindex(spaceId,fileId,cap,btn);
+  };
 }
 function kbFileRowHtml(spaceId,f){
   var st=f.status||'';

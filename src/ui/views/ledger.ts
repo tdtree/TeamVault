@@ -18,40 +18,50 @@ function today(){var d=new Date();return d.getFullYear()+'-'+((d.getMonth()+1)<1
 
 var lgState={tab:'quotes',quotes:[],exps:[],aliasList:[],aliasEditId:0,quoteEditId:0,expEditId:0};
 
-var LG_HTML='<div class="tv-tabs" id="lgTabs">'
- +'<button type="button" class="tv-tab active" data-ltab="quotes">客户报价</button>'
- +'<button type="button" class="tv-tab" data-ltab="custom">自定义分类台账</button>'
- +'<button type="button" class="tv-tab" data-ltab="exp">人员与资质到期</button>'
- +'<button type="button" class="tv-tab" data-ltab="aliases">客户别名库</button></div>'
- +'<div class="tv-card" data-lpanel="quotes" style="margin-top:10px">'
- +'<div class="tv-row" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">'
- +'<input class="tv-input" id="lgQuoteSearch" placeholder="搜索客户或项目，报价前先查历史" style="flex:1;min-width:180px">'
- +'<button type="button" class="tv-btn tv-btn-primary" id="lgQuoteAdd">+ 新增报价</button></div>'
- +'<div style="overflow-x:auto;margin-top:8px"><table class="tv-table"><thead><tr>'
- +'<th>客户</th><th>项目 / 产品</th><th>金额</th><th>日期</th><th>明细 / 分类</th><th>备注</th><th>操作</th></tr></thead>'
+var LG_HTML='<div class="tv-workbook">'
+ +'<div class="tv-wb-kpis" id="lgKpis">'
+ +'<span class="tv-wb-kpi"><span class="tv-muted">报价笔数</span><b id="lgKQuoteCnt">0</b></span>'
+ +'<span class="tv-wb-kpi"><span class="tv-muted">报价合计</span><b id="lgKQuoteSum" class="num">¥0.00</b></span>'
+ +'<span class="tv-wb-kpi"><span class="tv-muted">自定义记录</span><b id="lgKCustomCnt">0</b></span>'
+ +'<span class="tv-wb-kpi"><span class="tv-muted">已过期提醒</span><b id="lgKExpRed" style="color:var(--red)">0</b></span>'
+ +'<span class="tv-wb-kpi"><span class="tv-muted">提醒期内</span><b id="lgKExpAmber" style="color:var(--amber)">0</b></span>'
+ +'<span class="tv-wb-kpi"><span class="tv-muted">别名数</span><b id="lgKAliasCnt">0</b></span>'
+ +'</div>'
+ +'<div class="tv-wb-grid">'
+ +'<div data-lpanel="quotes">'
+ +'<div class="tv-wb-bar">'
+ +'<input class="tv-input" id="lgQuoteSearch" placeholder="搜索客户或项目，报价前先查历史" style="flex:1;min-width:180px;max-width:320px">'
+ +'<span style="flex:1"></span><button type="button" class="tv-btn tv-btn-primary tv-btn-sm" id="lgQuoteAdd">+ 新增报价</button></div>'
+ +'<div style="overflow-x:auto"><table class="tv-table tv-table-dense"><thead><tr>'
+ +'<th class="tv-sticky-col">客户</th><th>项目 / 产品</th><th class="num">金额</th><th class="num">日期</th><th>明细 / 分类</th><th>备注</th><th>操作</th></tr></thead>'
  +'<tbody id="lgQuoteBody"></tbody></table></div></div>'
- +'<div class="tv-card" data-lpanel="custom" hidden style="margin-top:10px">'+lgCustomHtml()+'</div>'
- +'<div class="tv-card" data-lpanel="exp" hidden style="margin-top:10px">'
- +'<div class="tv-row" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">'
+ +'<div data-lpanel="custom" hidden style="padding:8px">'+lgCustomHtml()+'</div>'
+ +'<div data-lpanel="exp" hidden>'
+ +'<div class="tv-wb-bar">'
  +'<span class="tv-muted">红色=已过期 · 琥珀=提醒期内 · 绿色=正常</span><span style="flex:1"></span>'
- +'<button type="button" class="tv-btn tv-btn-primary" id="lgExpAdd">+ 新增到期提醒</button></div>'
- +'<div id="lgExpList" class="tv-list" style="margin-top:8px"></div></div>'
- +'<div class="tv-card" data-lpanel="aliases" hidden style="margin-top:10px">'
- +'<div class="tv-row" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">'
- +'<input class="tv-input" id="lgAliasSearch" placeholder="搜索简称或标准全称" style="flex:1;min-width:160px"></div>'
- +'<div class="tv-row" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:8px">'
- +'<input class="tv-input" id="lgAliasName" placeholder="客户简称（如 云帆贸易）">'
- +'<input class="tv-input" id="lgAliasCanonical" placeholder="标准名称（如 上海云帆贸易有限公司）">'
+ +'<button type="button" class="tv-btn tv-btn-primary tv-btn-sm" id="lgExpAdd">+ 新增到期提醒</button></div>'
+ +'<div id="lgExpList" class="tv-list" style="padding:8px"></div></div>'
+ +'<div data-lpanel="aliases" hidden>'
+ +'<div class="tv-wb-bar">'
+ +'<input class="tv-input" id="lgAliasSearch" placeholder="搜索简称或标准全称" style="min-width:150px;max-width:200px">'
+ +'<input class="tv-input" id="lgAliasName" placeholder="客户简称（如 云帆贸易）" style="width:140px">'
+ +'<input class="tv-input" id="lgAliasCanonical" placeholder="标准名称" style="min-width:150px;flex:1">'
  +'<select class="tv-select" id="lgAliasType"><option value="customer">客户</option><option value="internal_entity">内部主体</option></select>'
- +'<button type="button" class="tv-btn tv-btn-primary" id="lgAliasAdd">+ 添加别名</button></div>'
- +'<div style="overflow-x:auto;margin-top:8px"><table class="tv-table"><thead><tr>'
- +'<th>客户简称</th><th>标准名称</th><th>类型</th><th>添加人</th><th>操作</th></tr></thead>'
- +'<tbody id="lgAliasBody"></tbody></table></div></div>';
+ +'<button type="button" class="tv-btn tv-btn-primary tv-btn-sm" id="lgAliasAdd">+ 添加别名</button></div>'
+ +'<div style="overflow-x:auto"><table class="tv-table tv-table-dense"><thead><tr>'
+ +'<th class="tv-sticky-col">客户简称</th><th>标准名称</th><th>类型</th><th>添加人</th><th>操作</th></tr></thead>'
+ +'<tbody id="lgAliasBody"></tbody></table></div></div>'
+ +'</div>'
+ +'<div class="tv-wb-sheets" id="lgTabs">'
+ +'<button type="button" class="tv-wb-tab active" data-ltab="quotes">客户报价</button>'
+ +'<button type="button" class="tv-wb-tab" data-ltab="custom">自定义分类台账</button>'
+ +'<button type="button" class="tv-wb-tab" data-ltab="exp">人员与资质到期</button>'
+ +'<button type="button" class="tv-wb-tab" data-ltab="aliases">客户别名库</button></div></div>';
 
 /* ---------- 子标签切换 ---------- */
 function lgSwitchTab(name){
   lgState.tab=name||'quotes';
-  $$('#lgTabs .tv-tab').forEach(function(b){b.classList.toggle('active',b.getAttribute('data-ltab')===lgState.tab)});
+  $$('#lgTabs .tv-wb-tab').forEach(function(b){b.classList.toggle('active',b.getAttribute('data-ltab')===lgState.tab)});
   $$('[data-lpanel]').forEach(function(p){
     var on=p.getAttribute('data-lpanel')===lgState.tab;
     if(on)p.removeAttribute('hidden');else p.setAttribute('hidden','hidden');
@@ -77,6 +87,7 @@ function lgQuoteRowHtml(q){
     +'<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-quote-edit="'+esc(q.id)+'">改行</button></td></tr>';
 }
 function lgRenderQuotes(){
+  lgRefreshKpis();
   var body=$('#lgQuoteBody');if(!body)return;
   var rows=lgState.quotes||[];
   if(!rows.length){body.innerHTML='<tr><td colspan="7" class="tv-muted">还没有报价记录。点「+ 新增报价」或在首页用一句话记录报价。</td></tr>';return}
@@ -154,6 +165,7 @@ function lgExpItemHtml(x){
   return html;
 }
 function lgRenderExps(){
+  lgRefreshKpis();
   var box=$('#lgExpList');if(!box)return;
   var rows=lgState.exps||[];
   if(!rows.length){box.innerHTML='<p class="tv-muted">还没有到期提醒。点「+ 新增到期提醒」登记人员证书或资质到期日。</p>';return}

@@ -1,8 +1,10 @@
 import { writeAuditLog, type Db } from './db.js'
+import { classifyEntity, ENTITY_RELATIONS } from './entity-classifier.js'
 import type {
   AssetVersionRow,
   CompanyCertRow,
   EmployeeRow,
+  EntityRelation,
   RegisteredStaffRow,
 } from './types.js'
 
@@ -145,6 +147,8 @@ function localTodayOr(today?: string): string {
 export interface ListCompanyCertsOptions {
   status?: string
   search?: string
+  entityRelation?: string
+  needsReview?: boolean
   limit?: number
   includeHistorical?: boolean
 }
@@ -167,6 +171,14 @@ export interface CompanyCertInput {
   status?: string
   source_ref?: string
   sourceRef?: string
+  entity_relation?: string
+  entityRelation?: string
+  relation_reason?: string
+  relationReason?: string
+  user_guidance?: string
+  userGuidance?: string
+  needs_review?: number | boolean
+  needsReview?: number | boolean
   note?: string
   last_reminded_date?: string
   lastRemindedDate?: string
@@ -190,6 +202,23 @@ export function listCompanyCerts(db: Db, opts: ListCompanyCertsOptions = {}): Co
     if (!(CERT_STATUSES as readonly string[]).includes(status)) throw new Error('证照状态取值无效')
     conditions.push('status = ?')
     params.push(status)
+  }
+  const entityRelation = (opts.entityRelation ?? '').trim()
+  if (entityRelation) {
+    if (entityRelation === 'external') {
+      conditions.push(`entity_relation IN ('subcontractor','partner','client')`)
+    } else if (entityRelation === 'internal') {
+      conditions.push(`entity_relation IN ('self','branch')`)
+    } else {
+      if (!(ENTITY_RELATIONS as readonly string[]).includes(entityRelation)) {
+        throw new Error('单位关系筛选取值无效')
+      }
+      conditions.push('entity_relation = ?')
+      params.push(entityRelation)
+    }
+  }
+  if (opts.needsReview === true) {
+    conditions.push(`(needs_review = 1 OR entity_relation = 'unknown')`)
   }
   const search = (opts.search ?? '').trim()
   if (search) {
@@ -227,13 +256,30 @@ export function createCompanyCert(
   const sourceRef = asText(pickField(input, 'source_ref', 'sourceRef'))
   const note = asText(input.note)
   const lastReminded = asText(pickField(input, 'last_reminded_date', 'lastRemindedDate'))
+  const rawRelation = asText(pickField(input, 'entity_relation', 'entityRelation'))
+  let entityRelation: EntityRelation
+  let relationReason = asText(pickField(input, 'relation_reason', 'relationReason'))
+  const userGuidance = asText(pickField(input, 'user_guidance', 'userGuidance'))
+  let needsReview = 0
+  if (rawRelation) {
+    if (!(ENTITY_RELATIONS as readonly string[]).includes(rawRelation)) throw new Error('单位关系取值无效')
+    entityRelation = rawRelation as EntityRelation
+    needsReview = entityRelation === 'unknown' ? 1 : 0
+    if (!relationReason) relationReason = '人工指定归属关系'
+  } else {
+    const cls = classifyEntity(db, { holderEntity: holder, certName, sourceRef })
+    entityRelation = cls.relation
+    relationReason = cls.reason
+    needsReview = cls.needsReview
+  }
   const createdBy = username ?? asText((input as any).created_by ?? (input as any).createdBy) ?? ''
   const info = db
     .prepare(
       `INSERT INTO company_certs
          (cert_name, cert_category, cert_no, holder_entity, issue_date, expire_date, remind_days,
-          status, source_ref, note, last_reminded_date, created_by, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          status, source_ref, note, last_reminded_date, entity_relation, relation_reason,
+          user_guidance, needs_review, created_by, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
     .run(
       certName,
@@ -247,6 +293,10 @@ export function createCompanyCert(
       sourceRef,
       note,
       lastReminded,
+      entityRelation,
+      relationReason,
+      userGuidance,
+      needsReview,
       createdBy || 'system',
       now,
     )
@@ -309,10 +359,31 @@ export function updateCompanyCert(
   const lastReminded = hasField(patch, 'last_reminded_date', 'lastRemindedDate')
     ? asText(pickField(patch, 'last_reminded_date', 'lastRemindedDate'))
     : existing.last_reminded_date
+  let entityRelation: EntityRelation = (existing.entity_relation ?? 'unknown') as EntityRelation
+  let relationReason = existing.relation_reason ?? ''
+  let needsReview = Number(existing.needs_review ?? 0)
+  const userGuidance = hasField(patch, 'user_guidance', 'userGuidance')
+    ? asText(pickField(patch, 'user_guidance', 'userGuidance'))
+    : (existing.user_guidance ?? '')
+  if (hasField(patch, 'entity_relation', 'entityRelation')) {
+    const rawRel = asText(pickField(patch, 'entity_relation', 'entityRelation')) || 'unknown'
+    if (!(ENTITY_RELATIONS as readonly string[]).includes(rawRel)) throw new Error('单位关系取值无效')
+    entityRelation = rawRel as EntityRelation
+    relationReason = hasField(patch, 'relation_reason', 'relationReason')
+      ? asText(pickField(patch, 'relation_reason', 'relationReason'))
+      : '人工更新归属关系'
+    needsReview = entityRelation === 'unknown' ? 1 : 0
+  } else if (holder !== existing.holder_entity || sourceRef !== existing.source_ref) {
+    const cls = classifyEntity(db, { holderEntity: holder, certName, sourceRef })
+    entityRelation = cls.relation
+    relationReason = cls.reason
+    needsReview = cls.needsReview
+  }
   db.prepare(
     `UPDATE company_certs
      SET cert_name = ?, cert_category = ?, cert_no = ?, holder_entity = ?, issue_date = ?,
-         expire_date = ?, remind_days = ?, status = ?, source_ref = ?, note = ?, last_reminded_date = ?
+         expire_date = ?, remind_days = ?, status = ?, source_ref = ?, note = ?, last_reminded_date = ?,
+         entity_relation = ?, relation_reason = ?, user_guidance = ?, needs_review = ?
      WHERE id = ?`,
   ).run(
     certName,
@@ -326,6 +397,10 @@ export function updateCompanyCert(
     sourceRef,
     note,
     lastReminded,
+    entityRelation,
+    relationReason,
+    userGuidance,
+    needsReview,
     id,
   )
   const updated = getCompanyCert(db, id) as CompanyCertRow

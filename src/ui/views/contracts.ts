@@ -42,6 +42,7 @@ var CT_HTML='<div class="tv-workbook" id="ctWb">'
  +'<div class="tv-wb-grid" id="ctWbGrid"></div>'
  +'<div class="tv-wb-sheets" id="ctWbSheets">'
  +'<button type="button" class="tv-wb-tab active" data-ct-sheet="summary">合同总览</button>'
+ +'<button type="button" class="tv-wb-tab" data-ct-sheet="projects">项目台账汇总</button>'
  +'<button type="button" class="tv-wb-tab" data-ct-sheet="milestones">收款与付款节点</button>'
  +'<button type="button" class="tv-wb-tab" data-ct-sheet="invoices">销项发票台账</button>'
  +'<button type="button" class="tv-wb-tab" data-ct-sheet="subcontracts">委外分包与成本</button>'
@@ -67,7 +68,8 @@ function ctRenderSheet(){
     b.classList.toggle('active',b.getAttribute('data-ct-sheet')===ctState.sheet);
   });
   var grid=$('#ctWbGrid');if(!grid)return;
-  if(ctState.sheet==='milestones')grid.innerHTML=ctSheet2Html();
+  if(ctState.sheet==='projects')grid.innerHTML=ctSheetProjectsHtml();
+  else if(ctState.sheet==='milestones')grid.innerHTML=ctSheet2Html();
   else if(ctState.sheet==='invoices')grid.innerHTML=ctSheet3Html();
   else if(ctState.sheet==='subcontracts')grid.innerHTML=ctSheet4Html();
   else grid.innerHTML=ctSheet1Html();

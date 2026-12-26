@@ -25,6 +25,7 @@ function lgAliasEditRowHtml(a){
   return html+'</tr>';
 }
 function lgRenderAliases(){
+  if(typeof lgRefreshKpis==='function')lgRefreshKpis();
   var body=$('#lgAliasBody');if(!body)return;
   var rows=lgState.aliasList||[];
   if(!rows.length){body.innerHTML='<tr><td colspan="5" class="tv-muted">还没有别名。把客户常用的简称登记进来，识别合同时会自动对上号。</td></tr>';return}

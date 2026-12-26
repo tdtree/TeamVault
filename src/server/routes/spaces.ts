@@ -1232,14 +1232,41 @@ export function registerSpacesRoutes(router: Router, _appCtx: AppContext): void 
       ctx.db.prepare(`DELETE FROM parse_cache WHERE content_hash = ?`).run(row.content_hash)
     }
 
+    const body = await ctx.readJson<{ maxOcrPages?: number }>().catch(() => ({} as { maxOcrPages?: number }))
+    const rawCap = Number(body?.maxOcrPages)
+    const maxOcrPages = Number.isFinite(rawCap) && rawCap > 0
+      ? Math.max(1, Math.min(500, Math.floor(rawCap)))
+      : 200
+
     const callback = buildNasCallback(ctx)
-    const parserOptions = buildParserOptions(ctx)
+    const baseParserOptions = buildParserOptions(ctx) ?? {}
+    // 单文件手动识字：显式放宽本文件识字页数上限并临时豁免每日预算（dailyOcrBudget=0 表示不限）
+    const parserOptions = {
+      ...baseParserOptions,
+      maxOcrPagesPerFile: maxOcrPages,
+      dailyOcrBudget: 0,
+    }
     try {
       const result = await scanSpace(ctx.db, id, {
+        onlyRelPath: row.rel_path,
         ...(callback ? { onLedgerCandidate: callback } : {}),
-        ...(parserOptions ? { parserOptions } : {}),
+        parserOptions,
       })
-      ctx.ok({ reindexed: true, fileId, rel_path: row.rel_path, spaceId: id, scan: result })
+      const updated = ctx.db
+        .prepare(`SELECT * FROM indexed_files WHERE space_id = ? AND rel_path = ?`)
+        .get(id, row.rel_path) as IndexedFileRow | undefined
+      ctx.ok({
+        reindexed: true,
+        fileId,
+        rel_path: row.rel_path,
+        spaceId: id,
+        maxOcrPages,
+        status: updated?.status ?? 'missing',
+        error_msg: updated?.error_msg ?? '',
+        ocr_pages_used: Number(updated?.ocr_pages_used ?? 0),
+        file: updated ?? null,
+        scan: result,
+      })
     } catch (err: any) {
       throw ctx.fail(400, String(err?.message ?? '单文件重新索引失败'))
     }

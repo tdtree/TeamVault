@@ -65,6 +65,30 @@ function ctSheet1Html(){
   });
   return h+'</tbody></table>';
 }
+function ctSheetProjectsHtml(){
+  var map={},order=[];
+  (ctState.wb.summary||[]).forEach(function(c){
+    var key=String(c.project_name||c.contract_no||('合同#'+c.id)).trim();
+    if(!map[key]){map[key]={name:key,customer:c.customer_name||'-',cnt:0,total:0,paid:0,unpaid:0,invoiced:0,sub:0,cid:c.id};order.push(key)}
+    var g=map[key];g.cnt++;g.total+=Number(c.total_amount||0);g.paid+=Number(c.paid_amount||0);g.unpaid+=Number(c.unpaid_amount||0);g.invoiced+=Number(c.invoiced_amount||0);g.sub+=Number(c.subcontract_amount||0);
+  });
+  var h='<table class="tv-table tv-table-dense"><thead><tr>'
+    +'<th class="tv-sticky-col">项目名称</th><th>客户</th><th class="num">合同数</th>'
+    +'<th class="num">合同总额</th><th>回款率</th><th class="num">累计已收款</th>'
+    +'<th class="num">未收余额</th><th class="num">累计开票</th><th class="num">分包成本</th><th class="num">合同毛利参考</th></tr></thead><tbody>';
+  if(!order.length)return h+'<tr><td colspan="10" class="tv-muted" style="text-align:center;padding:18px">暂无项目汇总数据。</td></tr></tbody></table>';
+  order.forEach(function(k){
+    var g=map[k],pct=g.total>0?Math.max(0,Math.min(100,Math.round(g.paid/g.total*100))):0,margin=g.total-g.sub;
+    h+='<tr class="tv-wb-row-click" data-wb-cid="'+esc(g.cid)+'">'
+      +'<td class="tv-sticky-col"><b>'+esc(g.name)+'</b></td><td>'+esc(g.customer)+'</td><td class="num">'+g.cnt+'</td>'
+      +'<td class="num">'+money(g.total)+'</td>'
+      +'<td style="min-width:115px"><div class="tv-row" style="gap:6px;flex-wrap:nowrap"><div class="tv-wb-bar-mini" style="flex:1"><span style="width:'+pct+'%"></span></div><span class="tv-num" style="font-size:12px">'+pct+'%</span></div></td>'
+      +'<td class="num" style="color:var(--green)">'+money(g.paid)+'</td><td class="num" style="color:var(--amber)">'+money(g.unpaid)+'</td>'
+      +'<td class="num">'+money(g.invoiced)+'</td><td class="num">'+money(g.sub)+'</td>'
+      +'<td class="num" style="color:'+(margin>=0?'var(--text)':'var(--red)')+'">'+money(margin)+'</td></tr>';
+  });
+  return h+'</tbody></table>';
+}
 function ctSheet2Html(){
   var rows=ctState.wb.milestones||[];
   var h='<table class="tv-table tv-table-dense"><thead><tr>'

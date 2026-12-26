@@ -411,6 +411,19 @@ export interface BranchManagementFeeRow {
   created_at: number
 }
 
+export type EntityRelation = 'self' | 'branch' | 'subcontractor' | 'partner' | 'client' | 'unknown'
+
+export interface EntityProfileRow {
+  id: number
+  entity_name: string
+  relation: EntityRelation
+  guidance_text: string
+  source: 'auto' | 'manual' | 'guidance'
+  updated_by: string
+  created_at: number
+  updated_at: number
+}
+
 export interface CompanyCertRow {
   id: number
   cert_name: string
@@ -426,6 +439,10 @@ export interface CompanyCertRow {
   last_reminded_date: string
   created_by: string
   created_at: number
+  entity_relation?: EntityRelation
+  relation_reason?: string
+  user_guidance?: string
+  needs_review?: number
   version_group_id?: string
   version_label?: string
   is_latest?: number

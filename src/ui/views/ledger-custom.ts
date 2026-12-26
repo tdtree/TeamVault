@@ -26,7 +26,26 @@ async function lgLoadCustom(){
     lgRenderCustom();
   }catch(e){body.innerHTML='<tr><td colspan="8" class="tv-error">'+esc(e.message||'加载失败')+'</td></tr>'}
 }
+function lgRefreshKpis(){
+  var q=lgState.quotes||[],sum=0;
+  q.forEach(function(r){sum+=Number(r.amount||0)});
+  var e=lgState.exps||[],red=0,amb=0;
+  e.forEach(function(x){
+    if((x.status||'active')!=='active')return;
+    var d=Number(x.days_left);if(!isFinite(d))return;
+    var rm=Math.max(7,Number(x.remind_days)||30);
+    if(d<0)red++;else if(d<=rm)amb++;
+  });
+  var set=function(id,v){var el=$(id);if(el)el.textContent=v};
+  set('#lgKQuoteCnt',String(q.length));
+  set('#lgKQuoteSum',money(sum));
+  set('#lgKCustomCnt',String(lgCatState.records?lgCatState.records.length:0));
+  set('#lgKExpRed',String(red));
+  set('#lgKExpAmber',String(amb));
+  set('#lgKAliasCnt',String((lgState.aliasList||[]).length));
+}
 function lgRenderCustom(){
+  lgRefreshKpis();
   var chips=$('#lgCatChips');
   if(chips){
     var html='<button type="button" class="tv-chip'+(!lgCatState.activeCode?' active':'')+'" data-cat-code="">全部分类</button>';

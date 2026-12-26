@@ -102,6 +102,8 @@ export interface ScanOptions {
     input: LedgerCandidateInput,
   ) => Promise<{ skipped?: boolean; draftId?: number } | void>
   parserOptions?: Partial<ParseOptions>
+  /** 仅重扫指定相对路径（单文件手动识字/重解析，避免误删其余索引或把临时高页数覆盖到全空间） */
+  onlyRelPath?: string
   nowMs?: number
   // 以下两项默认取自 app_settings，可用于测试/调用方覆盖
   maxLedgerIngestPerScan?: number
@@ -508,7 +510,12 @@ export async function scanSpace(
     await collectItems(rootReal, rootReal, '', rules, items, counters)
     result.skipped += counters.ignored
 
-    progressState.total = items.length
+    const onlyRelRaw = String(opts.onlyRelPath ?? '').trim().replace(/\\/g, '/')
+    const scopedItems = onlyRelRaw
+      ? items.filter((it) => it.relPath.replace(/\\/g, '/') === onlyRelRaw)
+      : items
+
+    progressState.total = scopedItems.length
 
     const existingRows = db
       .prepare(`SELECT * FROM indexed_files WHERE space_id = ?`)
@@ -552,7 +559,7 @@ export async function scanSpace(
       }
     }
 
-    for (const item of items) {
+    for (const item of scopedItems) {
       progressState.processed++
       result.processed++
       if (seenPaths.has(item.relPath)) continue
@@ -560,6 +567,7 @@ export async function scanSpace(
 
       const existing = existingByPath.get(item.relPath)
       if (
+        !onlyRelRaw &&
         existing &&
         !item.forcedStatus &&
         Number(existing.mtime_ms) === item.mtimeMs &&
@@ -832,15 +840,16 @@ export async function scanSpace(
       pump()
     }
 
-    // 清理已消失文件：删除 kb 文档（含 FTS）与索引行
-    for (const row of existingRows) {
-      if (seenPaths.has(row.rel_path)) continue
-      deleteKbDocsForFile(db, Number(row.id), spaceId, row.rel_path)
-      db.prepare(`DELETE FROM indexed_files WHERE id = ?`).run(Number(row.id))
+    // 清理已消失文件：仅全量扫描时删除 kb 文档（含 FTS）与索引行
+    if (!onlyRelRaw) {
+      for (const row of existingRows) {
+        if (seenPaths.has(row.rel_path)) continue
+        deleteKbDocsForFile(db, Number(row.id), spaceId, row.rel_path)
+        db.prepare(`DELETE FROM indexed_files WHERE id = ?`).run(Number(row.id))
+      }
+      db.prepare(`UPDATE mount_spaces SET last_scan_at = ? WHERE id = ?`).run(nowMs, spaceId)
+      progressState.lastScanAt = nowMs
     }
-
-    db.prepare(`UPDATE mount_spaces SET last_scan_at = ? WHERE id = ?`).run(nowMs, spaceId)
-    progressState.lastScanAt = nowMs
     return result
   } finally {
     progressState.scanning = false

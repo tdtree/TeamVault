@@ -496,6 +496,18 @@ CREATE TABLE IF NOT EXISTS company_certs (
   created_at INTEGER NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS entity_profiles (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  entity_name TEXT NOT NULL UNIQUE,
+  relation TEXT NOT NULL DEFAULT 'unknown' CHECK(relation IN ('self','branch','subcontractor','partner','client','unknown')),
+  guidance_text TEXT NOT NULL DEFAULT '',
+  source TEXT NOT NULL DEFAULT 'manual' CHECK(source IN ('auto','manual','guidance')),
+  updated_by TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_entity_profiles_rel ON entity_profiles(relation);
+
 CREATE TABLE IF NOT EXISTS registered_staff (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   person_name TEXT NOT NULL,
@@ -807,6 +819,13 @@ const VERSION_CHAIN_MIGRATE_COLUMNS: Array<[string, string]> = [
   ['is_latest', `INTEGER NOT NULL DEFAULT 1`],
 ]
 
+const COMPANY_CERTS_RELATION_COLUMNS: Array<[string, string]> = [
+  ['entity_relation', `TEXT NOT NULL DEFAULT 'unknown'`],
+  ['relation_reason', `TEXT NOT NULL DEFAULT ''`],
+  ['user_guidance', `TEXT NOT NULL DEFAULT ''`],
+  ['needs_review', `INTEGER NOT NULL DEFAULT 0`],
+]
+
 // 灵活扩展字段与明细项（quotes / contracts / invoices / payments / expirations）
 const FLEX_META_MIGRATE_COLUMNS: Array<[string, string]> = [
   ['category', `TEXT NOT NULL DEFAULT ''`],
@@ -944,6 +963,7 @@ export function initSchema(db: Db, now: number = Date.now()): void {
   ensureColumns(db, 'kb_documents', VERSION_CHAIN_MIGRATE_COLUMNS)
   ensureColumns(db, 'kb_documents', KB_DOCUMENTS_MIGRATE_COLUMNS)
   ensureColumns(db, 'company_certs', VERSION_CHAIN_MIGRATE_COLUMNS)
+  ensureColumns(db, 'company_certs', COMPANY_CERTS_RELATION_COLUMNS)
   ensureColumns(db, 'registered_staff', VERSION_CHAIN_MIGRATE_COLUMNS)
   ensureColumns(db, 'quotes', FLEX_META_MIGRATE_COLUMNS)
   ensureColumns(db, 'contracts', FLEX_META_MIGRATE_COLUMNS)
