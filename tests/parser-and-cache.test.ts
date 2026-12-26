@@ -190,7 +190,9 @@ function tvTempFiles(): string[] {
   const dir = join(tmpdir(), 'teamvault')
   if (!existsSync(dir)) return []
   try {
-    return readdirSync(dir).filter((n) => n.startsWith('tv-'))
+    return readdirSync(dir).filter(
+      (n) => n.startsWith('tv-pg-') || n.startsWith('tv-src-') || n.startsWith('tv-ex-'),
+    )
   } catch {
     return []
   }

@@ -9,6 +9,7 @@ import { float32ToBase64, toFloat32Normalized } from '../kb/vector.js'
 import { getManualPublicSpace } from '../ledger/db.js'
 import type { IngestJobRow, IngestJobStatus, IngestJobType, MountSpaceRow } from '../ledger/types.js'
 import { resolveBlobPath, sha256Buffer } from '../perf/stream-blob.js'
+import { runExternalCli } from '../perf/worker-bridge.js'
 import { parseFileToMarkdown, type ParseOptions } from './parser.js'
 import {
   buildCadMetadataMarkdown,
@@ -890,6 +891,66 @@ function readOcrHoldThreshold(db: any, opts: ProcessNextIngestJobOptions): numbe
   return DEFAULT_OCR_HOLD_PAGES
 }
 
+// 零字符串分配的 PDF 页数字节扫描兜底（仅当 pdfinfo 不可用且 classifyPdf 失败时使用，彻底替代 latin1 整包解码）
+const PDF_TYPE_TOKEN = Buffer.from('/Type')
+const PDF_PAGE_TOKEN = Buffer.from('/Page')
+
+function countPdfPagesInBuffer(buffer: Buffer): number {
+  let count = 0
+  let pos = 0
+  while (pos < buffer.length) {
+    const idx = buffer.indexOf(PDF_TYPE_TOKEN, pos)
+    if (idx < 0) break
+    let p = idx + PDF_TYPE_TOKEN.length
+    while (p < buffer.length && (buffer[p] === 0x20 || buffer[p] === 0x09 || buffer[p] === 0x0a || buffer[p] === 0x0d)) {
+      p++
+    }
+    if (
+      p + PDF_PAGE_TOKEN.length <= buffer.length &&
+      buffer.subarray(p, p + PDF_PAGE_TOKEN.length).equals(PDF_PAGE_TOKEN)
+    ) {
+      const next = buffer[p + PDF_PAGE_TOKEN.length]
+      // 排除 /Pages 对象
+      const isBoundary =
+        next === undefined ||
+        !(
+          (next >= 0x41 && next <= 0x5a) ||
+          (next >= 0x61 && next <= 0x7a) ||
+          (next >= 0x30 && next <= 0x39) ||
+          next === 0x5f
+        )
+      if (isBoundary) count++
+    }
+    pos = idx + PDF_TYPE_TOKEN.length
+  }
+  return count
+}
+
+async function inspectPdfFile(pdfPath: string): Promise<{ pageCount: number; needOcr: number }> {
+  try {
+    const { stdout } = await runExternalCli('pdfinfo', [pdfPath], {
+      pool: 'preview',
+      timeoutMs: 15_000,
+      maxStdoutBytes: 256 * 1024,
+    })
+    const m = /^Pages:\s*(\d+)/m.exec(stdout.toString('utf8'))
+    if (m) {
+      return { pageCount: Math.max(0, Number(m[1]) || 0), needOcr: 0 }
+    }
+  } catch {
+    /* pdfinfo 不可用（如本地 Windows 无 poppler-utils）时回退 classifyPdf / 字节扫描 */
+  }
+  let buf: Buffer | null = null
+  try {
+    buf = await readFile(pdfPath)
+    return inspectPdfBuffer(buf)
+  } catch {
+    return { pageCount: 0, needOcr: 0 }
+  } finally {
+    buf = null
+  }
+}
+
 function inspectPdfBuffer(buffer: Buffer): { pageCount: number; needOcr: number } {
   try {
     const cls = classifyPdf(buffer)
@@ -897,14 +958,7 @@ function inspectPdfBuffer(buffer: Buffer): { pageCount: number; needOcr: number 
     const needOcr = Array.isArray(cls?.pagesNeedingOcr) ? cls.pagesNeedingOcr.length : 0
     return { pageCount, needOcr }
   } catch {
-    /* fallback below */
-  }
-  try {
-    const text = buffer.toString('latin1')
-    const pages = text.match(/\/Type\s*\/Page\b/g)
-    return { pageCount: pages ? pages.length : 0, needOcr: 0 }
-  } catch {
-    return { pageCount: 0, needOcr: 0 }
+    return { pageCount: countPdfPagesInBuffer(buffer), needOcr: 0 }
   }
 }
 
@@ -919,15 +973,15 @@ function resolveJobSpace(db: any, job: IngestJobRow): MountSpaceRow {
   return getManualPublicSpace(db)
 }
 
-function resolveOcrHold(
+async function resolveOcrHoldByPath(
   db: any,
   job: IngestJobRow,
-  buffer: Buffer,
+  pdfPath: string,
   opts: ProcessNextIngestJobOptions,
-): { hold: boolean; estPages: number; pageCount: number; needOcr: number } {
+): Promise<{ hold: boolean; estPages: number; pageCount: number; needOcr: number }> {
   if (isOcrConfirmed(job)) return { hold: false, estPages: 0, pageCount: 0, needOcr: 0 }
   const threshold = readOcrHoldThreshold(db, opts)
-  const { pageCount, needOcr } = inspectPdfBuffer(buffer)
+  const { pageCount, needOcr } = await inspectPdfFile(pdfPath)
   const estPages = needOcr > 0 ? needOcr : pageCount
   const hold = pageCount > threshold || needOcr > threshold
   return { hold, estPages, pageCount, needOcr }
@@ -1135,27 +1189,21 @@ async function processBlobImport(
       ).run(msg, now, jobId)
       return 'ocr_held'
     }
-    let pdfBuf: Buffer | null = null
-    try {
-      pdfBuf = await readFile(blobPath)
-      const decision = resolveOcrHold(db, job, pdfBuf, opts)
-      if (decision.hold) {
-        const holdCheck = isStale(db, jobId, targetKey, snapshot)
-        if (holdCheck !== 'ok') {
-          if (holdCheck === 'aborted') getQueueState(db).dirtySet.delete(targetKey)
-          else resolveStaleJob(db, jobId, targetKey)
-          return holdCheck
-        }
-        const msg = `PDF 共 ${decision.pageCount} 页（需 OCR ${decision.needOcr} 页），超过慢解析阈值，已暂挂等待人工确认`
-        db.prepare(
-          `UPDATE ingest_jobs
-              SET status = 'ocr_held', est_ocr_pages = ?, error_msg = ?, updated_at = ?
-            WHERE id = ?`,
-        ).run(decision.estPages, msg, now, jobId)
-        return 'ocr_held'
+    const decision = await resolveOcrHoldByPath(db, job, blobPath, opts)
+    if (decision.hold) {
+      const holdCheck = isStale(db, jobId, targetKey, snapshot)
+      if (holdCheck !== 'ok') {
+        if (holdCheck === 'aborted') getQueueState(db).dirtySet.delete(targetKey)
+        else resolveStaleJob(db, jobId, targetKey)
+        return holdCheck
       }
-    } finally {
-      pdfBuf = null
+      const msg = `PDF 共 ${decision.pageCount} 页（需 OCR ${decision.needOcr} 页），超过慢解析阈值，已暂挂等待人工确认`
+      db.prepare(
+        `UPDATE ingest_jobs
+            SET status = 'ocr_held', est_ocr_pages = ?, error_msg = ?, updated_at = ?
+          WHERE id = ?`,
+      ).run(decision.estPages, msg, now, jobId)
+      return 'ocr_held'
     }
   }
 

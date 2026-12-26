@@ -29,7 +29,8 @@ import {
   type ViewingAsInfo,
 } from '../auth/session.js'
 import { resolveBlobPath } from '../perf/stream-blob.js'
-import { extractEntryToBuffer } from '../ingest-fs/archive.js'
+import { createSemaphore } from '../perf/concurrency.js'
+import { extractZipEntryToTemp } from '../ingest-fs/archive.js'
 import { canAccessDepartment } from '../departments/service.js'
 import { getOutputFile, resolveStoredOutputPath } from '../ledger/workspace-outputs.js'
 import { buildArchiveTree, buildStructuredPreview, extractArchiveEntryBuffer, resolvePreviewSource } from './file-preview-ext.js'
@@ -468,6 +469,70 @@ async function streamFileWithRange(
   }
 }
 
+const MAX_ARCHIVE_PREVIEW_BYTES = 8 * 1024 * 1024
+const archivePreviewSlots = createSemaphore(2)
+
+async function streamArchiveEntryToResponse(
+  ctx: ApiContext,
+  archivePath: string,
+  innerPath: string,
+  archiveFileName: string,
+  disposition: 'inline' | 'attachment',
+): Promise<void> {
+  const innerName = basename(innerPath.replace(/\\/g, '/')) || 'file.bin'
+  await archivePreviewSlots.run(async () => {
+    // 仅当磁盘物理路径自带 .zip 后缀时直走 tv-worker 流式解压（blob 无后缀路径交由 extractArchiveEntryBuffer 补后缀安全处理）
+    const isDirectZip = /\.zip$/i.test(archivePath)
+    if (isDirectZip) {
+      let extracted: { tmpPath: string; size: number; cleanup: () => void }
+      try {
+        extracted = await extractZipEntryToTemp(archivePath, innerPath, {
+          maxEntryBytes: MAX_ARCHIVE_PREVIEW_BYTES,
+        })
+      } catch (err: any) {
+        const msg = String(err?.message ?? err)
+        if (/encrypt|password/i.test(msg)) throw ctx.fail(400, '压缩包已加密，无法读取')
+        if (/exceeds|超过大小上限|ZIP_BOMB/i.test(msg)) {
+          throw ctx.fail(413, '压缩包条目超过大小上限（8MB）或触发防炸弹限制')
+        }
+        throw ctx.fail(400, `提取压缩包内文件失败：${msg}`)
+      }
+      try {
+        ctx.res.statusCode = 200
+        ctx.res.setHeader('Content-Type', mimeOf(innerName))
+        ctx.res.setHeader('Content-Length', String(extracted.size))
+        ctx.res.setHeader('Content-Disposition', contentDisposition(disposition, innerName))
+        ctx.res.setHeader('X-Content-Type-Options', 'nosniff')
+        await pipeline(createReadStream(extracted.tmpPath), ctx.res)
+      } finally {
+        extracted.cleanup()
+      }
+      return
+    }
+    let data: Buffer
+    try {
+      data = await extractArchiveEntryBuffer(
+        archivePath,
+        innerPath,
+        archiveFileName || 'archive.bin',
+        MAX_ARCHIVE_PREVIEW_BYTES,
+      )
+    } catch (err: any) {
+      const msg = String(err?.message ?? err)
+      if (/7Z_UNAVAILABLE/i.test(msg)) throw ctx.fail(400, '当前环境缺少解压工具，无法读取该压缩包内文件')
+      if (/encrypt|password/i.test(msg)) throw ctx.fail(400, '压缩包已加密，无法读取')
+      if (/exceeds|超过大小上限/i.test(msg)) throw ctx.fail(413, '压缩包条目超过大小上限（8MB）')
+      throw ctx.fail(400, `提取压缩包内文件失败：${msg}`)
+    }
+    ctx.res.statusCode = 200
+    ctx.res.setHeader('Content-Type', mimeOf(innerName))
+    ctx.res.setHeader('Content-Length', String(data.length))
+    ctx.res.setHeader('Content-Disposition', contentDisposition(disposition, innerName))
+    ctx.res.setHeader('X-Content-Type-Options', 'nosniff')
+    ctx.res.end(data)
+  })
+}
+
 async function handleFilePreview(ctx: ApiContext): Promise<void> {
   const user = ctx.requireUser()
   const sourceRef = (ctx.query.get('source_ref') ?? ctx.query.get('ref') ?? '').trim()
@@ -511,27 +576,13 @@ async function handleFilePreview(ctx: ApiContext): Promise<void> {
       } catch {
         throw ctx.fail(403, '路径非法或越权访问')
       }
-      let data: Buffer
-      try {
-        data = await extractArchiveEntryBuffer(
-          filePath,
-          innerPath,
-          blobMeta?.original_name || 'archive.zip',
-          20 * 1024 * 1024,
-        )
-      } catch (err: any) {
-        const msg = String(err?.message ?? err)
-        if (/7Z_UNAVAILABLE/i.test(msg)) throw ctx.fail(400, '当前环境缺少解压工具，无法读取该压缩包内文件')
-        if (/encrypt|password/i.test(msg)) throw ctx.fail(400, '压缩包已加密，无法读取')
-        throw ctx.fail(400, `提取压缩包内文件失败：${msg}`)
-      }
-      const innerName = basename(innerPath.replace(/\\/g, '/')) || 'file.bin'
-      ctx.res.statusCode = 200
-      ctx.res.setHeader('Content-Type', mimeOf(innerName))
-      ctx.res.setHeader('Content-Length', String(data.length))
-      ctx.res.setHeader('Content-Disposition', contentDisposition(disposition, innerName))
-      ctx.res.setHeader('X-Content-Type-Options', 'nosniff')
-      ctx.res.end(data)
+      await streamArchiveEntryToResponse(
+        ctx,
+        filePath,
+        innerPath,
+        blobMeta?.original_name || 'archive.zip',
+        disposition,
+      )
       return
     }
     const info = await stat(filePath)
@@ -603,22 +654,7 @@ async function handleFilePreview(ctx: ApiContext): Promise<void> {
         throw ctx.fail(403, '路径非法或越权访问')
       }
       if (!(await pathIsFile(archivePath))) throw ctx.fail(404, '压缩包不存在')
-      let data: Buffer
-      try {
-        data = await extractEntryToBuffer(archivePath, innerPath, { maxEntryBytes: 20 * 1024 * 1024 })
-      } catch (err: any) {
-        const msg = String(err?.message ?? err)
-        if (/7Z_UNAVAILABLE/i.test(msg)) throw ctx.fail(400, '当前环境缺少解压工具，无法读取该压缩包内文件')
-        if (/encrypt|password/i.test(msg)) throw ctx.fail(400, '压缩包已加密，无法读取')
-        throw ctx.fail(400, `提取压缩包内文件失败：${msg}`)
-      }
-      const innerName = basename(innerPath.replace(/\\/g, '/')) || 'file.bin'
-      ctx.res.statusCode = 200
-      ctx.res.setHeader('Content-Type', mimeOf(innerName))
-      ctx.res.setHeader('Content-Length', String(data.length))
-      ctx.res.setHeader('Content-Disposition', contentDisposition(disposition, innerName))
-      ctx.res.setHeader('X-Content-Type-Options', 'nosniff')
-      ctx.res.end(data)
+      await streamArchiveEntryToResponse(ctx, archivePath, innerPath, basename(archiveRel), disposition)
       return
     }
 
@@ -717,8 +753,19 @@ export function createApp(ctx: AppContext): { server: Server; handler: (req: Inc
     const user = ctx.requireUser()
     const sourceRef = (ctx.query.get('source_ref') ?? ctx.query.get('ref') ?? '').trim()
     if (!sourceRef) throw ctx.fail(400, '缺少 source_ref 参数')
+    const sheet = (ctx.query.get('sheet') ?? '').trim() || undefined
+    const offsetRaw = ctx.query.get('offset')
+    const limitRaw = ctx.query.get('limit')
+    const offset =
+      offsetRaw !== null && Number.isFinite(Number(offsetRaw))
+        ? Math.max(0, Math.floor(Number(offsetRaw)))
+        : undefined
+    const limit =
+      limitRaw !== null && Number.isFinite(Number(limitRaw))
+        ? Math.max(1, Math.min(200, Math.floor(Number(limitRaw))))
+        : undefined
     try {
-      ctx.ok(await buildStructuredPreview(ctx.db, ctx.dataDir, user, sourceRef))
+      ctx.ok(await buildStructuredPreview(ctx.db, ctx.dataDir, user, sourceRef, { sheet, offset, limit }))
     } catch (err: any) {
       const status = Number(err?.status)
       if (status >= 400 && status < 600) throw ctx.fail(status, String(err?.message ?? '预览失败'))

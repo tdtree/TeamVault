@@ -9,6 +9,7 @@ import type Database from 'better-sqlite3'
 import { toMarkdown, toMarkdownBytes, formatFromExtension } from '@firecrawl/anydoc'
 import { classifyPdf, extractPagesMarkdown, processPdf } from '@firecrawl/pdf-inspector'
 import { sha256Buffer, sha256File } from '../perf/stream-blob.js'
+import { runExternalCli } from '../perf/worker-bridge.js'
 import { chunkMarkdown } from '../kb/chunker.js'
 import { float32ToBase64, toFloat32Normalized } from '../kb/vector.js'
 
@@ -124,6 +125,16 @@ function findInPath(names: string[], envVar?: string): string | null {
 export function findPdftoppmBinary(): string | null {
   const names = process.platform === 'win32' ? ['pdftoppm.exe', 'pdftoppm'] : ['pdftoppm']
   return findInPath(names, 'PDFTOPPM_BIN')
+}
+
+export function findPdftotextBinary(): string | null {
+  const names = process.platform === 'win32' ? ['pdftotext.exe', 'pdftotext'] : ['pdftotext']
+  return findInPath(names, 'PDFTOTEXT_BIN')
+}
+
+export function findPdfinfoBinary(): string | null {
+  const names = process.platform === 'win32' ? ['pdfinfo.exe', 'pdfinfo'] : ['pdfinfo']
+  return findInPath(names, 'PDFINFO_BIN')
 }
 
 function normalizeExt(ext: string | undefined | null): string {
@@ -452,10 +463,10 @@ async function renderPdfPageWithPdftoppm(pdfPath: string, pageNo: number): Promi
   const singleOut = `${prefix}.png`
   const numberedOut = `${prefix}-${pageNo}.png`
   try {
-    await execFileAsync(
-      bin,
+    await runExternalCli(
+      'pdftoppm',
       ['-png', '-r', '150', '-f', String(pageNo), '-l', String(pageNo), '-singlefile', pdfPath, prefix],
-      { timeout: 30000, maxBuffer: 4 * 1024 * 1024, windowsHide: true },
+      { pool: 'preview', timeoutMs: 30_000, maxStdoutBytes: 256 * 1024 },
     )
     const actual = existsSync(singleOut) ? singleOut : existsSync(numberedOut) ? numberedOut : null
     if (!actual) return null
@@ -498,52 +509,142 @@ function assemblePdfMarkdownWithOcr(
   return `${fallbackMd}${additions}`.trim()
 }
 
+const MIN_TEXT_CHARS_PER_PDF_PAGE = 25
+const MAX_PDFTOTEXT_STDOUT_BYTES = 8 * 1024 * 1024
+
+async function extractPdfWithPoppler(
+  pdfPath: string,
+): Promise<{ markdown: string; pageMarkdowns: PdfPageMarkdown[]; pagesNeedingOcr: number[] }> {
+  let declaredPages = 0
+  if (findPdfinfoBinary()) {
+    try {
+      const { stdout } = await runExternalCli('pdfinfo', [pdfPath], {
+        pool: 'preview',
+        timeoutMs: 15_000,
+        maxStdoutBytes: 256 * 1024,
+      })
+      const infoText = stdout.toString('utf8')
+      if (/^Encrypted:\s*yes\b/im.test(infoText)) {
+        throw new Error('PDF 已加密，无法解析')
+      }
+      const m = /^Pages:\s*(\d+)/m.exec(infoText)
+      if (m) declaredPages = Math.max(0, Number(m[1]) || 0)
+    } catch (err: any) {
+      const msg = String(err?.message ?? err)
+      if (/encrypt|password|已加密/i.test(msg)) {
+        throw new Error(`PDF 已加密，无法解析：${msg}`)
+      }
+    }
+  }
+
+  let text = ''
+  try {
+    const { stdout } = await runExternalCli('pdftotext', ['-enc', 'UTF-8', '-layout', pdfPath, '-'], {
+      pool: 'extract',
+      timeoutMs: 45_000,
+      maxStdoutBytes: MAX_PDFTOTEXT_STDOUT_BYTES,
+    })
+    text = stdout.toString('utf8')
+  } catch (err: any) {
+    const msg = String(err?.message ?? err)
+    if (/encrypt|password|incorrect password/i.test(msg)) {
+      throw new Error(`PDF 已加密，无法解析：${msg}`)
+    }
+    throw new Error(`PDF 解析失败：${msg}`)
+  }
+
+  const rawPages = text.split('\f')
+  if (rawPages.length > 1 && rawPages[rawPages.length - 1].trim() === '') {
+    rawPages.pop()
+  }
+  const pageCount = Math.max(declaredPages, rawPages.length, 1)
+  const pageMarkdowns: PdfPageMarkdown[] = []
+  const pagesNeedingOcr: number[] = []
+  const mdParts: string[] = []
+  for (let i = 0; i < pageCount; i++) {
+    const pageText = String(rawPages[i] ?? '').trim()
+    const nonSpaceLen = pageText.replace(/\s+/g, '').length
+    const needsOcr = nonSpaceLen < MIN_TEXT_CHARS_PER_PDF_PAGE
+    pageMarkdowns.push({ page: i, markdown: pageText, needsOcr })
+    if (needsOcr) pagesNeedingOcr.push(i + 1)
+    if (pageText) mdParts.push(pageText)
+  }
+  return {
+    markdown: mdParts.join('\n\n').trim(),
+    pageMarkdowns,
+    pagesNeedingOcr: normalizePageNumbers(pagesNeedingOcr),
+  }
+}
+
 async function parsePdfSource(
   source: ParseSource,
   opts: ParseOptions,
   usage: UsageCounter,
 ): Promise<ParsedContent> {
-  const buffer = await readSourceBuffer(source)
   let markdown = ''
   let pageMarkdowns: PdfPageMarkdown[] | null = null
   let pagesNeedingOcr: number[] = []
-  try {
-    const result = processPdf(buffer)
-    markdown = String(result.markdown ?? '')
-  } catch (err: any) {
-    const message = String(err?.message ?? err)
-    if (err?.code === 'encrypted' || /encrypt|password/i.test(message)) {
-      throw new Error(`PDF 已加密，无法解析：${message}`)
-    }
-    throw new Error(`PDF 解析失败：${message}`)
-  }
+  let buffer: Buffer | null = null
 
-  // 逐页缺字检测：extractPagesMarkdown 给出准确的逐页 needsOcr 与 1-indexed 页号
-  try {
-    const pageResult = extractPagesMarkdown(buffer)
-    const pages = pageResult?.pages ?? []
-    pageMarkdowns = pages.map((p) => ({
-      page: Number(p.page),
-      markdown: String(p.markdown ?? ''),
-      needsOcr: Boolean(p.needsOcr),
-    }))
-    pagesNeedingOcr = normalizePageNumbers(pageResult?.pagesNeedingOcr)
-    if (pagesNeedingOcr.length === 0) {
-      pagesNeedingOcr = normalizePageNumbers(
-        pageMarkdowns.filter((p) => p.needsOcr).map((p) => p.page + 1),
-      )
-    }
-  } catch {
+  // 优先走短命 C 进程 poppler（pdfinfo + pdftotext），主进程零 PDF Buffer 驻留、退出即归还 RSS
+  const usePoppler = source.kind === 'file' && Boolean(findPdftotextBinary())
+  if (usePoppler && source.kind === 'file') {
+    const extracted = await extractPdfWithPoppler(source.filePath)
+    markdown = extracted.markdown
+    pageMarkdowns = extracted.pageMarkdowns
+    pagesNeedingOcr = extracted.pagesNeedingOcr
+  } else {
+    // 回退路径：移除 processPdf + extractPagesMarkdown 双重全量解析，仅执行一次 extractPagesMarkdown
+    buffer = await readSourceBuffer(source)
     try {
-      const cls = classifyPdf(buffer)
-      // classifyPdf 返回 0-indexed，统一转 1-indexed
-      pagesNeedingOcr = normalizePageNumbers((cls?.pagesNeedingOcr ?? []).map((n) => Number(n) + 1))
-    } catch {
-      pagesNeedingOcr = []
+      const pageResult = extractPagesMarkdown(buffer)
+      const pages = pageResult?.pages ?? []
+      pageMarkdowns = pages.map((p) => ({
+        page: Number(p.page),
+        markdown: String(p.markdown ?? ''),
+        needsOcr: Boolean(p.needsOcr),
+      }))
+      pagesNeedingOcr = normalizePageNumbers(pageResult?.pagesNeedingOcr)
+      if (pagesNeedingOcr.length === 0) {
+        pagesNeedingOcr = normalizePageNumbers(
+          pageMarkdowns.filter((p) => p.needsOcr).map((p) => p.page + 1),
+        )
+      }
+      markdown = pageMarkdowns
+        .map((p) => p.markdown.trim())
+        .filter(Boolean)
+        .join('\n\n')
+        .trim()
+      if (!markdown && typeof (pageResult as any)?.markdown === 'string') {
+        markdown = String((pageResult as any).markdown)
+      }
+    } catch (pageErr: any) {
+      const pageMsg = String(pageErr?.message ?? pageErr)
+      if (pageErr?.code === 'encrypted' || /encrypt|password/i.test(pageMsg)) {
+        throw new Error(`PDF 已加密，无法解析：${pageMsg}`)
+      }
+      try {
+        const result = processPdf(buffer)
+        markdown = String(result.markdown ?? '')
+      } catch (err: any) {
+        const message = String(err?.message ?? err)
+        if (err?.code === 'encrypted' || /encrypt|password/i.test(message)) {
+          throw new Error(`PDF 已加密，无法解析：${message}`)
+        }
+        throw new Error(`PDF 解析失败：${message}`)
+      }
+      try {
+        const cls = classifyPdf(buffer)
+        // classifyPdf 返回 0-indexed，统一转 1-indexed
+        pagesNeedingOcr = normalizePageNumbers((cls?.pagesNeedingOcr ?? []).map((n) => Number(n) + 1))
+      } catch {
+        pagesNeedingOcr = []
+      }
     }
   }
 
   if (pagesNeedingOcr.length === 0) {
+    buffer = null
     return { markdown, ocrPagesUsed: 0, pagesNeedingOcr: [], status: 'indexed' }
   }
 
@@ -588,11 +689,14 @@ async function parsePdfSource(
       } else if (!findPdftoppmBinary()) {
         renderAvailable = false
         if (!failureReason) failureReason = 'PDF 页面渲染为图片失败（请检查 pdftoppm）'
-      } else if (!pdfPathForRender) {
+      } else if (!pdfPathForRender && buffer) {
         tmpPdf = join(ensureTmpRoot(), `tv-src-${randomUUID()}.pdf`)
         writeFileSync(tmpPdf, buffer)
         pdfPathForRender = tmpPdf
       }
+      buffer = null
+    } else {
+      buffer = null
     }
 
     try {

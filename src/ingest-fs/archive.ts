@@ -6,6 +6,7 @@ import { delimiter, extname, join } from 'node:path'
 import { promisify, TextDecoder } from 'node:util'
 import { open as yauzlOpen, type Entry, type ZipFile } from 'yauzl'
 import { assertSafeArchiveEntryPath } from '../auth/permissions.js'
+import { hasWorkerBinary, runWorkerJson } from '../perf/worker-bridge.js'
 
 const execFileAsync = promisify(execFile)
 
@@ -383,6 +384,33 @@ export async function listArchiveEntries(
   const format = archiveFormat(archivePath)
   const maxEntries = opts.maxEntries && opts.maxEntries > 0 ? opts.maxEntries : 100000
   if (format === 'zip') {
+    if (hasWorkerBinary()) {
+      try {
+        const { data } = await runWorkerJson<{
+          entries: Array<{ path: string; size: number; compressed: number; is_dir: boolean }>
+          truncated: boolean
+        }>(
+          ['archive-list', archivePath, '--max-entries', String(maxEntries)],
+          { pool: 'preview', timeoutMs: 20_000, maxStdoutBytes: 4 * 1024 * 1024 },
+        )
+        return {
+          entries: (data?.entries ?? []).map((e) => ({
+            innerPath: String(e.path ?? '').replace(/\\/g, '/'),
+            size: Number(e.size) || 0,
+            encrypted: false,
+            isDirectory: Boolean(e.is_dir),
+          })),
+          encrypted: false,
+          format,
+        }
+      } catch (err: any) {
+        const message = String(err?.message ?? err)
+        if (err?.code === 'ENCRYPTED' || /encrypt|password/i.test(message)) {
+          return { entries: [], encrypted: true, format, error: 'ENCRYPTED' }
+        }
+        return { entries: [], encrypted: false, format, error: `ZIP_LIST_FAILED：${message}` }
+      }
+    }
     try {
       const listed = await listZipEntries(archivePath, maxEntries)
       return { ...listed, format }
@@ -395,6 +423,63 @@ export async function listArchiveEntries(
     }
   }
   return listSevenZipEntries(archivePath, format)
+}
+
+export async function extractZipEntryToTemp(
+  archivePath: string,
+  innerPath: string,
+  opts: ExtractToTempOptions = {},
+): Promise<{ tmpPath: string; size: number; cleanup: () => void }> {
+  const safeInner = assertSafeArchiveEntryPath(innerPath)
+  const maxEntryBytes = opts.maxEntryBytes ?? MAX_ENTRY_BYTES_DEFAULT
+  const format = archiveFormat(archivePath)
+  if (format === 'zip' && hasWorkerBinary()) {
+    const tmpRoot = opts.tmpRoot ?? join(tmpdir(), 'teamvault')
+    mkdirSync(tmpRoot, { recursive: true })
+    const rawExt = extname(String(safeInner).replace(/\\/g, '/')).toLowerCase()
+    const safeExt = /^\.[A-Za-z0-9]{1,8}$/.test(rawExt) ? rawExt : '.bin'
+    const tmpPath = join(tmpRoot, `tv-ex-${randomUUID()}${safeExt}`)
+    try {
+      const { data } = await runWorkerJson<{ bytes: number }>(
+        [
+          'archive-extract',
+          archivePath,
+          '--entry',
+          safeInner,
+          '--out',
+          tmpPath,
+          '--max-bytes',
+          String(maxEntryBytes),
+        ],
+        { pool: 'extract', timeoutMs: 30_000, maxStdoutBytes: 256 * 1024 },
+      )
+      const size = Number(data?.bytes) || statSync(tmpPath).size
+      let cleaned = false
+      return {
+        tmpPath,
+        size,
+        cleanup: (): void => {
+          if (cleaned) return
+          cleaned = true
+          try {
+            unlinkSync(tmpPath)
+          } catch {
+            /* ignore */
+          }
+        },
+      }
+    } catch (err) {
+      try {
+        unlinkSync(tmpPath)
+      } catch {
+        /* ignore */
+      }
+      throw err
+    }
+  }
+  const res = await extractEntryToTemp(archivePath, safeInner, opts)
+  const size = statSync(res.tmpPath).size
+  return { ...res, size }
 }
 
 export async function extractEntryToBuffer(

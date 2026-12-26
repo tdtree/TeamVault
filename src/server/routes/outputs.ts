@@ -177,21 +177,41 @@ export function registerOutputsRoutes(router: Router, _ctx: AppContext): void {
       : []
     if (sourceRefs.length === 0) throw ctx.fail(400, '请提供待合并的源表引用')
     try {
-      const tables = []
-      for (const ref of sourceRefs) {
-        tables.push(await readTableFromSourceRef(ctx.db, ctx.dataDir, user, ref))
-      }
       const mode = body?.mode === 'group_sum' ? 'group_sum' : 'union'
       const sumColumnsRaw = body?.sumColumns ?? body?.sum_columns
-      const merged = mergeTables(tables, {
-        mode,
+      const mergeOpts = {
+        mode: mode as 'union' | 'group_sum',
         keyColumn: asText(body?.keyColumn ?? body?.key_column) || undefined,
         sumColumns: Array.isArray(sumColumnsRaw)
           ? sumColumnsRaw.map((c: unknown) => String(c ?? '')).filter(Boolean)
           : undefined,
         aliasMap: loadAliases(ctx.db, body?.aliasMap ?? body?.alias_map),
         includeSourceCol: parseFlag(body?.includeSourceCol ?? body?.include_source_col),
-      })
+      }
+      const MAX_MERGED_ROWS = 50_000
+      let merged: ReturnType<typeof mergeTables>
+      if (mode === 'union' && !mergeOpts.includeSourceCol) {
+        // union 模式逐表流式归并，避免所有源表同时驻留 tables[]
+        let acc = await readTableFromSourceRef(ctx.db, ctx.dataDir, user, sourceRefs[0])
+        if (acc.rows.length > MAX_MERGED_ROWS) throw ctx.fail(413, `合并结果超过 ${MAX_MERGED_ROWS} 行上限`)
+        for (let i = 1; i < sourceRefs.length; i++) {
+          const next = await readTableFromSourceRef(ctx.db, ctx.dataDir, user, sourceRefs[i])
+          const combined = mergeTables([acc, next], mergeOpts)
+          if (combined.rows.length > MAX_MERGED_ROWS) throw ctx.fail(413, `合并结果超过 ${MAX_MERGED_ROWS} 行上限`)
+          acc = { columns: combined.columns, rows: combined.rows, sourceLabel: acc.sourceLabel }
+        }
+        merged = { columns: acc.columns, rows: acc.rows }
+      } else {
+        const tables = []
+        let totalRows = 0
+        for (const ref of sourceRefs) {
+          const tbl = await readTableFromSourceRef(ctx.db, ctx.dataDir, user, ref)
+          totalRows += tbl.rows.length
+          if (totalRows > MAX_MERGED_ROWS) throw ctx.fail(413, `待合并总行数超过 ${MAX_MERGED_ROWS} 行上限`)
+          tables.push(tbl)
+        }
+        merged = mergeTables(tables, mergeOpts)
+      }
       const format = body?.format === 'csv' ? 'csv' : 'xlsx'
       const fileName =
         asText(body?.fileName ?? body?.file_name) || `汇总-${ctx.nowMs()}.${format}`

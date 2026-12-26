@@ -1,4 +1,5 @@
 import { spawn, type ChildProcessByStdio } from 'node:child_process'
+import { existsSync } from 'node:fs'
 import { performance } from 'node:perf_hooks'
 import { createInterface } from 'node:readline'
 import type { Readable } from 'node:stream'
@@ -165,6 +166,18 @@ function getPoolSemaphore(pool: WorkerPool): PoolSemaphore {
 function resolveWorkerBin(): string {
   const configured = process.env.TV_WORKER_BIN?.trim()
   return configured ? configured : DEFAULT_WORKER_BIN
+}
+
+export function hasWorkerBinary(): boolean {
+  const bin = resolveWorkerBin()
+  return Boolean(bin) && existsSync(bin)
+}
+
+export function isWorkerMissingError(err: unknown): boolean {
+  if (!(err instanceof WorkerExecError)) return false
+  if (err.code !== 'WORKER_SPAWN_ERROR') return false
+  const causeCode = (err.cause as { code?: unknown } | undefined)?.code
+  return causeCode === 'ENOENT' || /ENOENT/i.test(err.message)
 }
 
 // ==================== stderr 定长环形截断缓冲（≤ 16KB） ====================

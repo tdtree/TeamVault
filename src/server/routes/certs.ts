@@ -18,7 +18,10 @@ import {
   updateEmployee,
   updateRegisteredStaff,
 } from '../../ledger/certs-staff.js'
-import { packCertsZip } from '../../ops/cert-packager.js'
+import { createReadStream } from 'node:fs'
+import { readFile } from 'node:fs/promises'
+import { pipeline } from 'node:stream/promises'
+import { packCertsZipToFile } from '../../ops/cert-packager.js'
 import { createLlmClient, loadLlmConfig } from '../../ai/llm-client.js'
 import {
   applyGuidanceAndReclassify,
@@ -368,35 +371,46 @@ export function registerCertsRoutes(router: Router, _ctx: AppContext): void {
       throw ctx.fail(400, String(err?.message ?? '证照编号无效'))
     }
     const watermarkText = asText(body?.watermarkText ?? body?.watermark_text ?? body?.watermark)
-    let result: Awaited<ReturnType<typeof packCertsZip>>
+    let result: Awaited<ReturnType<typeof packCertsZipToFile>>
     try {
-      result = await packCertsZip(ctx.db, ctx.dataDir, user, {
+      result = await packCertsZipToFile(ctx.db, ctx.dataDir, user, {
         companyCertIds,
         registeredStaffIds,
         watermarkText: watermarkText || undefined,
       })
     } catch (err: any) {
       const status = typeof err?.status === 'number' ? err.status : 400
-      throw ctx.fail(status === 403 ? 403 : 400, String(err?.message ?? '证照打包失败'))
+      throw ctx.fail(
+        status === 403 ? 403 : status === 413 ? 413 : 400,
+        String(err?.message ?? '证照打包失败'),
+      )
     }
 
-    const res = ctx.res
-    res.statusCode = 200
-    res.setHeader('Content-Type', 'application/zip')
-    const asciiName = result.filename.replace(/[^\x20-\x7E]/g, '_').replace(/["\\;]/g, '_') || 'certs-pack.zip'
-    const encoded = encodeURIComponent(result.filename).replace(/['()*]/g, (c) =>
-      `%${c.charCodeAt(0).toString(16).toUpperCase()}`,
-    )
-    res.setHeader(
-      'Content-Disposition',
-      `attachment; filename="${asciiName}"; filename*=UTF-8''${encoded}`,
-    )
-    res.setHeader('X-Content-Type-Options', 'nosniff')
-    res.setHeader('Cache-Control', 'no-store')
-    res.setHeader('Content-Length', String(result.buffer.length))
-    if (watermarkText) {
-      res.setHeader('X-Watermark-Text', encodeURIComponent(watermarkText))
+    try {
+      const res = ctx.res
+      res.statusCode = 200
+      res.setHeader('Content-Type', 'application/zip')
+      const asciiName = result.filename.replace(/[^\x20-\x7E]/g, '_').replace(/["\\;]/g, '_') || 'certs-pack.zip'
+      const encoded = encodeURIComponent(result.filename).replace(/['()*]/g, (c) =>
+        `%${c.charCodeAt(0).toString(16).toUpperCase()}`,
+      )
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="${asciiName}"; filename*=UTF-8''${encoded}`,
+      )
+      res.setHeader('X-Content-Type-Options', 'nosniff')
+      res.setHeader('Cache-Control', 'no-store')
+      res.setHeader('Content-Length', String(result.size))
+      if (watermarkText) {
+        res.setHeader('X-Watermark-Text', encodeURIComponent(watermarkText))
+      }
+      if (typeof res.write === 'function' && typeof res.on === 'function') {
+        await pipeline(createReadStream(result.tmpPath), res)
+      } else {
+        res.end(await readFile(result.tmpPath))
+      }
+    } finally {
+      await result.cleanup()
     }
-    res.end(result.buffer)
   })
 }

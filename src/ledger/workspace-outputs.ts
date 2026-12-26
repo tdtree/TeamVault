@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { basename, dirname, extname, join } from 'node:path'
 import { TextDecoder } from 'node:util'
 import { toMarkdownBytes, formatFromExtension } from '@firecrawl/anydoc'
@@ -20,6 +20,7 @@ import {
 import { parseCsvRows } from './bank-flows.js'
 import { writeAuditLog, type Db } from './db.js'
 import { resolveBlobPath } from '../perf/stream-blob.js'
+import { hasWorkerBinary, runWorkerJsonl } from '../perf/worker-bridge.js'
 import { buildCsvBuffer, buildXlsxBuffer, type XlsxSheetInput } from './xlsx-builder.js'
 import type { AssetVersionRow, FileBlobRow, WorkspaceFileRow } from './types.js'
 
@@ -156,6 +157,61 @@ async function parseBufferTable(
   throw new Error(`不支持的表格格式：${ext ? `.${ext}` : '未知'}（仅支持 CSV/XLSX/XLS）`)
 }
 
+const MAX_TABLE_SOURCE_BYTES = 16 * 1024 * 1024
+const MAX_EXCEL_WORKER_BYTES = 50 * 1024 * 1024
+const MAX_EXCEL_WORKER_ROWS = 50_000
+
+async function readFileTableGuarded(
+  physicalPath: string,
+  fileName: string,
+  sourceLabel: string,
+): Promise<SourceTable> {
+  let fileSize = 0
+  try {
+    fileSize = statSync(physicalPath).size
+  } catch {
+    throw fail(404, '源文件不存在或已清理')
+  }
+  const ext = extname(fileName).toLowerCase().replace(/^\./, '')
+  if ((ext === 'xlsx' || ext === 'xls') && hasWorkerBinary()) {
+    if (fileSize > MAX_EXCEL_WORKER_BYTES) {
+      throw fail(413, `源表超过 50MB 上限：${sourceLabel}`)
+    }
+    let columns: string[] = []
+    const rows: Array<Array<string | number>> = []
+    await runWorkerJsonl<{ t: string; columns?: string[]; v?: string[] }>(
+      ['excel-to-jsonl', physicalPath, '--max-rows', String(MAX_EXCEL_WORKER_ROWS)],
+      { pool: 'extract', timeoutMs: 60_000 },
+      (batch) => {
+        for (const item of batch) {
+          if (item.t === 'meta' && Array.isArray(item.columns)) {
+            columns = item.columns.map((h, i) => String(h ?? '').trim() || `列${i + 1}`)
+          } else if (item.t === 'row' && Array.isArray(item.v)) {
+            rows.push(columns.map((_c, i) => coerceCell(String(item.v?.[i] ?? ''))))
+          }
+        }
+      },
+      500,
+    )
+    if (columns.length === 0 && rows.length === 0) throw new Error(`源表为空：${sourceLabel}`)
+    return { columns, rows, sourceLabel }
+  }
+  if (fileSize > MAX_TABLE_SOURCE_BYTES) {
+    throw fail(413, `源表超过 16MB 上限：${sourceLabel}，请拆分后再合并`)
+  }
+  let buffer: Buffer | null = null
+  try {
+    buffer = readFileSync(physicalPath)
+    return await parseBufferTable(buffer, fileName, sourceLabel)
+  } catch (err: any) {
+    if (err && typeof err.status === 'number') throw err
+    if (err?.code === 'ENOENT') throw fail(404, '源文件不存在或已清理')
+    throw err
+  } finally {
+    buffer = null
+  }
+}
+
 export async function readTableFromSourceRef(
   db: Db,
   dataDir: string,
@@ -190,16 +246,10 @@ export async function readTableFromSourceRef(
     } catch {
       throw fail(400, '非法文件哈希')
     }
-    let buffer: Buffer
-    try {
-      buffer = readFileSync(physicalPath)
-    } catch {
-      throw fail(404, '源文件不存在或已清理')
-    }
     const extRaw = String(blob.file_ext ?? '').trim()
     const extPart = extRaw ? (extRaw.startsWith('.') ? extRaw : `.${extRaw}`) : ''
     const label = String(blob.original_name ?? '').trim() || `blob-${hash.slice(0, 8)}${extPart}`
-    return parseBufferTable(buffer, label, label)
+    return readFileTableGuarded(physicalPath, label, label)
   }
 
   if (ref.startsWith('nas:')) {
@@ -225,14 +275,8 @@ export async function readTableFromSourceRef(
     } catch {
       throw forbidden('路径非法或越权访问')
     }
-    let buffer: Buffer
-    try {
-      buffer = readFileSync(physicalPath)
-    } catch {
-      throw fail(404, '源文件不存在')
-    }
     const label = basename(relPath.replace(/\\/g, '/')) || 'source.bin'
-    return parseBufferTable(buffer, label, label)
+    return readFileTableGuarded(physicalPath, label, label)
   }
 
   if (ref.startsWith('output:')) {
@@ -250,13 +294,7 @@ export async function readTableFromSourceRef(
     } catch {
       throw forbidden('路径非法或越权访问')
     }
-    let buffer: Buffer
-    try {
-      buffer = readFileSync(physicalPath)
-    } catch {
-      throw fail(404, '成果文件不存在或已清理')
-    }
-    return parseBufferTable(buffer, row.file_name, row.file_name)
+    return readFileTableGuarded(physicalPath, row.file_name, row.file_name)
   }
 
   throw fail(400, '不支持的 source_ref 格式')

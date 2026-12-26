@@ -17,6 +17,7 @@ import { canAccessDepartment } from '../departments/service.js'
 import { extractEntryToBuffer, isArchivePath, listArchiveEntries } from '../ingest-fs/archive.js'
 import { getOutputFile, resolveStoredOutputPath, readTableFromSourceRef } from '../ledger/workspace-outputs.js'
 import { resolveBlobPath } from '../perf/stream-blob.js'
+import { hasWorkerBinary, runWorkerJson } from '../perf/worker-bridge.js'
 import { readZipEntries } from '../perf/zip-util.js'
 
 export class PreviewError extends Error {
@@ -316,9 +317,9 @@ function resolveWorkbookTarget(target: string): string {
 export async function parseXlsxSheets(buffer: Buffer): Promise<PreviewSheet[]> {
   if (!Buffer.isBuffer(buffer) || buffer.length === 0) throw new Error('XLSX 文件为空')
   const entries = await readZipEntries(buffer, {
-    maxEntries: 10000,
-    maxEntryBytes: 64 * 1024 * 1024,
-    maxTotalBytes: 256 * 1024 * 1024,
+    maxEntries: 4096,
+    maxEntryBytes: 8 * 1024 * 1024,
+    maxTotalBytes: 16 * 1024 * 1024,
   })
   const byName = new Map<string, Buffer>()
   for (const e of entries) {
@@ -772,7 +773,13 @@ export async function readPreviewSourceBuffer(
 }
 
 function tableResponse(source: ResolvedPreviewSource, sheets: PreviewSheet[]): Record<string, any> {
-  const first = sheets[0] ?? {
+  const cappedSheets = sheets.map((s) => ({
+    name: s.name,
+    columns: s.columns,
+    rows: s.rows.slice(0, 200),
+    totalRows: s.totalRows,
+  }))
+  const first = cappedSheets[0] ?? {
     name: basename(source.fileName, extname(source.fileName)) || 'Sheet1',
     columns: [],
     rows: [],
@@ -785,10 +792,16 @@ function tableResponse(source: ResolvedPreviewSource, sheets: PreviewSheet[]): R
     format: source.ext,
     mimeType: source.mimeType,
     columns: first.columns,
-    rows: first.rows.slice(0, 200),
+    rows: first.rows,
     totalRows: first.totalRows,
-    sheets,
+    sheets: cappedSheets,
   }
+}
+
+export interface StructuredPreviewOptions {
+  sheet?: string
+  offset?: number
+  limit?: number
 }
 
 export async function buildStructuredPreview(
@@ -796,6 +809,7 @@ export async function buildStructuredPreview(
   dataDir: string,
   user: AuthUser | null | undefined,
   sourceRef: string,
+  opts: StructuredPreviewOptions = {},
 ): Promise<Record<string, any>> {
   const source = await resolvePreviewSource(db, dataDir, user, sourceRef)
   const ext = source.ext
@@ -822,25 +836,81 @@ export async function buildStructuredPreview(
       return tableResponse(source, [sheet])
     }
 
-    if (ext === 'xlsx') {
-      const buffer = await readPreviewSourceBuffer(source, { maxBytes: limitBytes })
-      const sheets = await parseXlsxSheets(buffer)
-      return tableResponse(source, sheets)
+    if (ext === 'xlsx' || (ext === 'xls' && !source.innerPath)) {
+      if (!source.innerPath && source.physicalPath && hasWorkerBinary()) {
+        const offset = Math.max(0, Math.floor(opts.offset ?? 0))
+        const limit = Math.max(1, Math.min(200, Math.floor(opts.limit ?? 200)))
+        const workerArgs = [
+          'excel-preview',
+          source.physicalPath,
+          ...(opts.sheet ? ['--sheet', opts.sheet] : []),
+          '--offset',
+          String(offset),
+          '--limit',
+          String(limit),
+          '--max-cols',
+          '100',
+          '--max-file-bytes',
+          String(50 * 1024 * 1024),
+        ]
+        try {
+          const { data } = await runWorkerJson<{
+            sheets: Array<{ name: string; rows: number; cols: number }>
+            active_sheet: string
+            offset: number
+            limit: number
+            total_rows: number
+            columns: string[]
+            rows: string[][]
+          }>(workerArgs, { pool: 'preview', timeoutMs: 30_000, maxStdoutBytes: 4 * 1024 * 1024 })
+          const activeName = data.active_sheet || data.sheets?.[0]?.name || 'Sheet1'
+          const sheets = (data.sheets ?? []).map((s) =>
+            s.name === activeName
+              ? {
+                  name: s.name,
+                  columns: data.columns ?? [],
+                  rows: (data.rows ?? []).slice(0, 200),
+                  totalRows: Number(data.total_rows ?? s.rows) || 0,
+                }
+              : { name: s.name, columns: [], rows: [], totalRows: Number(s.rows) || 0 },
+          )
+          return {
+            kind: 'table',
+            sourceRef: source.sourceRef,
+            fileName: source.fileName,
+            format: source.ext,
+            mimeType: source.mimeType,
+            activeSheet: activeName,
+            columns: data.columns ?? [],
+            rows: (data.rows ?? []).slice(0, 200),
+            totalRows: Number(data.total_rows) || 0,
+            sheets,
+          }
+        } catch (err: any) {
+          if (err?.code === 'FILE_TOO_LARGE' || err?.code === 'WORKER_FILE_TOO_LARGE') {
+            throw new PreviewTooLargeError(50 * 1024 * 1024)
+          }
+          throw err
+        }
+      }
+      if (ext === 'xlsx') {
+        const buffer = await readPreviewSourceBuffer(source, { maxBytes: limitBytes })
+        const sheets = await parseXlsxSheets(buffer)
+        return tableResponse(source, sheets)
+      }
+      if (source.physicalPath) {
+        const st = await stat(source.physicalPath)
+        if (st.size > limitBytes) throw new PreviewTooLargeError(limitBytes)
+      }
+      const tbl = await readTableFromSourceRef(db, dataDir, user, sourceRef)
+      const sheet = sheetFromRows(
+        basename(source.fileName, extname(source.fileName)) || 'Sheet1',
+        [tbl.columns.map((c) => String(c ?? '')), ...tbl.rows.map((r) => r.map((c) => String(c ?? '')))],
+      )
+      return tableResponse(source, [sheet])
     }
 
     if (ext === 'xls') {
-      if (!source.innerPath) {
-        if (source.physicalPath) {
-          const st = await stat(source.physicalPath)
-          if (st.size > limitBytes) throw new PreviewTooLargeError(limitBytes)
-        }
-        const tbl = await readTableFromSourceRef(db, dataDir, user, sourceRef)
-        const sheet = sheetFromRows(
-          basename(source.fileName, extname(source.fileName)) || 'Sheet1',
-          [tbl.columns.map((c) => String(c ?? '')), ...tbl.rows.map((r) => r.map((c) => String(c ?? '')))],
-        )
-        return tableResponse(source, [sheet])
-      }
       const buffer = await readPreviewSourceBuffer(source, { maxBytes: limitBytes })
       const fmt = formatFromExtension('xls')
       const md = String(await toMarkdownBytes(buffer, fmt ?? null))

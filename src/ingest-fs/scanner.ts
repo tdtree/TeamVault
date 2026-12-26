@@ -2,8 +2,14 @@ import { createHash } from 'node:crypto'
 import { readdirSync, realpathSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import type Database from 'better-sqlite3'
-import { assertSafeArchiveEntryPath, isInsideRoot } from '../auth/permissions.js'
+import { assertSafeArchiveEntryPath, isInsideRoot, resolveRealInsideRoot } from '../auth/permissions.js'
 import { createSemaphore } from '../perf/concurrency.js'
+import {
+  createScanSeenSession,
+  hasWorkerBinary,
+  runWorkerJsonl,
+  type ScanSeenRow,
+} from '../perf/worker-bridge.js'
 import type { IndexedFileRow, MountSpaceRow } from '../ledger/types.js'
 import {
   deleteDocument,
@@ -48,6 +54,8 @@ let nextProgressOwner = 1
 let currentProgressOwner = 0
 // 按 (db 实例, spaceId) 防重并发：防止定时扫描、入库队列与手动同步同时重扫同一空间导致双倍 I/O 与进度翻倍
 const activeSpaceScans = new WeakMap<object, Map<number, Promise<ScanSpaceResult>>>()
+// 跨空间全局串行锁：防止后台定时扫描与入库队列同时扫描不同空间，导致机械盘打爆与进度抽屉来回跳动
+const globalSpaceScanMutex = createSemaphore(1)
 
 const progressState: ScanProgress = {
   scanning: false,
@@ -584,6 +592,520 @@ function readScanLimits(
   return { maxLedgerIngestPerScan, ocrConcurrency }
 }
 
+// ==================== Rust tv-worker 流式扫盘 + SQLite _scan_seen 零内存 Diff ====================
+
+type WorkerScanEvent =
+  | { t: 'file'; rel: string; size: number; mtime_ms: number; ext: string; tier: string }
+  | { t: 'deferred'; rel: string; size: number; mtime_ms: number }
+  | { t: 'warn'; rel: string; code: string; msg: string }
+  | { t: 'summary'; files: number; deferred: number; ignored: number; warnings: number; elapsed_ms: number }
+
+function scanMinAgeMs(): number {
+  const v = Number(process.env.TV_SCAN_MIN_AGE_MS)
+  return Number.isFinite(v) && v >= 0 ? Math.floor(v) : 3000
+}
+
+function scanMaxPdfMb(): number {
+  const v = Number(process.env.TV_MAX_PDF_SCAN_MB)
+  return Number.isFinite(v) && v > 0 ? Math.floor(v) : 20
+}
+
+async function scanSpaceWithWorker(
+  db: Database.Database,
+  space: MountSpaceRow,
+  rootReal: string,
+  opts: ScanOptions,
+  nowMs: number,
+  result: ScanSpaceResult,
+  myOwner: number,
+): Promise<void> {
+  const spaceId = Number(space.id)
+  const rules = loadIgnoreRules(rootReal)
+  const mode = space.ingest_mode
+  const baseAllowCloudOcr = opts.parserOptions?.allowCloudOcr ?? Number(space.allow_cloud_ocr) === 1
+  const limits = readScanLimits(db, opts)
+  const parseSlots = createSemaphore(limits.ocrConcurrency)
+  const archiveLimitBytes = maxScanArchiveBytes()
+  const skipArchives = shouldSkipArchiveScan()
+  const poisonBatch = listPoisonFileRecords(db, spaceId, 1000)
+  const findPoisonRow = (relPath: string) => {
+    const hit = poisonBatch.records.get(relPath)
+    if (hit) return hit
+    return poisonBatch.truncated ? getPoisonFileRecord(db, spaceId, relPath) : null
+  }
+  const existingStmt = db.prepare(
+    `SELECT id, mtime_ms, file_size FROM indexed_files WHERE space_id = ? AND rel_path = ?`,
+  )
+  const docByFileStmt = db.prepare(
+    `SELECT id FROM kb_documents
+     WHERE indexed_file_id = ? OR (space_id = ? AND source_path = ?)
+     ORDER BY id ASC LIMIT 1`,
+  )
+
+  const recordWorkerError = (
+    relPath: string,
+    fileExt: string,
+    mtimeMs: number,
+    size: number,
+    err: unknown,
+  ): void => {
+    const msg = String((err as any)?.message ?? err)
+    result.errors++
+    pushProgressError(`${relPath}: ${msg}`)
+    try {
+      upsertIndexedFile(db, {
+        space_id: spaceId,
+        rel_path: relPath,
+        archive_parent: '',
+        file_ext: fileExt,
+        mtime_ms: mtimeMs,
+        file_size: size,
+        content_hash: '',
+        ocr_pages_used: 0,
+        status: 'error',
+        error_msg: msg,
+        updated_at: nowMs,
+      })
+    } catch {
+      /* ignore */
+    }
+    recordPoisonFileFailure(db, { spaceId, relPath, errorMsg: msg, nowMs, createdBy: 'system' })
+  }
+
+  const upsertMetaDoc = (
+    relPath: string,
+    indexedFileId: number,
+    markdown: string,
+    contentHash: string,
+    mtimeDate: string,
+    category: string,
+  ): void => {
+    if (mode !== 'kb_only' && mode !== 'both') {
+      deleteKbDocsForFile(db, indexedFileId > 0 ? indexedFileId : null, spaceId, relPath)
+      return
+    }
+    const docTitle = titleOf(relPath)
+    const existingDoc = docByFileStmt.get(indexedFileId, spaceId, relPath) as { id: number } | undefined
+    const chunks = chunkMarkdown({ title: docTitle, contentMd: markdown, relPath, mtimeDate, category })
+    const docInput = {
+      space_id: spaceId,
+      indexed_file_id: indexedFileId > 0 ? indexedFileId : null,
+      department_id: (space as any).department_id ?? null,
+      doc_source: 'nas' as const,
+      title: docTitle,
+      category,
+      source_path: relPath,
+      file_mtime_date: mtimeDate,
+      content_md: markdown,
+      content_hash: contentHash,
+      created_by: 'system',
+      enabled: 1,
+      chunks,
+    }
+    if (existingDoc) updateDocumentWithChunks(db, Number(existingDoc.id), docInput, nowMs)
+    else insertDocumentWithChunks(db, docInput, nowMs)
+  }
+
+  const diff = createScanSeenSession(db)
+  diff.prepare()
+  try {
+    const minAge = scanMinAgeMs()
+    const maxPdfMb = scanMaxPdfMb()
+    const scanRes = await runWorkerJsonl<WorkerScanEvent>(
+      [
+        'scan',
+        rootReal,
+        '--min-age-ms',
+        String(minAge),
+        '--threads',
+        '2',
+        '--max-pdf-mb',
+        String(maxPdfMb),
+        '--max-doc-mb',
+        '32',
+        '--max-img-mb',
+        '16',
+      ],
+      { pool: 'scan', timeoutMs: 600_000 },
+      (batch) => {
+        const rows: ScanSeenRow[] = []
+        for (const ev of batch) {
+          if (ev.t === 'file') {
+            if (isIgnored(ev.rel, false, rules)) {
+              result.skipped++
+              continue
+            }
+            rows.push({
+              rel_path: ev.rel,
+              file_size: Number(ev.size) || 0,
+              mtime_ms: Number(ev.mtime_ms) || 0,
+              ext: String(ev.ext ?? ''),
+              tier: String(ev.tier ?? 'meta_only'),
+            })
+          } else if (ev.t === 'deferred') {
+            result.skipped++
+            // 写入 deferred 标记，防止 deleteRemoved 误删 SMB 拷贝中的已有索引
+            rows.push({
+              rel_path: ev.rel,
+              file_size: Number(ev.size) || 0,
+              mtime_ms: Number(ev.mtime_ms) || 0,
+              ext: '',
+              tier: 'deferred',
+            })
+          } else if (ev.t === 'warn') {
+            pushProgressError(`${ev.rel || rootReal}: ${ev.msg}`)
+          } else if (ev.t === 'summary') {
+            result.skipped += Number(ev.ignored) || 0
+          }
+        }
+        diff.insertBatch(rows)
+      },
+      500,
+    )
+    void scanRes
+
+    // 分批清理已消失文件（跳过 deferred_writing 与 _scan_seen 中的 deferred 半写文件）
+    for (;;) {
+      const vanished = db
+        .prepare(
+          `SELECT id, rel_path FROM indexed_files
+           WHERE space_id = ? AND status != 'deferred_writing'
+             AND NOT EXISTS (SELECT 1 FROM _scan_seen s WHERE s.rel_path = indexed_files.rel_path)
+           LIMIT 200`,
+        )
+        .all(spaceId) as Array<{ id: number; rel_path: string }>
+      if (vanished.length === 0) break
+      for (const row of vanished) {
+        deleteKbDocsForFile(db, Number(row.id), spaceId, row.rel_path)
+        db.prepare(`DELETE FROM indexed_files WHERE id = ?`).run(Number(row.id))
+        if (findPoisonRow(row.rel_path)) {
+          clearPoisonFileRecord(db, spaceId, row.rel_path, nowMs)
+          poisonBatch.records.delete(row.rel_path)
+        }
+      }
+    }
+
+    const totalRow = db
+      .prepare(
+        `SELECT COUNT(*) AS cnt FROM _scan_seen s
+         LEFT JOIN indexed_files f ON f.space_id = ? AND f.rel_path = s.rel_path
+         WHERE s.tier != 'deferred'
+           AND (f.id IS NULL OR f.file_size != s.file_size OR f.mtime_ms != s.mtime_ms)`,
+      )
+      .get(spaceId) as { cnt?: number } | undefined
+    const totalChanged = Number(totalRow?.cnt ?? 0)
+    if (currentProgressOwner === myOwner) {
+      progressState.total = totalChanged
+    }
+
+    let ledgerIngestCount = 0
+    let finishedCount = 0
+    let afterRelPath = ''
+    let inFlight: Array<Promise<void>> = []
+
+    const flushInFlight = async (): Promise<void> => {
+      if (inFlight.length === 0) return
+      const pending = inFlight
+      inFlight = []
+      await Promise.all(pending)
+    }
+
+    for (;;) {
+      const batch = diff.listChangedBatch(spaceId, 200, afterRelPath)
+      if (batch.length === 0) break
+      afterRelPath = batch[batch.length - 1].rel_path
+
+      for (const row of batch) {
+        if (row.tier === 'deferred') continue
+        result.processed++
+        finishedCount++
+        if (currentProgressOwner === myOwner) {
+          progressState.processed = Math.min(finishedCount, Math.max(totalChanged, finishedCount))
+        }
+
+        const existing = existingStmt.get(spaceId, row.rel_path) as
+          | { id: number; mtime_ms: number; file_size: number }
+          | undefined
+        const poisonRow = findPoisonRow(row.rel_path)
+        const fileChanged =
+          !existing ||
+          Number(existing.mtime_ms) !== row.mtime_ms ||
+          Number(existing.file_size) !== row.file_size
+
+        if (poisonRow) {
+          if (!existing || !fileChanged) {
+            if (shouldSkipPoisonFile(poisonRow, nowMs)) {
+              result.skipped++
+              continue
+            }
+          } else {
+            clearPoisonFileRecord(db, spaceId, row.rel_path, nowMs)
+            poisonBatch.records.delete(row.rel_path)
+          }
+        }
+
+        let physicalPath: string
+        try {
+          physicalPath = resolveRealInsideRoot(rootReal, row.rel_path)
+        } catch (err) {
+          recordWorkerError(row.rel_path, row.ext, row.mtime_ms, row.file_size, err)
+          continue
+        }
+
+        const mtimeDate = formatLocalDate(row.mtime_ms)
+        const docTitle = titleOf(row.rel_path)
+
+        // Tier 1：压缩包仅列中心目录元数据（绝不解压内容）
+        if (row.tier === 'archive') {
+          if (skipArchives || row.file_size > archiveLimitBytes) {
+            const reason = skipArchives
+              ? '已配置跳过压缩包扫描，仅保留文件名登记'
+              : `压缩包超过 ${formatByteSize(archiveLimitBytes)} 扫描上限，仅登记目录信息`
+            const skipId = upsertIndexedFile(db, {
+              space_id: spaceId,
+              rel_path: row.rel_path,
+              archive_parent: '',
+              file_ext: row.ext,
+              mtime_ms: row.mtime_ms,
+              file_size: row.file_size,
+              content_hash: '',
+              ocr_pages_used: 0,
+              status: 'skipped',
+              error_msg: reason,
+              updated_at: nowMs,
+            })
+            deleteKbDocsForFile(db, skipId > 0 ? skipId : null, spaceId, row.rel_path)
+            result.skipped++
+            continue
+          }
+          try {
+            const listing = await listArchiveEntries(physicalPath, { maxEntries: MAX_ARCHIVE_LIST_ENTRIES })
+            if (listing.encrypted && listing.entries.length === 0) {
+              const id = upsertIndexedFile(db, {
+                space_id: spaceId,
+                rel_path: row.rel_path,
+                archive_parent: '',
+                file_ext: row.ext,
+                mtime_ms: row.mtime_ms,
+                file_size: row.file_size,
+                content_hash: '',
+                ocr_pages_used: 0,
+                status: 'encrypted_skipped',
+                error_msg: '压缩包已加密，无法读取目录',
+                updated_at: nowMs,
+              })
+              deleteKbDocsForFile(db, id > 0 ? id : null, spaceId, row.rel_path)
+              result.encrypted++
+              continue
+            }
+            if (listing.error && listing.entries.length === 0) {
+              recordWorkerError(row.rel_path, row.ext, row.mtime_ms, row.file_size, listing.error)
+              continue
+            }
+            const md = buildArchiveListingMarkdown({
+              title: docTitle,
+              relPath: row.rel_path,
+              format: listing.format,
+              size: row.file_size,
+              mtimeDate,
+              entries: listing.entries.filter((e) => !e.isDirectory),
+              truncated: listing.entries.length >= MAX_ARCHIVE_LIST_ENTRIES,
+            })
+            const hash = createHash('sha256').update(md, 'utf8').digest('hex')
+            const id = upsertIndexedFile(db, {
+              space_id: spaceId,
+              rel_path: row.rel_path,
+              archive_parent: '',
+              file_ext: row.ext,
+              mtime_ms: row.mtime_ms,
+              file_size: row.file_size,
+              content_hash: hash,
+              ocr_pages_used: 0,
+              status: 'indexed',
+              error_msg: '',
+              updated_at: nowMs,
+            })
+            upsertMetaDoc(row.rel_path, id, md, hash, mtimeDate, '压缩包目录')
+            if (poisonRow) {
+              clearPoisonFileRecord(db, spaceId, row.rel_path, nowMs)
+              poisonBatch.records.delete(row.rel_path)
+            }
+            result.indexed++
+          } catch (err) {
+            recordWorkerError(row.rel_path, row.ext, row.mtime_ms, row.file_size, err)
+          }
+          continue
+        }
+
+        // Tier 1：CAD 图纸与超阈值/非文本二进制文件仅登记元数据
+        if (row.tier === 'meta_only') {
+          if (isCadMetadataExt(row.ext)) {
+            const md = buildCadMetadataMarkdown({
+              title: docTitle,
+              relPath: row.rel_path,
+              fileExt: row.ext,
+              size: row.file_size,
+              mtimeDate,
+            })
+            const hash = createHash('sha256').update(md, 'utf8').digest('hex')
+            const id = upsertIndexedFile(db, {
+              space_id: spaceId,
+              rel_path: row.rel_path,
+              archive_parent: '',
+              file_ext: row.ext,
+              mtime_ms: row.mtime_ms,
+              file_size: row.file_size,
+              content_hash: hash,
+              ocr_pages_used: 0,
+              status: 'indexed',
+              error_msg: '',
+              updated_at: nowMs,
+            })
+            upsertMetaDoc(row.rel_path, id, md, hash, mtimeDate, '工程图纸')
+            result.indexed++
+          } else {
+            const skipId = upsertIndexedFile(db, {
+              space_id: spaceId,
+              rel_path: row.rel_path,
+              archive_parent: '',
+              file_ext: row.ext,
+              mtime_ms: row.mtime_ms,
+              file_size: row.file_size,
+              content_hash: '',
+              ocr_pages_used: 0,
+              status: 'skipped',
+              error_msg: '仅登记元数据（格式或文件大小超出自动正文解析上限），可按需预览或下载',
+              updated_at: nowMs,
+            })
+            deleteKbDocsForFile(db, skipId > 0 ? skipId : null, spaceId, row.rel_path)
+            result.skipped++
+          }
+          continue
+        }
+
+        // Tier 2：有界并发流式解析，绝不把所有 job 闭包累积在内存中
+        const parseOpts: ParseOptions = {
+          ...(opts.parserOptions ?? {}),
+          db,
+          relPath: row.rel_path,
+          mtimeDate,
+          title: docTitle,
+          fileExt: row.ext,
+          allowCloudOcr: baseAllowCloudOcr,
+          nowMs,
+        }
+        const task = parseSlots.run(async () => {
+          try {
+            const parsed = await parseFileToMarkdown(physicalPath, parseOpts)
+            const status =
+              parsed.status === 'error'
+                ? 'error'
+                : parsed.status === 'ocr_capped'
+                  ? 'ocr_capped'
+                  : 'indexed'
+            const indexedFileId = upsertIndexedFile(db, {
+              space_id: spaceId,
+              rel_path: row.rel_path,
+              archive_parent: '',
+              file_ext: row.ext,
+              mtime_ms: row.mtime_ms,
+              file_size: row.file_size,
+              content_hash: parsed.contentHash,
+              ocr_pages_used: parsed.ocrPagesUsed,
+              status,
+              error_msg: parsed.errorMsg ?? '',
+              updated_at: nowMs,
+            })
+            if (status === 'error') {
+              result.errors++
+              if (parsed.errorMsg) pushProgressError(`${row.rel_path}: ${parsed.errorMsg}`)
+              recordPoisonFileFailure(db, {
+                spaceId,
+                relPath: row.rel_path,
+                errorMsg: parsed.errorMsg || '文件解析失败',
+                nowMs,
+                createdBy: 'system',
+              })
+              deleteKbDocsForFile(db, indexedFileId > 0 ? indexedFileId : null, spaceId, row.rel_path)
+              return
+            }
+            if (poisonRow) {
+              clearPoisonFileRecord(db, spaceId, row.rel_path, nowMs)
+              poisonBatch.records.delete(row.rel_path)
+            }
+            if (status === 'ocr_capped') result.capped++
+            if (mode === 'kb_only' || mode === 'both') {
+              const existingDoc = docByFileStmt.get(indexedFileId, spaceId, row.rel_path) as
+                | { id: number }
+                | undefined
+              const docInput = {
+                space_id: spaceId,
+                indexed_file_id: indexedFileId > 0 ? indexedFileId : null,
+                department_id: (space as any).department_id ?? null,
+                doc_source: 'nas' as const,
+                title: docTitle,
+                category: '通用',
+                source_path: row.rel_path,
+                file_mtime_date: mtimeDate,
+                content_md: parsed.markdown,
+                content_hash: parsed.contentHash,
+                created_by: 'system',
+                enabled: 1,
+                chunks: mapChunksForDb(parsed.chunks),
+              }
+              if (existingDoc) updateDocumentWithChunks(db, Number(existingDoc.id), docInput)
+              else insertDocumentWithChunks(db, docInput)
+            } else {
+              deleteKbDocsForFile(db, indexedFileId > 0 ? indexedFileId : null, spaceId, row.rel_path)
+            }
+
+            let skippedByLedger = false
+            const ledgerQuotaReached =
+              limits.maxLedgerIngestPerScan > 0 &&
+              ledgerIngestCount >= limits.maxLedgerIngestPerScan
+            if (
+              (mode === 'ledger_inbox' || mode === 'both') &&
+              String(space.source_type ?? 'local') !== 'output_workspace' &&
+              typeof opts.onLedgerCandidate === 'function' &&
+              !ledgerQuotaReached
+            ) {
+              const cbResult = await opts.onLedgerCandidate({
+                spaceId,
+                spaceName: space.name,
+                relPath: row.rel_path,
+                virtualPath: row.rel_path,
+                sourceRef: row.rel_path,
+                markdown: parsed.markdown,
+                contentHash: parsed.contentHash,
+                fileHash: parsed.contentHash,
+                mtimeMs: row.mtime_ms,
+                fileExt: row.ext,
+                ingestMode: mode,
+              })
+              if (cbResult && cbResult.skipped) skippedByLedger = true
+              else ledgerIngestCount++
+            }
+            if (skippedByLedger) result.skipped++
+            else result.indexed++
+          } catch (err) {
+            recordWorkerError(row.rel_path, row.ext, row.mtime_ms, row.file_size, err)
+          }
+        })
+        inFlight.push(task)
+        if (inFlight.length >= limits.ocrConcurrency) {
+          await flushInFlight()
+          if (finishedCount % 20 === 0) {
+            await new Promise<void>((resolve) => setImmediate(resolve))
+          }
+        }
+      }
+      await flushInFlight()
+    }
+  } finally {
+    diff.dispose()
+  }
+}
+
 // ==================== 单空间扫描 ====================
 
 const EMPTY_RESULT: ScanSpaceResult = { processed: 0, indexed: 0, skipped: 0, encrypted: 0, capped: 0, errors: 0 }
@@ -602,10 +1124,12 @@ export async function scanSpace(
     }
     const existing = bySpace.get(spaceId)
     if (existing) return existing
-    const run = runScanSpace(db, spaceId, opts).finally(() => {
-      const m = activeSpaceScans.get(db as object)
-      if (m && m.get(spaceId) === run) m.delete(spaceId)
-    })
+    const run = globalSpaceScanMutex
+      .run(() => runScanSpace(db, spaceId, opts))
+      .finally(() => {
+        const m = activeSpaceScans.get(db as object)
+        if (m && m.get(spaceId) === run) m.delete(spaceId)
+      })
     bySpace.set(spaceId, run)
     return run
   }
@@ -660,25 +1184,68 @@ async function runScanSpace(
       return result
     }
 
+    // 全量扫描优先走 Rust tv-worker 流式 JSONL + SQLite _scan_seen 零内存 Diff
+    if (!onlyRelRaw && hasWorkerBinary()) {
+      await scanSpaceWithWorker(db, space, rootReal, opts, nowMs, result, myOwner)
+      markLastScanAt()
+      return result
+    }
+
     const rules = loadIgnoreRules(rootReal)
     const items: ScanItem[] = []
     const counters: CollectCounters = { ignored: 0 }
-    await collectItems(rootReal, rootReal, '', rules, items, counters)
-    result.skipped += counters.ignored
+    let scopedItems: ScanItem[]
 
-    const scopedItems = onlyRelRaw
-      ? items.filter((it) => it.relPath.replace(/\\/g, '/') === onlyRelRaw)
-      : items
+    // onlyRelPath 普通单文件短路：直接 stat 目标文件，跳过整树遍历
+    if (onlyRelRaw && !onlyRelRaw.includes('::') && !isArchivePath(onlyRelRaw)) {
+      try {
+        const abs = resolveRealInsideRoot(rootReal, onlyRelRaw)
+        const st = statSync(abs)
+        if (st.isFile()) {
+          scopedItems = [
+            {
+              relPath: onlyRelRaw,
+              archiveParent: '',
+              fileExt: extOf(onlyRelRaw),
+              mtimeMs: Math.floor(st.mtimeMs),
+              size: st.size,
+              isArchiveInner: false,
+              physicalPath: abs,
+            },
+          ]
+        } else {
+          scopedItems = []
+        }
+      } catch {
+        scopedItems = []
+      }
+    } else {
+      await collectItems(rootReal, rootReal, '', rules, items, counters)
+      result.skipped += counters.ignored
+      scopedItems = onlyRelRaw
+        ? items.filter((it) => it.relPath.replace(/\\/g, '/') === onlyRelRaw)
+        : items
+    }
 
     if (currentProgressOwner === myOwner) {
       progressState.total = scopedItems.length
     }
 
-    const existingRows = db
-      .prepare(`SELECT id, rel_path, mtime_ms, file_size FROM indexed_files WHERE space_id = ?`)
-      .all(spaceId) as Array<{ id: number; rel_path: string; mtime_ms: number; file_size: number }>
+    const existingRows = !onlyRelRaw
+      ? (db
+          .prepare(`SELECT id, rel_path, mtime_ms, file_size FROM indexed_files WHERE space_id = ?`)
+          .all(spaceId) as Array<{ id: number; rel_path: string; mtime_ms: number; file_size: number }>)
+      : []
     const existingByPath = new Map<string, { id: number; rel_path: string; mtime_ms: number; file_size: number }>()
     for (const row of existingRows) existingByPath.set(row.rel_path, row)
+    if (onlyRelRaw && scopedItems.length > 0) {
+      const single = db
+        .prepare(`SELECT id, rel_path, mtime_ms, file_size FROM indexed_files WHERE space_id = ? AND rel_path = ?`)
+        .get(spaceId, scopedItems[0].relPath) as
+        | { id: number; rel_path: string; mtime_ms: number; file_size: number }
+        | undefined
+      if (single) existingByPath.set(single.rel_path, single)
+    }
     const seenPaths = new Set<string>()
     const poisonBatch = !onlyRelRaw ? listPoisonFileRecords(db, spaceId, 1000) : null
     const findPoisonRow = (relPath: string) => {
