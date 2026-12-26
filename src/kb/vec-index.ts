@@ -354,6 +354,102 @@ export function rebuildChunkVec(db: Db, dim: number): number {
   return total
 }
 
+export function ensureChunkEmbedIndexes(db: Db): void {
+  db.exec(
+    `CREATE INDEX IF NOT EXISTS idx_kb_chunks_embed_dim
+       ON kb_chunks(embed_dim, id)
+       WHERE embedding IS NOT NULL AND embed_dim > 0;
+     CREATE INDEX IF NOT EXISTS idx_kb_chunks_space_embed
+       ON kb_chunks(space_id, embed_dim)
+       WHERE embedding IS NOT NULL AND embed_dim > 0;`,
+  )
+}
+
+export function hasChunkEmbedIndexes(db: Db): boolean {
+  const rows = db
+    .prepare(
+      `SELECT name FROM sqlite_master
+       WHERE type = 'index' AND tbl_name = 'kb_chunks'
+         AND name IN ('idx_kb_chunks_embed_dim', 'idx_kb_chunks_space_embed')`,
+    )
+    .all() as Array<{ name: string }>
+  return rows.length === 2
+}
+
+// 异步分批重建：批间让出事件循环，供离线预热脚本低扰动执行
+export async function rebuildChunkVecAsync(
+  db: Db,
+  dim: number,
+  opts: { batchSize?: number; onProgress?: (synced: number, cursor: number) => void } = {},
+): Promise<number> {
+  if (!isSqliteVecLoaded(db)) return 0
+  const cleanDim = Math.floor(Number(dim))
+  if (!Number.isInteger(cleanDim) || cleanDim <= 0) return 0
+  if (!recreateChunkVecTable(db, cleanDim)) return 0
+
+  const batchSize = Math.max(50, Math.min(2000, Math.floor(Number(opts.batchSize) || SYNC_BATCH_SIZE)))
+  const selectBatch = db.prepare(
+    `SELECT c.id AS chunk_id, c.space_id, d.department_id, d.is_latest, c.embedding, c.embed_dim
+     FROM kb_chunks c
+     JOIN kb_documents d ON d.id = c.doc_id
+     WHERE c.id > ? AND c.embedding IS NOT NULL AND c.embed_dim = ?
+     ORDER BY c.id ASC
+     LIMIT ?`,
+  )
+  const insertStmt = db.prepare(
+    `INSERT INTO kb_chunk_vec (chunk_id, space_id, dept_id, is_latest, embedding)
+     VALUES (?, ?, ?, ?, ?)`,
+  )
+  const writeBatch = db.transaction(
+    (rows: Array<{ chunk_id: number; space_id: number; department_id: number | null; is_latest: number; bytes: Buffer }>) => {
+      for (const r of rows) {
+        insertStmt.run(
+          toBigIntId(r.chunk_id),
+          toBigIntId(r.space_id),
+          toBigIntId(normalizeDeptId(r.department_id)),
+          toBigIntId(r.is_latest === 0 ? 0 : 1),
+          r.bytes,
+        )
+      }
+    },
+  )
+
+  let cursor = 0
+  let total = 0
+  while (true) {
+    const rows = selectBatch.all(cursor, cleanDim, batchSize) as Array<{
+      chunk_id: number
+      space_id: number
+      department_id: number | null
+      is_latest: number
+      embedding: Buffer | Uint8Array | null
+      embed_dim: number
+    }>
+    if (rows.length === 0) break
+    cursor = Number(rows[rows.length - 1].chunk_id)
+    const batch: Array<{ chunk_id: number; space_id: number; department_id: number | null; is_latest: number; bytes: Buffer }> = []
+    for (const r of rows) {
+      if (!r.embedding) continue
+      const bytes = extractVecBytes(r.embedding, cleanDim)
+      if (!bytes) continue
+      batch.push({
+        chunk_id: Number(r.chunk_id),
+        space_id: Number(r.space_id),
+        department_id: r.department_id ?? null,
+        is_latest: Number(r.is_latest ?? 1),
+        bytes,
+      })
+    }
+    if (batch.length > 0) {
+      writeBatch(batch)
+      total += batch.length
+      opts.onProgress?.(total, cursor)
+    }
+    await new Promise<void>((resolve) => setImmediate(resolve))
+  }
+  return total
+}
+
 // 检索前惰性检查：若旧库升级或索引行数不一致则按 200 行游标补齐（同纪元只检查一次）
 export function syncChunkVecIfNeeded(db: Db, epoch: number, expectedDim: number): boolean {
   if (!isSqliteVecLoaded(db)) return false

@@ -3,7 +3,7 @@ import { dirname } from 'node:path'
 import Database from 'better-sqlite3'
 import { applySqlitePragmas } from '../perf/sqlite-pragmas.js'
 import { cachedStatement } from '../perf/sqlite-stmt.js'
-import { loadSqliteVec } from '../kb/vec-index.js'
+import { ensureChunkEmbedIndexes, hasChunkEmbedIndexes, loadSqliteVec } from '../kb/vec-index.js'
 import type { MountSpaceRow, UserRow } from './types.js'
 
 export type Db = Database.Database
@@ -1104,6 +1104,19 @@ export function initSchema(db: Db, now: number = Date.now()): void {
      CREATE INDEX IF NOT EXISTS idx_ingest_jobs_retry ON ingest_jobs(status, next_retry_at);
      CREATE INDEX IF NOT EXISTS idx_ingest_jobs_poison_path ON ingest_jobs(space_id, rel_path, status);`,
   )
+  // 轻量部分索引：仅覆盖已有向量的行；大库不在启动时阻塞建索引，提示低峰执行 vec-prewarm 脚本
+  if (!hasChunkEmbedIndexes(db)) {
+    const maxIdRow = db.prepare(`SELECT COALESCE(MAX(id), 0) AS m FROM kb_chunks`).get() as
+      | { m?: number }
+      | undefined
+    if (Number(maxIdRow?.m ?? 0) < 50_000) {
+      ensureChunkEmbedIndexes(db)
+    } else {
+      console.warn(
+        '[sqlite-vec] 检测到大型 kb_chunks 表缺少部分向量索引，请低峰期执行：node dist/kb/vec-prewarm.js',
+      )
+    }
+  }
   seedDefaults(db, now)
   migrateLegacySettings(db)
 }

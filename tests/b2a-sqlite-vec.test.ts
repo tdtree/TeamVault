@@ -7,7 +7,11 @@ import {
   updateSingleChunk,
 } from '../src/kb/db.js'
 import { hybridSearch } from '../src/kb/hybrid-search.js'
-import { getChunkVecDim, isSqliteVecLoaded, rebuildChunkVec } from '../src/kb/vec-index.js'
+import { mkdtempSync, rmdirSync, unlinkSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { getChunkVecDim, hasChunkEmbedIndexes, isSqliteVecLoaded, rebuildChunkVec } from '../src/kb/vec-index.js'
+import { runVecPrewarm } from '../src/kb/vec-prewarm.js'
 import { float32ToBase64, toFloat32Normalized } from '../src/kb/vector.js'
 import { LruCache } from '../src/perf/lru-cache.js'
 
@@ -239,6 +243,55 @@ describe('B2-A sqlite-vec 向量召回与字节预算缓存', () => {
     })
     expect(recovered.length).toBe(2)
     expect(recovered[0].doc_id).toBe(d1)
+    expect(hasChunkEmbedIndexes(db)).toBe(true)
+    const plan = db
+      .prepare(
+        `EXPLAIN QUERY PLAN SELECT DISTINCT embed_dim FROM kb_chunks
+         WHERE space_id IN (1) AND embedding IS NOT NULL AND embed_dim > 0`,
+      )
+      .all() as Array<{ detail: string }>
+    expect(plan.some((p) => p.detail.includes('idx_kb_chunks_space_embed'))).toBe(true)
     db.close()
+  })
+
+  it('runVecPrewarm 可幂等补建部分索引并分批预热 sqlite-vec 虚拟表', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'tv-prewarm-'))
+    const dbPath = join(dir, 'test.sqlite')
+    try {
+      const db = openDatabase(dbPath)
+      const s1 = createSpace(db, 'pw')
+      insertDocumentWithChunks(db, {
+        space_id: s1,
+        title: 'pw-doc',
+        content_md: '预热测试',
+        content_hash: 'h-pw',
+        chunks: [{ chunk_index: 0, content: '预热测试', context_text: '预热测试', embedding: b64([1, 0, 0, 0]), embed_dim: 4 }],
+      })
+      // 模拟旧库缺少部分索引和 kb_chunk_vec
+      db.exec(`DROP INDEX IF EXISTS idx_kb_chunks_embed_dim; DROP INDEX IF EXISTS idx_kb_chunks_space_embed; DROP TABLE IF EXISTS kb_chunk_vec;`)
+      db.close()
+
+      const res = await runVecPrewarm({ dbPath, batchSize: 100, log: () => {} })
+      expect(res.indexesCreated).toBe(true)
+      expect(res.dims).toEqual([4])
+      expect(res.syncedChunks).toBe(1)
+
+      const res2 = await runVecPrewarm({ dbPath, batchSize: 100, log: () => {} })
+      expect(res2.indexesCreated).toBe(false)
+      expect(res2.syncedChunks).toBe(1)
+    } finally {
+      for (const suffix of ['', '-wal', '-shm']) {
+        try {
+          unlinkSync(`${dbPath}${suffix}`)
+        } catch {
+          /* ignore */
+        }
+      }
+      try {
+        rmdirSync(dir)
+      } catch {
+        /* ignore */
+      }
+    }
   })
 })
