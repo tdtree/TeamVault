@@ -115,7 +115,11 @@ function writeSseEvent(ctx: ApiContext, event: string, data: unknown): boolean {
   if (res.writableEnded || res.destroyed) return false
   try {
     const payload = JSON.stringify(data ?? null)
-    res.write(`event: ${event || 'message'}\ndata: ${payload}\n\n`)
+    const ok = res.write(`event: ${event || 'message'}\ndata: ${payload}\n\n`)
+    if (!ok && !res.destroyed && !res.writableEnded) {
+      // 背压：等待 drain 释放（绑定 once 并避免泄漏）
+      res.once('drain', () => {})
+    }
     return true
   } catch {
     return false
@@ -168,9 +172,21 @@ export function registerChatRoutes(router: Router, _appCtx: AppContext): void {
     const user = ctx.requireUser()
     const sessionId = parseIdParam(ctx)
     loadOwnedSession(ctx, user, sessionId)
-    const rows = ctx.db
-      .prepare(`SELECT * FROM chat_messages WHERE session_id = ? ORDER BY id ASC`)
-      .all(sessionId) as ChatMessageRow[]
+    const rawLimit = Number(ctx.query.get('limit') ?? '200')
+    const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(1000, Math.floor(rawLimit)) : 200
+    const rawOffset = Number(ctx.query.get('offset') ?? '0')
+    const offset = Number.isFinite(rawOffset) && rawOffset > 0 ? Math.floor(rawOffset) : 0
+    const totalRow = ctx.db
+      .prepare(`SELECT COUNT(*) AS c FROM chat_messages WHERE session_id = ?`)
+      .get(sessionId) as { c?: number } | undefined
+    const rows = (
+      ctx.db
+        .prepare(`SELECT * FROM chat_messages WHERE session_id = ? ORDER BY id DESC LIMIT ? OFFSET ?`)
+        .all(sessionId, limit, offset) as ChatMessageRow[]
+    ).reverse()
+    const total = Number(totalRow?.c ?? 0)
+    ctx.res.setHeader('X-Total-Count', String(total))
+    ctx.res.setHeader('X-Has-More', String(offset + rows.length < total))
     const messages = rows.map((row) => ({
       ...row,
       citations: safeParseArray(row.citations_json),
@@ -253,10 +269,17 @@ export function registerChatRoutes(router: Router, _appCtx: AppContext): void {
     ctx.res.setHeader('X-Accel-Buffering', 'no')
     if (typeof (ctx.res as any).flushHeaders === 'function') (ctx.res as any).flushHeaders()
 
+    const abortController = new AbortController()
     let clientClosed = false
-    ctx.res.on('close', () => {
+    const onClientClose = (): void => {
+      if (clientClosed) return
       clientClosed = true
-    })
+      abortController.abort()
+    }
+    ctx.req.on('close', onClientClose)
+    ctx.res.on('close', onClientClose)
+    sendArgs.signal = abortController.signal
+    sendArgs.retainEvents = false
 
     let eventCount = 0
     let sawDone = false
@@ -300,6 +323,9 @@ export function registerChatRoutes(router: Router, _appCtx: AppContext): void {
           /* ignore */
         }
       }
+    } finally {
+      ctx.req.off('close', onClientClose)
+      ctx.res.off('close', onClientClose)
     }
   })
 

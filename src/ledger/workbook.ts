@@ -258,22 +258,29 @@ export function getContractWorkbook(db: Db, opts: ContractQueryOptions = {}) {
   const baseContracts = listContractProgress(db, { ...opts, limit: opts.limit ?? 300 })
   const contractIds = baseContracts.map((c) => Number(c.id))
 
-  const subAggRows = db
-    .prepare(
-      `SELECT contract_id,
-              ROUND(COALESCE(SUM(subcontract_amount), 0), 2) AS subcontract_amount,
-              ROUND(COALESCE(SUM(paid_amount), 0), 2) AS subcontract_paid,
-              ROUND(COALESCE(SUM(invoiced_amount), 0), 2) AS subcontract_invoiced
-       FROM contract_subcontracts GROUP BY contract_id`,
-    )
-    .all() as Array<{
-    contract_id: number
-    subcontract_amount: number
-    subcontract_paid: number
-    subcontract_invoiced: number
-  }>
-  const subMap = new Map<number, (typeof subAggRows)[number]>()
-  for (const r of subAggRows) subMap.set(Number(r.contract_id), r)
+  const subMap = new Map<
+    number,
+    { contract_id: number; subcontract_amount: number; subcontract_paid: number; subcontract_invoiced: number }
+  >()
+  if (contractIds.length > 0) {
+    const subAggRows = db
+      .prepare(
+        `SELECT contract_id,
+                ROUND(COALESCE(SUM(subcontract_amount), 0), 2) AS subcontract_amount,
+                ROUND(COALESCE(SUM(paid_amount), 0), 2) AS subcontract_paid,
+                ROUND(COALESCE(SUM(invoiced_amount), 0), 2) AS subcontract_invoiced
+         FROM contract_subcontracts
+         WHERE contract_id IN (${contractIds.map(() => '?').join(', ')})
+         GROUP BY contract_id`,
+      )
+      .all(...contractIds) as Array<{
+      contract_id: number
+      subcontract_amount: number
+      subcontract_paid: number
+      subcontract_invoiced: number
+    }>
+    for (const r of subAggRows) subMap.set(Number(r.contract_id), r)
+  }
 
   const summary = baseContracts.map((c) => {
     const agg = subMap.get(Number(c.id))

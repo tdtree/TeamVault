@@ -39,7 +39,18 @@ export const EXTRACTION_SYSTEM = `你是企业台账信息抽取助手。严格�
    - 若明显是业务记录但不属于合同/发票/收款/报价/到期（如投标保证金、报销登记、印章借用、车辆维修、物业费、合作协议等），请设 record_type 为 "custom"，并在 custom_category_name 给出简洁中文分类名（优先复用提示中的已有分类，没有合适分类时建议新分类名）。
 6. 只有原文完全不是业务记录（如纯闲聊/问候/纯粹提问）时，record_type 才为 "none"，fields 为 {}。
 7. fields 字段要求（金额纯数字，日期 YYYY-MM-DD；缺失项填 null）：
-   - contract（合同）: contract_no? / customer_name / project_name / signing_entity? / total_amount / sign_date? / category? / note?
+   - contract（合同，重点必抓以下 7 项！）:
+     * contract_no?: 合同编号
+     * customer_name: 甲方名称（买方/委托方/发包方；同时在 extra_fields["甲方"] 写原文全称）
+     * signing_entity?: 乙方名称（卖方/受托方/承包方/我方主体；同时在 extra_fields["乙方"] 写原文全称）
+     * project_name: 项目名称
+     * total_amount: 合同金额（纯数字）
+     * sign_date?: 签订日期（YYYY-MM-DD，未见填 null）
+     * delivery_date?: 交付日期/工期截止日（如 "2026-06-30" 或原文 "合同生效后30日内"）
+     * has_seal?: 有没有签章（仅取 "已签章" | "仅盖章" | "仅签字" | "未签章" | "不明确"，结合 [签章识别] 标注或原文落款如实判断）
+     * key_clauses?: 重点条款摘要（简要列出违约责任、验收标准、质保期、开票税率、变更/解除条件等核心条款）
+     * milestones?: 付款节点数组（如 [{"stage_name":"预付款","ratio_pct":30,"planned_amount":30000,"due_date":"","trigger_condition":"合同签订后5日内"}]）
+     * 同时把 "付款节点"、"重点条款"、"签章状态"、"交付日期"、"签订日期" 同步写入 extra_fields 便于人工核对！
    - invoice（发票）: invoice_no / buyer_name / amount / issue_date / issuer_entity? / contract_no? / category? / note?
    - payment（收款/付款）: payer_name / amount / pay_date / receiver_entity? / contract_no? / category? / note?
    - quote（报价）: customer_name / project_or_product / amount / quoted_date（未写填 null，系统默认今日） / tax_note? / owner_name? / category? / note?
@@ -79,7 +90,7 @@ export function buildExtractionMessages(input: ExtractionPromptInput): PromptMes
   lines.push('--- 原文开始 ---')
   lines.push(truncatePromptText(input.text))
   lines.push('--- 原文结束 ---')
-  lines.push('请只输出规定的一个 JSON 对象，保留全部明细项（line_items）、扩展项次（extra_fields）和重要备注（note），未出现的金额或日期设为 null。')
+  lines.push('请只输出规定的一个 JSON 对象，保留全部明细项（line_items）、扩展项次（extra_fields）和重要备注（note）；若为合同，请重点抽取甲方乙方、合同金额、付款节点、重点条款、有没有签章、交付日期、签订日期；未出现的金额或日期设为 null。')
   return [
     { role: 'system', content: EXTRACTION_SYSTEM },
     { role: 'user', content: lines.join('\n') },
@@ -123,6 +134,7 @@ export function buildVisionPrompt(): string {
   return [
     '请识别图片中的全部文字与表格，按原有阅读顺序输出为 Markdown。',
     '保留标题层级与关键字段（金额、日期、编号、公司/人名），表格输出为 Markdown 表格。',
+    '若为合同页，请重点保留甲方/乙方、合同金额、付款节点、重点条款、交付日期、签订日期，并在末尾单独一行注明 `[签章识别] ...`（仅按实际画面如实描述是否签字/盖章）。',
     '看不清或缺失的内容请留空，禁止编造、补齐或猜测；不要输出任何额外解释。',
   ].join('\n')
 }

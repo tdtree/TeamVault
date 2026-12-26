@@ -964,7 +964,7 @@ describe('NAS 扫描器', () => {
     expect(docs3.length).toBe(3)
     expect(docs3.some((d) => d.source_path === 'sub/moved.txt')).toBe(true)
     expect(docs3.some((d) => d.source_path === 'sub/b.txt')).toBe(false)
-    const movedDoc3 = getDocument(db, docs3.find((d) => d.source_path === 'sub/moved.txt')!.id) as any
+    const movedDoc3 = getDocument(db, docs3.find((d) => d.source_path === 'sub/moved.txt')!.id, { includeEmbedding: true }) as any
     expect(movedDoc3.chunks.length).toBeGreaterThan(0)
     expect(movedDoc3.chunks[0].embed_dim).toBe(4)
     expect(Buffer.isBuffer(movedDoc3.chunks[0].embedding)).toBe(true)

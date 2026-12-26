@@ -189,9 +189,10 @@ function normalizeContent(raw: string): string {
   return (raw ?? '').replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n')
 }
 
-export function chunkMarkdown(input: ChunkMarkdownInput): ChunkDraft[] {
+// 逐页流式切块生成器：按分页符 \f 逐页产出并立即释放页文本，避免大文档同时持有全部 sections/prepared 数组
+export function* chunkMarkdownStream(input: ChunkMarkdownInput): Generator<ChunkDraft> {
   const raw = normalizeContent(input?.contentMd ?? '')
-  if (!raw.trim()) return []
+  if (!raw.trim()) return
 
   const maxChars = Math.max(32, Math.floor(Number(input.maxChars) || DEFAULT_MAX_CHARS))
   // 超长文本硬切时保留 50 字符重叠（maxChars 很小时按一半收缩，保证切分始终前进）
@@ -202,27 +203,85 @@ export function chunkMarkdown(input: ChunkMarkdownInput): ChunkDraft[] {
   const sourceLabel = relPath || title || rootTitle
   const mtimeDate = input.mtimeDate ?? ''
 
-  const sections: Section[] = []
-  const pages = raw.split('\f')
-  const hasFormFeed = pages.length > 1
-
+  const hasFormFeed = raw.includes('\f')
   let stack: string[] = [rootTitle]
   let currentHeading = rootTitle
   let currentPage = hasFormFeed ? '1' : ''
   let currentLines: string[] = []
   let inFence = false
   let fenceMarker = ''
+  let chunkIndex = 0
 
-  const flushSection = (): void => {
-    if (currentLines.some((l) => l.trim() !== '')) {
-      sections.push({ headingPath: currentHeading, pageHint: currentPage, lines: currentLines })
+  function* flushSection(): Generator<ChunkDraft> {
+    if (!currentLines.some((l) => l.trim() !== '')) {
+      currentLines = []
+      return
     }
+    const headingPath = currentHeading
+    const pageHint = currentPage
+    const units = linesToUnits(currentLines)
     currentLines = []
+    let buffer = ''
+
+    const buildDraft = (content: string): ChunkDraft => {
+      const header = `[${sourceLabel} | ${mtimeDate}] ${headingPath}`
+      const context_text = `${header}\n${content}`
+      return {
+        chunk_index: chunkIndex++,
+        heading_path: headingPath,
+        page_hint: pageHint,
+        content,
+        context_text,
+        segmented_text: segmentText(context_text),
+      }
+    }
+
+    for (const unit of units) {
+      if (unit.kind === 'table' && unit.text.length > maxChars) {
+        if (buffer.trim()) {
+          yield buildDraft(buffer.trim())
+          buffer = ''
+        }
+        for (const piece of splitTable(unit.text, maxChars, overlap)) {
+          const text = piece.trim()
+          if (text) yield buildDraft(text)
+        }
+        continue
+      }
+
+      if (unit.text.length > maxChars) {
+        if (buffer.trim()) {
+          yield buildDraft(buffer.trim())
+          buffer = ''
+        }
+        for (const piece of splitLongText(unit.text, maxChars, overlap)) {
+          const text = piece.trim()
+          if (text) yield buildDraft(text)
+        }
+        continue
+      }
+
+      if (!buffer) {
+        buffer = unit.text
+      } else if (buffer.length + 1 + unit.text.length <= maxChars) {
+        buffer += '\n' + unit.text
+      } else {
+        const text = buffer.trim()
+        if (text) yield buildDraft(text)
+        buffer = unit.text
+      }
+    }
+    if (buffer.trim()) yield buildDraft(buffer.trim())
   }
 
-  for (let p = 0; p < pages.length; p++) {
-    const pageNo = hasFormFeed ? String(p + 1) : ''
-    const lines = pages[p].split('\n')
+  let pageStart = 0
+  let pageIdx = 0
+  while (pageStart <= raw.length) {
+    const ffPos = hasFormFeed ? raw.indexOf('\f', pageStart) : -1
+    const pageText = ffPos >= 0 ? raw.slice(pageStart, ffPos) : raw.slice(pageStart)
+    const pageNo = hasFormFeed ? String(pageIdx + 1) : ''
+    const lines = pageText.split('\n')
+
     for (const line of lines) {
       const trimmed = line.trim()
 
@@ -246,7 +305,7 @@ export function chunkMarkdown(input: ChunkMarkdownInput): ChunkDraft[] {
       if (pageMatch) {
         const markerPage = pageMatch[1]
         if (markerPage !== currentPage && currentLines.some((l) => l.trim() !== '')) {
-          flushSection()
+          yield* flushSection()
         }
         currentPage = markerPage
         continue
@@ -263,12 +322,11 @@ export function chunkMarkdown(input: ChunkMarkdownInput): ChunkDraft[] {
         } else if (level === 3) {
           stack = [stack[0] || rootTitle, stack[1] || '', text]
         } else {
-          // h4+ 不进标题栈，保留为正文内容
           if (hasFormFeed) currentPage = pageNo
           currentLines.push(line)
           continue
         }
-        flushSection()
+        yield* flushSection()
         currentHeading = stack.filter((s) => s && s.trim() !== '').join(' > ')
         if (hasFormFeed) currentPage = pageNo
         continue
@@ -277,62 +335,14 @@ export function chunkMarkdown(input: ChunkMarkdownInput): ChunkDraft[] {
       if (hasFormFeed) currentPage = pageNo
       currentLines.push(line)
     }
+
+    if (ffPos < 0) break
+    pageStart = ffPos + 1
+    pageIdx += 1
   }
-  flushSection()
+  yield* flushSection()
+}
 
-  const prepared: PreparedChunk[] = []
-  const pushPiece = (content: string, headingPath: string, pageHint: string): void => {
-    const text = content.trim()
-    if (text) prepared.push({ headingPath, pageHint, content: text })
-  }
-
-  for (const section of sections) {
-    const units = linesToUnits(section.lines)
-    let buffer = ''
-    const flushBuffer = (): void => {
-      if (buffer.trim()) pushPiece(buffer, section.headingPath, section.pageHint)
-      buffer = ''
-    }
-
-    for (const unit of units) {
-      if (unit.kind === 'table' && unit.text.length > maxChars) {
-        flushBuffer()
-        for (const piece of splitTable(unit.text, maxChars, overlap)) {
-          pushPiece(piece, section.headingPath, section.pageHint)
-        }
-        continue
-      }
-
-      if (unit.text.length > maxChars) {
-        flushBuffer()
-        for (const piece of splitLongText(unit.text, maxChars, overlap)) {
-          pushPiece(piece, section.headingPath, section.pageHint)
-        }
-        continue
-      }
-
-      if (!buffer) {
-        buffer = unit.text
-      } else if (buffer.length + 1 + unit.text.length <= maxChars) {
-        buffer += '\n' + unit.text
-      } else {
-        flushBuffer()
-        buffer = unit.text
-      }
-    }
-    flushBuffer()
-  }
-
-  return prepared.map((piece, index) => {
-    const header = `[${sourceLabel} | ${mtimeDate}] ${piece.headingPath}`
-    const context_text = `${header}\n${piece.content}`
-    return {
-      chunk_index: index,
-      heading_path: piece.headingPath,
-      page_hint: piece.pageHint,
-      content: piece.content,
-      context_text,
-      segmented_text: segmentText(context_text),
-    }
-  })
+export function chunkMarkdown(input: ChunkMarkdownInput): ChunkDraft[] {
+  return Array.from(chunkMarkdownStream(input))
 }

@@ -1,11 +1,10 @@
 // 混合检索：空间前置过滤 + FTS5/向量 RRF 融合 + 相邻切片 ±1 窗口扩展 + 可选检索精排
 import type Database from 'better-sqlite3'
-import { endianness } from 'node:os'
 import { loadRerankConfig } from '../ai/llm-client.js'
-import { LruCache } from '../perf/lru-cache.js'
 import { bumpKbVectorEpoch, cachedStatement, getKbVectorEpoch, searchFts } from './db.js'
 import { callRerank } from './rerank.js'
-import { dotProduct, toFloat32Normalized } from './vector.js'
+import { invalidateChunkVecSync, searchChunkVec } from './vec-index.js'
+import { blobToFloat32, dotProduct, toFloat32Normalized } from './vector.js'
 
 export type Db = Database.Database
 
@@ -60,19 +59,10 @@ const DEFAULT_FTS_LIMIT = 20
 const DEFAULT_VECTOR_LIMIT = 20
 const DEFAULT_RRF_K = 60
 const DEFAULT_MAX_EXPANDED_CHARS = 1400
-const VECTOR_CACHE_TTL_MS = 15 * 60 * 1000
-const IS_LITTLE_ENDIAN = endianness() === 'LE'
 // 精排候选池与默认参数
 const RERANK_POOL_SIZE = 20
 const RERANK_DEFAULT_TOP_N = 6
 const RERANK_DEFAULT_TIMEOUT_MS = 6000
-
-interface CachedVector {
-  chunk_id: number
-  space_id: number
-  dim: number
-  vec: Float32Array
-}
 
 interface ChunkMetaRow {
   chunk_id: number
@@ -108,13 +98,10 @@ interface SelectedHit {
   vecRank: number | null
 }
 
-// 15 分钟闲置淘汰的向量缓存（key 带写操作版本号，任何写入后自动失效重载）
-const vectorCache = new LruCache<string, CachedVector[]>(24, VECTOR_CACHE_TTL_MS)
-
-export function clearHybridVectorCache(): void {
-  vectorCache.clear()
-  // 兼容重建索引路径：同时推进全局纪元，确保旧 key 不再命中
-  bumpKbVectorEpoch()
+export function clearHybridVectorCache(db?: Db): void {
+  // 向量召回已下沉至 sqlite-vec；仅推进纪元并失效惰性同步标记
+  invalidateChunkVecSync(db)
+  bumpKbVectorEpoch(db)
 }
 
 function normalizeSpaceIds(ids: number[] | undefined): number[] {
@@ -133,20 +120,6 @@ function clampInt(value: number | undefined, fallback: number, min: number, max:
   return Math.min(max, Math.max(min, Math.floor(n)))
 }
 
-function blobToFloat32(blob: Uint8Array, embedDim: number): Float32Array {
-  const byteDim = Math.floor(blob.byteLength / 4)
-  const dim = Number.isFinite(embedDim) && embedDim > 0 ? Math.min(Math.floor(embedDim), byteDim) : byteDim
-  if (dim <= 0) return new Float32Array(0)
-  const out = new Float32Array(dim)
-  if (IS_LITTLE_ENDIAN) {
-    new Uint8Array(out.buffer).set(blob.subarray(0, dim * 4))
-  } else {
-    const view = new DataView(blob.buffer, blob.byteOffset, dim * 4)
-    for (let i = 0; i < dim; i++) out[i] = view.getFloat32(i * 4, true)
-  }
-  return out
-}
-
 function deptFilterClause(allowedDeptIds: number[] | null | undefined, alias = 'd'): { sql: string; params: number[]; key: string } {
   if (!Array.isArray(allowedDeptIds)) return { sql: '', params: [], key: 'all' }
   const ids = normalizeSpaceIds(allowedDeptIds)
@@ -158,51 +131,49 @@ function deptFilterClause(allowedDeptIds: number[] | null | undefined, alias = '
   }
 }
 
-function loadSpaceVectors(
+// 无 sqlite-vec 时的无缓存流式回退：游标逐行计算点积并仅维护 Top-K 数组，绝不驻留全量向量
+function streamingVectorFallback(
   db: Db,
+  queryVec: Float32Array,
   spaceIds: number[],
   includeHistorical: boolean,
-  allowedDeptIds?: number[] | null,
-): CachedVector[] {
-  // 写操作纪元 + 部门范围作缓存 key：任何 KB 写入/空间或部门变动即失效，且不同部门视角绝不串缓存
-  const version = getKbVectorEpoch(db)
-  const dept = deptFilterClause(allowedDeptIds, 'd')
-  const cacheKey = `${version}:${includeHistorical ? 1 : 0}:${spaceIds.join(',')}:${dept.key}`
-  const cached = vectorCache.get(cacheKey)
-  if (cached) {
-    // 命中后刷新为新的 15 分钟闲置（滑动过期）
-    vectorCache.set(cacheKey, cached)
-    return cached
-  }
-
+  allowedDeptIds: number[] | null | undefined,
+  limit: number,
+): Array<{ chunk_id: number; score: number }> {
   const latestSql = includeHistorical ? '' : ' AND d.is_latest = 1'
-  const sql = `SELECT c.id AS chunk_id, c.space_id, c.embedding, c.embed_dim
+  const dept = deptFilterClause(allowedDeptIds, 'd')
+  const qLen = queryVec.length
+  const sql = `SELECT c.id AS chunk_id, c.embedding, c.embed_dim
                FROM kb_chunks c
                JOIN kb_documents d ON d.id = c.doc_id
                WHERE c.space_id IN (${spaceIds.map(() => '?').join(', ')})
                  AND c.embedding IS NOT NULL
-                 AND c.embed_dim > 0${latestSql}${dept.sql}`
-  const rows = cachedStatement(db, sql).all(...spaceIds, ...dept.params) as Array<{
+                 AND c.embed_dim = ?${latestSql}${dept.sql}`
+  const iter = cachedStatement(db, sql).iterate(...spaceIds, qLen, ...dept.params) as IterableIterator<{
     chunk_id: number
-    space_id: number
-    embedding: Buffer | Uint8Array
+    embedding: Buffer | Uint8Array | null
     embed_dim: number
   }>
-
-  const vectors: CachedVector[] = []
-  for (const row of rows) {
+  const top: Array<{ chunk_id: number; score: number }> = []
+  for (const row of iter) {
     if (!row.embedding) continue
     const raw = blobToFloat32(row.embedding, Number(row.embed_dim))
-    if (raw.length === 0) continue
-    vectors.push({
-      chunk_id: Number(row.chunk_id),
-      space_id: Number(row.space_id),
-      dim: raw.length,
-      vec: toFloat32Normalized(raw),
-    })
+    if (raw.length !== qLen) continue
+    const score = dotProduct(queryVec, toFloat32Normalized(raw))
+    if (!Number.isFinite(score)) continue
+    const chunkId = Number(row.chunk_id)
+    if (top.length < limit) {
+      top.push({ chunk_id: chunkId, score })
+      top.sort((a, b) => b.score - a.score || a.chunk_id - b.chunk_id)
+    } else {
+      const worst = top[top.length - 1]
+      if (score > worst.score || (score === worst.score && chunkId < worst.chunk_id)) {
+        top[top.length - 1] = { chunk_id: chunkId, score }
+        top.sort((a, b) => b.score - a.score || a.chunk_id - b.chunk_id)
+      }
+    }
   }
-  vectorCache.set(cacheKey, vectors)
-  return vectors
+  return top
 }
 
 const warnedDimNotices = new Set<string>()
@@ -249,24 +220,6 @@ export function checkEmbedDimConsistency(
   return { consistent: true, dims, message: '' }
 }
 
-function vectorRecall(
-  queryVec: Float32Array,
-  vectors: CachedVector[],
-  limit: number,
-): Array<{ chunk_id: number; score: number }> {
-  const qLen = queryVec.length
-  const scored: Array<{ chunk_id: number; score: number }> = []
-  for (let i = 0; i < vectors.length; i++) {
-    const v = vectors[i]
-    if (v.dim !== qLen) continue
-    const score = dotProduct(queryVec, v.vec)
-    if (!Number.isFinite(score)) continue
-    scored.push({ chunk_id: v.chunk_id, score })
-  }
-  scored.sort((a, b) => b.score - a.score || a.chunk_id - b.chunk_id)
-  return scored.slice(0, limit)
-}
-
 /**
  * 召回 + RRF 融合并取元信息（不做窗口扩展），按 RRF 分数降序返回候选池。
  * 同步与异步检索共用该逻辑，保证关闭精排时两者结果完全一致。
@@ -286,7 +239,7 @@ function collectCandidates(
   // 1) FTS5 召回（SQL 内已前置 space_id 与部门隔离过滤）
   const ftsHits = query ? searchFts(db, query, spaceIds, ftsLimit, includeHistorical, opts?.allowedDeptIds) : []
 
-  // 2) 向量召回（内存点积，按空间+部门缓存 embeddings）
+  // 2) 向量召回（下沉 sqlite-vec C 层按空间 + 部门过滤并取 Top-K；扩展缺失时无缓存流式回退）
   let vecHits: Array<{ chunk_id: number; score: number }> = []
   if (opts?.queryVector && opts.queryVector.length > 0) {
     const queryVec = toFloat32Normalized(opts.queryVector)
@@ -306,9 +259,25 @@ function collectCandidates(
           warnedDimNotices.add(dimCheck.message)
           console.warn(`[检索] ${dimCheck.message}`)
         }
-      } else {
-        const vectors = loadSpaceVectors(db, spaceIds, includeHistorical, opts?.allowedDeptIds)
-        vecHits = vectorRecall(queryVec, vectors, vectorLimit)
+      } else if (dimCheck.dims.length > 0) {
+        const nativeHits = searchChunkVec(db, getKbVectorEpoch(db), {
+          queryVec,
+          spaceIds,
+          allowedDeptIds: opts?.allowedDeptIds,
+          includeHistorical,
+          limit: vectorLimit,
+        })
+        vecHits =
+          nativeHits !== null
+            ? nativeHits
+            : streamingVectorFallback(
+                db,
+                queryVec,
+                spaceIds,
+                includeHistorical,
+                opts?.allowedDeptIds,
+                vectorLimit,
+              )
       }
     }
   }

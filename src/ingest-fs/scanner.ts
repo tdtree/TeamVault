@@ -1013,7 +1013,7 @@ async function scanSpaceWithWorker(
               content_hash: parsed.contentHash,
               ocr_pages_used: parsed.ocrPagesUsed,
               status,
-              error_msg: parsed.errorMsg ?? '',
+              error_msg: parsed.errorMsg ?? parsed.notice ?? '',
               updated_at: nowMs,
             })
             if (status === 'error') {
@@ -1566,7 +1566,7 @@ async function runScanSpace(
               content_hash: parseResult.contentHash,
               ocr_pages_used: parseResult.ocrPagesUsed,
               status,
-              error_msg: parseResult.errorMsg ?? '',
+              error_msg: parseResult.errorMsg ?? parseResult.notice ?? '',
               updated_at: nowMs,
             })
 

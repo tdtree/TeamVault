@@ -2,6 +2,8 @@ import { mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
 import Database from 'better-sqlite3'
 import { applySqlitePragmas } from '../perf/sqlite-pragmas.js'
+import { cachedStatement } from '../perf/sqlite-stmt.js'
+import { loadSqliteVec } from '../kb/vec-index.js'
 import type { MountSpaceRow, UserRow } from './types.js'
 
 export type Db = Database.Database
@@ -126,6 +128,12 @@ CREATE VIRTUAL TABLE IF NOT EXISTS kb_chunks_fts USING fts5(
   space_id UNINDEXED,
   segmented_text,
   tokenize = 'unicode61'
+);
+
+CREATE TABLE IF NOT EXISTS kb_vec_meta (
+  id INTEGER PRIMARY KEY CHECK(id = 1),
+  embed_dim INTEGER NOT NULL DEFAULT 0,
+  updated_at INTEGER NOT NULL DEFAULT 0
 );
 
 -- ==================== 4. 业务台账、收款节点与红冲合规 ====================
@@ -1050,6 +1058,7 @@ function migrateDocSourceAndSpaceDept(db: Db): void {
 
 // 幂等建表 + 旧库迁移 + 内置数据（manual_public 空间 + app_settings id=1）
 export function initSchema(db: Db, now: number = Date.now()): void {
+  loadSqliteVec(db)
   db.exec(SCHEMA_DDL)
   ensureColumns(db, 'app_settings', APP_SETTINGS_MIGRATE_COLUMNS)
   ensureColumns(db, 'users', USERS_MIGRATE_COLUMNS)
@@ -1202,6 +1211,7 @@ export function openDatabase(dbPath: string = ':memory:'): Db {
   applySqlitePragmas(db)
   // 双保险：外键约束必须开启（PRAGMA 不能在事务内切换，此处不在事务中）
   db.pragma('foreign_keys = ON')
+  loadSqliteVec(db)
   initSchema(db)
   seedDefaults(db)
   return db
@@ -1238,7 +1248,8 @@ export function writeAuditLog(db: Db, input: WriteAuditLogInput, now: number = D
       }
     }
   }
-  db.prepare(
+  cachedStatement(
+    db,
     `INSERT INTO audit_logs (username, action, target_type, target_id, summary, snapshot_json, created_at)
      VALUES (?, ?, ?, ?, ?, ?, ?)`,
   ).run(

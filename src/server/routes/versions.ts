@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto'
 import { canAccessKbDocument, canAccessSpace, hasFeature, PERMISSION_DENIED_ERROR } from '../../auth/permissions.js'
 import { canAccessDepartment } from '../../departments/service.js'
 import { bumpKbVectorEpoch } from '../../kb/db.js'
+import { updateChunkVecLatestByDoc, upsertChunkVec } from '../../kb/vec-index.js'
 import {
   listAssetVersions,
   renewCompanyCertVersion,
@@ -203,10 +204,12 @@ export function registerVersionsRoutes(router: Router, _ctx: AppContext): void {
            WHERE id = ?`,
         )
         .run(group, `v${oldNo}`, old.id)
+      updateChunkVecLatestByDoc(ctx.db, old.id, 0)
 
-      const chunks = ctx.db
-        .prepare(`SELECT * FROM kb_chunks WHERE doc_id = ? ORDER BY chunk_index ASC, id ASC`)
-        .all(old.id) as Array<Record<string, any>>
+      const countRow = ctx.db
+        .prepare(`SELECT COUNT(*) AS c FROM kb_chunks WHERE doc_id = ?`)
+        .get(old.id) as { c?: number } | undefined
+      const totalChunks = Number(countRow?.c ?? 0)
       const info = ctx.db
         .prepare(
           `INSERT INTO kb_documents
@@ -226,7 +229,7 @@ export function registerVersionsRoutes(router: Router, _ctx: AppContext): void {
           fileMtimeDate,
           contentMd,
           contentHash,
-          chunks.length,
+          totalChunks,
           enabled,
           actor,
           now,
@@ -234,6 +237,10 @@ export function registerVersionsRoutes(router: Router, _ctx: AppContext): void {
           versionLabel,
         )
       const newId = Number(info.lastInsertRowid)
+      const selectBatch = ctx.db.prepare(
+        `SELECT id, chunk_index, heading_path, page_hint, content, context_text, segmented_text, embedding, embed_dim
+         FROM kb_chunks WHERE doc_id = ? AND id > ? ORDER BY id ASC LIMIT 500`,
+      )
       const insChunk = ctx.db.prepare(
         `INSERT INTO kb_chunks
            (doc_id, space_id, chunk_index, heading_path, page_hint, content, context_text,
@@ -243,22 +250,38 @@ export function registerVersionsRoutes(router: Router, _ctx: AppContext): void {
       const insFts = ctx.db.prepare(
         `INSERT INTO kb_chunks_fts (rowid, chunk_id, space_id, segmented_text) VALUES (?, ?, ?, ?)`,
       )
-      for (const c of chunks) {
-        const ci = insChunk.run(
-          newId,
-          old.space_id,
-          c.chunk_index,
-          c.heading_path ?? '',
-          c.page_hint ?? '',
-          c.content ?? '',
-          c.context_text ?? c.content ?? '',
-          c.segmented_text ?? '',
-          c.embedding ?? null,
-          Number(c.embed_dim ?? 0),
-          now,
-        )
-        const chunkId = Number(ci.lastInsertRowid)
-        insFts.run(chunkId, chunkId, old.space_id, String(c.segmented_text ?? ''))
+      let cursor = 0
+      while (true) {
+        const batch = selectBatch.all(old.id, cursor) as Array<Record<string, any>>
+        if (batch.length === 0) break
+        cursor = Number(batch[batch.length - 1].id)
+        for (const c of batch) {
+          const ci = insChunk.run(
+            newId,
+            old.space_id,
+            c.chunk_index,
+            c.heading_path ?? '',
+            c.page_hint ?? '',
+            c.content ?? '',
+            c.context_text ?? c.content ?? '',
+            c.segmented_text ?? '',
+            c.embedding ?? null,
+            Number(c.embed_dim ?? 0),
+            now,
+          )
+          const chunkId = Number(ci.lastInsertRowid)
+          insFts.run(chunkId, chunkId, old.space_id, String(c.segmented_text ?? ''))
+          if (c.embedding && Number(c.embed_dim ?? 0) > 0) {
+            upsertChunkVec(ctx.db, {
+              chunkId,
+              spaceId: Number(old.space_id),
+              deptId: (old as any).department_id ?? null,
+              isLatest: 1,
+              blob: c.embedding,
+              dim: Number(c.embed_dim ?? 0),
+            })
+          }
+        }
       }
       ctx.db
         .prepare(

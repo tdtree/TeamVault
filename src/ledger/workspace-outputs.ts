@@ -19,6 +19,7 @@ import {
 } from '../departments/service.js'
 import { parseCsvRows } from './bank-flows.js'
 import { writeAuditLog, type Db } from './db.js'
+import { loadEntityAliases } from './matcher.js'
 import { resolveBlobPath } from '../perf/stream-blob.js'
 import { hasWorkerBinary, runWorkerJsonl } from '../perf/worker-bridge.js'
 import { buildCsvBuffer, buildXlsxBuffer, type XlsxSheetInput } from './xlsx-builder.js'
@@ -630,6 +631,8 @@ export function createOutputFile(
 export interface ListOutputFilesOptions {
   departmentId?: number
   includeHistorical?: boolean
+  limit?: number
+  offset?: number
 }
 
 export function listOutputFiles(
@@ -661,9 +664,13 @@ export function listOutputFiles(
   }
   if (opts.includeHistorical !== true) where.push('is_latest = 1')
   const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : ''
+  const rawLimit = Number(opts.limit)
+  const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(1000, Math.floor(rawLimit)) : 200
+  const rawOffset = Number(opts.offset)
+  const offset = Number.isFinite(rawOffset) && rawOffset > 0 ? Math.floor(rawOffset) : 0
   return db
-    .prepare(`SELECT * FROM workspace_files ${whereSql} ORDER BY updated_at DESC, id DESC`)
-    .all(...params) as WorkspaceFileRow[]
+    .prepare(`SELECT * FROM workspace_files ${whereSql} ORDER BY updated_at DESC, id DESC LIMIT ? OFFSET ?`)
+    .all(...params, limit, offset) as WorkspaceFileRow[]
 }
 
 export function getOutputFile(db: Db, user: AuthUser | null | undefined, id: number): WorkspaceFileRow | null {
@@ -770,9 +777,7 @@ export function deleteOutputFile(
 
 // 供路由层加载实体别名映射（别名/标准名 -> 标准全称）
 export function loadEntityAliasMap(db: Db): Map<string, string> {
-  const rows = db
-    .prepare(`SELECT canonical_name, alias_name FROM entity_aliases`)
-    .all() as Array<{ canonical_name: string; alias_name: string }>
+  const rows = loadEntityAliases(db)
   const map = new Map<string, string>()
   for (const r of rows) {
     const canonical = String(r.canonical_name ?? '').trim()

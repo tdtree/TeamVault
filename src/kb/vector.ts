@@ -19,14 +19,34 @@ export function toFloat32Normalized(vec: number[] | Float32Array): Float32Array 
   return out
 }
 
-export function float32ToBase64(vec: Float32Array): string {
-  if (vec.length === 0) return ''
+export function float32ToBlob(vec: Float32Array): Buffer {
+  if (vec.length === 0) return Buffer.alloc(0)
   if (IS_LITTLE_ENDIAN) {
-    return Buffer.from(vec.buffer, vec.byteOffset, vec.byteLength).toString('base64')
+    return Buffer.from(vec.buffer, vec.byteOffset, vec.byteLength)
   }
   const buf = Buffer.allocUnsafe(vec.length * 4)
   for (let i = 0; i < vec.length; i++) buf.writeFloatLE(vec[i], i * 4)
-  return buf.toString('base64')
+  return buf
+}
+
+export function blobToFloat32(blob: Uint8Array, embedDim?: number): Float32Array {
+  const byteDim = Math.floor(blob.byteLength / 4)
+  const given = Number(embedDim)
+  const dim = Number.isFinite(given) && given > 0 ? Math.min(Math.floor(given), byteDim) : byteDim
+  if (dim <= 0) return new Float32Array(0)
+  const out = new Float32Array(dim)
+  if (IS_LITTLE_ENDIAN) {
+    new Uint8Array(out.buffer).set(blob.subarray(0, dim * 4))
+  } else {
+    const view = new DataView(blob.buffer, blob.byteOffset, dim * 4)
+    for (let i = 0; i < dim; i++) out[i] = view.getFloat32(i * 4, true)
+  }
+  return out
+}
+
+export function float32ToBase64(vec: Float32Array): string {
+  if (vec.length === 0) return ''
+  return float32ToBlob(vec).toString('base64')
 }
 
 export function base64ToFloat32(b64: string): Float32Array {

@@ -9,7 +9,8 @@ import {
 import { loadModelConfigV2, type RuntimeProviderEntry } from '../ai/model-config.js'
 import { loadOrCreateSecretKey } from '../auth/crypto.js'
 import { clearHybridVectorCache } from './hybrid-search.js'
-import { float32ToBase64, toFloat32Normalized } from './vector.js'
+import { rebuildChunkVec } from './vec-index.js'
+import { float32ToBlob, toFloat32Normalized } from './vector.js'
 
 export type Db = Database.Database
 
@@ -226,10 +227,9 @@ export async function reindexKnowledgeBase(
     const writes: Array<{ id: number; blob: Buffer; dim: number; updatedAt: number }> = []
     for (let i = 0; i < rows.length; i++) {
       const normalized = normalizedVectors[i]
-      const b64 = float32ToBase64(normalized)
       writes.push({
         id: Number(rows[i].id),
-        blob: Buffer.from(b64, 'base64'),
+        blob: float32ToBlob(normalized),
         dim: normalized.length,
         updatedAt,
       })
@@ -239,10 +239,12 @@ export async function reindexKnowledgeBase(
     batches += 1
   }
 
+  // 重建 sqlite-vec 虚拟表，确保维度与最新向量模型一致
+  if (dimension > 0) rebuildChunkVec(db, dimension)
   // 旧缓存向量来自旧模型：清空 chunks_json 防止新模型复用旧向量，保留 parsed_md 免重新解析
   const effectiveModel = v2Client ? v2EmbedModel : embed.model
   db.prepare(`UPDATE parse_cache SET embed_model = ?, chunks_json = '[]'`).run(effectiveModel)
-  clearHybridVectorCache()
+  clearHybridVectorCache(db)
 
   const diff = performance.now() - started
   const ms = Number.isFinite(diff) && diff >= 0 ? Math.round(diff * 1000) / 1000 : 0

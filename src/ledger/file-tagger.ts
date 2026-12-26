@@ -205,14 +205,6 @@ export function autoTagFiles(
   const now = opts.now ?? Date.now()
   const limit = Math.max(1, Math.min(2000, Math.floor(opts.limit ?? 1000)))
   const customTags = listAllTags(db).filter((t) => t.kind === 'custom')
-  const lockedRefs = new Set(
-    (
-      db
-        .prepare(`SELECT DISTINCT source_ref FROM file_tags WHERE source IN ('manual','user_confirmed')`)
-        .all() as Array<{ source_ref: string }>
-    ).map((r) => r.source_ref),
-  )
-
   const candidates: Array<{
     sourceRef: string
     title: string
@@ -299,6 +291,9 @@ export function autoTagFiles(
   let pendingReview = 0
   let skippedManual = 0
 
+  const isLocked = db.prepare(
+    `SELECT 1 FROM file_tags WHERE source_ref = ? AND source IN ('manual','user_confirmed') LIMIT 1`,
+  )
   const delAuto = db.prepare(`DELETE FROM file_tags WHERE source_ref = ? AND source = 'auto'`)
   const ins = db.prepare(
     `INSERT OR REPLACE INTO file_tags
@@ -308,7 +303,7 @@ export function autoTagFiles(
 
   const tx = db.transaction(() => {
     for (const c of candidates) {
-      if (lockedRefs.has(c.sourceRef)) {
+      if (isLocked.get(c.sourceRef)) {
         skippedManual++
         continue
       }

@@ -57,6 +57,54 @@ export interface LlmChatOptions {
   model?: string
   temperature?: number
   maxTokens?: number
+  signal?: AbortSignal
+}
+
+const MAX_NON_STREAM_BODY_BYTES = 512 * 1024
+const MAX_SSE_BUFFER_CHARS = 1024 * 1024
+const MAX_SSE_FULL_CHARS = 2 * 1024 * 1024
+
+// 非流式响应体字节硬上限（≤512KB），防止异常大响应直接打爆堆内存
+async function readLimitedText(res: any, maxBytes = MAX_NON_STREAM_BODY_BYTES): Promise<string> {
+  const body: any = res?.body
+  if (body && typeof body.getReader === 'function') {
+    const reader = body.getReader()
+    const chunks: Uint8Array[] = []
+    let total = 0
+    try {
+      while (true) {
+        const { done, value } = await reader.read()
+        if (done) break
+        if (!value) continue
+        const chunk = value instanceof Uint8Array ? value : new Uint8Array(value)
+        total += chunk.byteLength
+        if (total > maxBytes) {
+          throw new Error(`响应体超过大小上限（${maxBytes} 字节）`)
+        }
+        chunks.push(chunk)
+      }
+    } finally {
+      try {
+        await reader.cancel()
+      } catch {
+        /* ignore */
+      }
+    }
+    return Buffer.concat(chunks, total).toString('utf8')
+  }
+  if (typeof res?.text === 'function') {
+    const text = String((await res.text()) ?? '')
+    if (Buffer.byteLength(text, 'utf8') > maxBytes) {
+      throw new Error(`响应体超过大小上限（${maxBytes} 字节）`)
+    }
+    return text
+  }
+  return ''
+}
+
+function combineSignals(a?: AbortSignal, b?: AbortSignal): AbortSignal | undefined {
+  if (a && b) return AbortSignal.any([a, b])
+  return a ?? b
 }
 
 export interface LlmEmbedOptions {
@@ -712,6 +760,8 @@ export function createLlmClient(config: LlmConfig, opts: CreateLlmClientOptions 
     body: unknown,
     kind: 'chat' | 'vision' | 'embed',
     gemini = false,
+    userSignal?: AbortSignal,
+    serializedBody?: string,
   ): Promise<{
     res: any
     status: number
@@ -740,8 +790,8 @@ export function createLlmClient(config: LlmConfig, opts: CreateLlmClientOptions 
         {
           method: 'POST',
           headers,
-          body: JSON.stringify(body),
-          signal: t.signal,
+          body: serializedBody ?? JSON.stringify(body),
+          signal: combineSignals(t.signal, userSignal),
         },
         { proxyUrl, fetchImpl: customFetchImpl, timeoutMs },
       )
@@ -776,12 +826,10 @@ export function createLlmClient(config: LlmConfig, opts: CreateLlmClientOptions 
   async function v2ReadBody(res: any): Promise<{ text: string; payload: any }> {
     let text = ''
     let payload: any = null
-    if (typeof res?.text === 'function') {
-      try {
-        text = String((await res.text()) ?? '')
-      } catch {
-        text = ''
-      }
+    try {
+      text = await readLimitedText(res, MAX_NON_STREAM_BODY_BYTES)
+    } catch (err: any) {
+      return { text: String(err?.message ?? err), payload: null }
     }
     if (text.trim()) {
       try {
@@ -854,6 +902,9 @@ export function createLlmClient(config: LlmConfig, opts: CreateLlmClientOptions 
       }
       const delta = contentFromMessagePayload(json)
       if (typeof delta === 'string' && delta.length > 0) {
+        if (full.length + delta.length > MAX_SSE_FULL_CHARS) {
+          throw new Error(`流式输出超过上限（${MAX_SSE_FULL_CHARS} 字符）`)
+        }
         full += delta
         await onDelta(delta)
       }
@@ -870,29 +921,35 @@ export function createLlmClient(config: LlmConfig, opts: CreateLlmClientOptions 
       const decoder = new TextDecoder()
       let buffer = ''
       let finished = false
-      while (!finished) {
-        const { done, value } = await reader.read()
-        if (done) break
-        buffer += decoder.decode(value as Uint8Array, { stream: true })
-        let idx = buffer.indexOf('\n')
-        while (idx >= 0) {
-          const line = buffer.slice(0, idx)
-          buffer = buffer.slice(idx + 1)
-          if (await handleLine(line)) {
-            finished = true
-            break
-          }
-          idx = buffer.indexOf('\n')
-        }
-      }
-      if (!finished) {
-        buffer += decoder.decode()
-        if (buffer.trim()) await handleLine(buffer)
-      }
       try {
-        if (finished && typeof reader.cancel === 'function') await reader.cancel()
-      } catch {
-        /* ignore */
+        while (!finished) {
+          const { done, value } = await reader.read()
+          if (done) break
+          buffer += decoder.decode(value as Uint8Array, { stream: true })
+          let idx = buffer.indexOf('\n')
+          while (idx >= 0) {
+            const line = buffer.slice(0, idx)
+            buffer = buffer.slice(idx + 1)
+            if (await handleLine(line)) {
+              finished = true
+              break
+            }
+            idx = buffer.indexOf('\n')
+          }
+          if (!finished && buffer.length > MAX_SSE_BUFFER_CHARS) {
+            throw new Error(`流式响应单行超过上限（${MAX_SSE_BUFFER_CHARS} 字符）`)
+          }
+        }
+        if (!finished) {
+          buffer += decoder.decode()
+          if (buffer.trim()) await handleLine(buffer)
+        }
+      } finally {
+        try {
+          if (typeof reader.cancel === 'function') await reader.cancel()
+        } catch {
+          /* ignore */
+        }
       }
     } else if (body && typeof body[Symbol.asyncIterator] === 'function') {
       const decoder = new TextDecoder()
@@ -912,16 +969,19 @@ export function createLlmClient(config: LlmConfig, opts: CreateLlmClientOptions 
           idx = buffer.indexOf('\n')
         }
         if (finished) break
+        if (buffer.length > MAX_SSE_BUFFER_CHARS) {
+          throw new Error(`流式响应单行超过上限（${MAX_SSE_BUFFER_CHARS} 字符）`)
+        }
       }
       if (!finished && buffer.trim()) await handleLine(buffer)
     } else if (typeof res?.text === 'function') {
-      await consumeText(String((await res.text()) ?? ''))
+      await consumeText(await readLimitedText(res, MAX_SSE_FULL_CHARS))
     } else if (typeof res?.json === 'function') {
       const payload: any = await res.json()
       const text = contentFromMessagePayload(payload)
       if (typeof text === 'string' && text.length > 0) {
-        full += text
-        await onDelta(text)
+        full += text.slice(0, MAX_SSE_FULL_CHARS)
+        await onDelta(full)
       }
     }
     return full
@@ -935,19 +995,19 @@ export function createLlmClient(config: LlmConfig, opts: CreateLlmClientOptions 
     stream: boolean,
     kind: 'chat' | 'vision',
     onDelta?: (text: string) => void | Promise<void>,
+    serializedMessagesJson?: string,
   ): Promise<V2AttemptResult<string>> {
     const apiKey = String(provider.apiKey ?? '').trim()
     if (!apiKey) {
       return { ok: false, httpStatus: null, errorDetail: '未配置 API Key', retryable: true }
     }
     const url = String(provider.endpointUrl ?? '').trim()
-    const body: Record<string, unknown> = {
+    const extraFields: Record<string, unknown> = {
       model,
-      messages,
       stream: Boolean(stream),
     }
     if (typeof options?.temperature === 'number' && Number.isFinite(options.temperature)) {
-      body.temperature = options.temperature
+      extraFields.temperature = options.temperature
     }
     const optionMax =
       typeof options?.maxTokens === 'number' &&
@@ -961,15 +1021,19 @@ export function createLlmClient(config: LlmConfig, opts: CreateLlmClientOptions 
       (Number.isFinite(providerMax) && providerMax > 0
         ? Math.max(1, Math.floor(providerMax))
         : undefined)
-    if (maxTokens !== undefined) body.max_tokens = maxTokens
+    if (maxTokens !== undefined) extraFields.max_tokens = maxTokens
     if (
       provider.supportsThinking &&
       provider.defaultThinkingLevel &&
       provider.defaultThinkingLevel !== 'off'
     ) {
-      body.reasoning_effort = provider.defaultThinkingLevel
+      extraFields.reasoning_effort = provider.defaultThinkingLevel
     }
-    const f = await v2Fetch(provider, url, body, kind)
+    // vision 重试复用已序列化的 messages JSON，避免大图 base64 反复全量 stringify
+    const serializedBody = serializedMessagesJson
+      ? `${JSON.stringify(extraFields).slice(0, -1)},"messages":${serializedMessagesJson}}`
+      : JSON.stringify({ ...extraFields, messages })
+    const f = await v2Fetch(provider, url, undefined, kind, false, options?.signal, serializedBody)
     if (!f.res) return v2NetworkFailure(f)
     if (!f.ok) {
       const b = await v2ReadBody(f.res)
@@ -1311,8 +1375,9 @@ export function createLlmClient(config: LlmConfig, opts: CreateLlmClientOptions 
       visionProviders.length > 0
         ? visionProviders
         : v2EnabledProviders(v2Config?.chat).filter((p) => p.supportsVision === true)
+    const serializedMessagesJson = JSON.stringify(messages)
     return v2Run('视觉模型', providers, (provider, model) =>
-      v2ChatOnce(provider, model, messages, options, false, 'vision'),
+      v2ChatOnce(provider, model, messages, options, false, 'vision', undefined, serializedMessagesJson),
     )
   }
 
@@ -1325,7 +1390,12 @@ export function createLlmClient(config: LlmConfig, opts: CreateLlmClientOptions 
     )
   }
 
-  async function doFetch(ep: ResolvedEndpoint, body: unknown, urlOverride?: string): Promise<Response> {
+  async function doFetch(
+    ep: ResolvedEndpoint,
+    body: unknown,
+    urlOverride?: string,
+    userSignal?: AbortSignal,
+  ): Promise<Response> {
     requireConfigured(ep)
     const timeoutMs = timeoutFor(ep)
     const t = buildTimeoutSignal(timeoutMs)
@@ -1335,7 +1405,7 @@ export function createLlmClient(config: LlmConfig, opts: CreateLlmClientOptions 
         method: 'POST',
         headers: headersFor(ep),
         body: JSON.stringify(body),
-        signal: t.signal,
+        signal: combineSignals(t.signal, userSignal),
       })) as Response
     } catch (err: any) {
       if (t.timedOut()) throw new Error(`${ep.label}请求超时（${timeoutMs}ms）`)
@@ -1370,7 +1440,7 @@ export function createLlmClient(config: LlmConfig, opts: CreateLlmClientOptions 
     if (typeof options.maxTokens === 'number' && Number.isFinite(options.maxTokens)) {
       body.max_tokens = Math.max(1, Math.floor(options.maxTokens))
     }
-    const res = await doFetch(ep, body)
+    const res = await doFetch(ep, body, undefined, options.signal)
     await assertOk(res, ep.label === '视觉模型' ? '视觉识别' : '对话')
     return res
   }
@@ -1385,7 +1455,8 @@ export function createLlmClient(config: LlmConfig, opts: CreateLlmClientOptions 
     const res = await chatRequest(chatEndpoint, messages, options, false)
     let payload: any
     try {
-      payload = typeof (res as any).json === 'function' ? await (res as any).json() : JSON.parse(await (res as any).text())
+      const text = await readLimitedText(res, MAX_NON_STREAM_BODY_BYTES)
+      payload = text ? JSON.parse(text) : await (res as any).json()
     } catch (err: any) {
       throw new Error(`LLM 对话响应解析失败：${String(err?.message ?? err)}`)
     }
@@ -1421,6 +1492,9 @@ export function createLlmClient(config: LlmConfig, opts: CreateLlmClientOptions 
       }
       const delta = contentFromMessagePayload(json)
       if (typeof delta === 'string' && delta.length > 0) {
+        if (full.length + delta.length > MAX_SSE_FULL_CHARS) {
+          throw new Error(`流式输出超过上限（${MAX_SSE_FULL_CHARS} 字符）`)
+        }
         full += delta
         await onDelta(delta)
       }
@@ -1440,29 +1514,35 @@ export function createLlmClient(config: LlmConfig, opts: CreateLlmClientOptions 
       const decoder = new TextDecoder()
       let buffer = ''
       let finished = false
-      while (!finished) {
-        const { done, value } = await reader.read()
-        if (done) break
-        buffer += decoder.decode(value as Uint8Array, { stream: true })
-        let idx = buffer.indexOf('\n')
-        while (idx >= 0) {
-          const line = buffer.slice(0, idx)
-          buffer = buffer.slice(idx + 1)
-          if (await handleLine(line)) {
-            finished = true
-            break
-          }
-          idx = buffer.indexOf('\n')
-        }
-      }
-      if (!finished) {
-        buffer += decoder.decode()
-        if (buffer.trim()) await handleLine(buffer)
-      }
       try {
-        if (finished && typeof reader.cancel === 'function') await reader.cancel()
-      } catch {
-        /* ignore */
+        while (!finished) {
+          const { done, value } = await reader.read()
+          if (done) break
+          buffer += decoder.decode(value as Uint8Array, { stream: true })
+          let idx = buffer.indexOf('\n')
+          while (idx >= 0) {
+            const line = buffer.slice(0, idx)
+            buffer = buffer.slice(idx + 1)
+            if (await handleLine(line)) {
+              finished = true
+              break
+            }
+            idx = buffer.indexOf('\n')
+          }
+          if (!finished && buffer.length > MAX_SSE_BUFFER_CHARS) {
+            throw new Error(`流式响应单行超过上限（${MAX_SSE_BUFFER_CHARS} 字符）`)
+          }
+        }
+        if (!finished) {
+          buffer += decoder.decode()
+          if (buffer.trim()) await handleLine(buffer)
+        }
+      } finally {
+        try {
+          if (typeof reader.cancel === 'function') await reader.cancel()
+        } catch {
+          /* ignore */
+        }
       }
     } else if (body && typeof body[Symbol.asyncIterator] === 'function') {
       const decoder = new TextDecoder()
@@ -1481,10 +1561,13 @@ export function createLlmClient(config: LlmConfig, opts: CreateLlmClientOptions 
           idx = buffer.indexOf('\n')
         }
         if (finished) break
+        if (buffer.length > MAX_SSE_BUFFER_CHARS) {
+          throw new Error(`流式响应单行超过上限（${MAX_SSE_BUFFER_CHARS} 字符）`)
+        }
       }
       if (!finished && buffer.trim()) await handleLine(buffer)
     } else if (typeof (res as any).text === 'function') {
-      await consumeText(await (res as any).text())
+      await consumeText(await readLimitedText(res, MAX_SSE_FULL_CHARS))
     }
 
     return full

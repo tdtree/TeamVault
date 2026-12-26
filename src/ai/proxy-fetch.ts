@@ -55,11 +55,35 @@ function toResponse(res: http.IncomingMessage): Response {
   }
   const stream = new ReadableStream<Uint8Array>({
     start(c) {
-      res.on('data', (chunk) => c.enqueue(new Uint8Array(chunk)))
-      res.on('end', () => c.close())
-      res.on('error', (e) => c.error(e))
+      let closed = false
+      res.on('data', (chunk) => {
+        if (closed) return
+        try {
+          c.enqueue(new Uint8Array(chunk))
+          // 背压：下游缓冲已满时暂停上游 socket 读取
+          if (c.desiredSize !== null && c.desiredSize <= 0) res.pause()
+        } catch {
+          closed = true
+          res.destroy()
+        }
+      })
+      res.on('end', () => {
+        if (closed) return
+        closed = true
+        try { c.close() } catch { /* ignore */ }
+      })
+      res.on('error', (e) => {
+        if (closed) return
+        closed = true
+        try { c.error(e) } catch { /* ignore */ }
+      })
     },
-    cancel() { res.destroy() },
+    pull() {
+      if (!res.destroyed) res.resume()
+    },
+    cancel() {
+      res.destroy()
+    },
   })
   return new Response(stream, { status, statusText: res.statusMessage, headers })
 }

@@ -141,7 +141,8 @@ export function listCustomCategories(db: Db): CustomCategoryRow[] {
       `SELECT c.*,
          (SELECT COUNT(*) FROM custom_records r WHERE r.category_code = c.code) AS record_count
        FROM custom_categories c
-       ORDER BY c.auto_created ASC, c.created_at DESC, c.id DESC`,
+       ORDER BY c.auto_created ASC, c.created_at DESC, c.id DESC
+       LIMIT 200`,
     )
     .all() as any[]
   return rows.map(hydrateCategory)

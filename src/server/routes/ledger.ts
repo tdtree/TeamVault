@@ -494,10 +494,19 @@ export function registerLedgerRoutes(router: Router, _appCtx: AppContext): void 
       conditions.push('status = ?')
       params.push(status)
     }
+    const rawLimit = Number(ctx.query.get('limit') ?? '200')
+    const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(1000, Math.floor(rawLimit)) : 200
+    const rawOffset = Number(ctx.query.get('offset') ?? '0')
+    const offset = Number.isFinite(rawOffset) && rawOffset > 0 ? Math.floor(rawOffset) : 0
     const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : ''
+    const total = Number(
+      (ctx.db.prepare(`SELECT COUNT(*) AS c FROM invoices ${where}`).get(...params) as { c?: number } | undefined)?.c ?? 0,
+    )
     const rows = ctx.db
-      .prepare(`SELECT * FROM invoices ${where} ORDER BY issue_date DESC, id DESC`)
-      .all(...params)
+      .prepare(`SELECT * FROM invoices ${where} ORDER BY issue_date DESC, id DESC LIMIT ? OFFSET ?`)
+      .all(...params, limit, offset)
+    ctx.res.setHeader('X-Total-Count', String(total))
+    ctx.res.setHeader('X-Has-More', String(offset + rows.length < total))
     ctx.ok(rows)
   })
 
@@ -678,10 +687,19 @@ export function registerLedgerRoutes(router: Router, _appCtx: AppContext): void 
         params.push(cid)
       }
     }
+    const rawLimit = Number(ctx.query.get('limit') ?? '200')
+    const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(1000, Math.floor(rawLimit)) : 200
+    const rawOffset = Number(ctx.query.get('offset') ?? '0')
+    const offset = Number.isFinite(rawOffset) && rawOffset > 0 ? Math.floor(rawOffset) : 0
     const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : ''
+    const total = Number(
+      (ctx.db.prepare(`SELECT COUNT(*) AS c FROM payments ${where}`).get(...params) as { c?: number } | undefined)?.c ?? 0,
+    )
     const rows = ctx.db
-      .prepare(`SELECT * FROM payments ${where} ORDER BY pay_date DESC, id DESC`)
-      .all(...params)
+      .prepare(`SELECT * FROM payments ${where} ORDER BY pay_date DESC, id DESC LIMIT ? OFFSET ?`)
+      .all(...params, limit, offset)
+    ctx.res.setHeader('X-Total-Count', String(total))
+    ctx.res.setHeader('X-Has-More', String(offset + rows.length < total))
     ctx.ok(rows)
   })
 

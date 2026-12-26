@@ -59,65 +59,17 @@ export function buildReminderData(db: Db, today?: string): ReminderData {
   const within7: any[] = []
   const within30: any[] = []
 
-  const expRows = db
-    .prepare(`SELECT * FROM expirations WHERE status = 'active' ORDER BY expire_date ASC, id ASC`)
-    .all() as any[]
-  for (const row of expRows) {
-    const daysLeft = diffDays(day, row.expire_date)
-    if (daysLeft === null) continue
-    if (daysLeft < 0) {
-      overdue.push({ ...row, days_left: daysLeft, overdue_days: -daysLeft })
-    } else if (daysLeft <= 7) {
-      within7.push({ ...row, days_left: daysLeft })
-    } else if (daysLeft <= 30) {
-      within30.push({ ...row, days_left: daysLeft })
-    }
-    // > 30 天不计入任何预警桶
-  }
-
-  const cutoff = addDays(day, 7)
-  const milestoneRows = db
-    .prepare(
-      `SELECT m.*, c.contract_no AS contract_no, c.customer_name AS customer_name,
-              c.project_name AS project_name, c.signing_entity AS signing_entity
-       FROM contract_milestones m
-       JOIN contracts c ON c.id = m.contract_id
-       WHERE m.status = 'pending' AND m.due_date != '' AND m.due_date <= ?
-       ORDER BY m.due_date ASC, m.id ASC`,
-    )
-    .all(cutoff) as any[]
-  const milestones: any[] = []
-  for (const row of milestoneRows) {
-    const diff = diffDays(day, row.due_date)
-    if (diff === null) continue
-    milestones.push({
-      ...row,
-      overdue_days: diff < 0 ? -diff : 0,
-      days_until_due: diff,
-    })
-  }
-
-  const setting = db
-    .prepare(`SELECT ar_aging_alert_days FROM app_settings WHERE id = 1`)
-    .get() as { ar_aging_alert_days?: number } | undefined
-  const rawThreshold = setting?.ar_aging_alert_days
-  const alertDays =
-    typeof rawThreshold === 'number' && Number.isFinite(rawThreshold) ? rawThreshold : 60
-
-  const invoiceRows = db
-    .prepare(
-      `SELECT * FROM v_contract_progress
-       WHERE invoiced_unpaid > 0 AND oldest_invoice_days >= ?
-       ORDER BY oldest_invoice_days DESC, invoiced_unpaid DESC, id DESC`,
-    )
-    .all(alertDays) as any[]
-  const overdueInvoices = invoiceRows.map((row) => ({
-    ...row,
-    overdue_days: Number(row.oldest_invoice_days ?? 0),
-    ar_aging_alert_days: alertDays,
-  }))
-
+  // 单次复用 listAllExpirations（已带 SQL 预筛与 LIMIT），避免重复全表查询
   const fiveCategories = listAllExpirations(db, day)
+  for (const row of fiveCategories.legacyExpirations ?? []) {
+    const daysLeft = Number(row.days_left)
+    if (!Number.isFinite(daysLeft)) continue
+    if (daysLeft < 0) overdue.push(row)
+    else if (daysLeft <= 7) within7.push(row)
+    else if (daysLeft <= 30) within30.push(row)
+  }
+  const milestones = fiveCategories.categories.overdueMilestones ?? []
+  const overdueInvoices = fiveCategories.categories.overdueInvoices ?? []
   const newTableAlerts =
     fiveCategories.categories.registeredStaff.length +
     fiveCategories.categories.companyCerts.length +
@@ -398,6 +350,12 @@ export async function sendReminderWebhook(
 
   const status = typeof res?.status === 'number' ? res.status : res?.ok ? 200 : 0
   const ok = typeof res?.ok === 'boolean' ? res.ok : status >= 200 && status < 300
+  // 主动释放未消费的响应体，防止连接池/缓冲滞留
+  try {
+    await res?.body?.cancel?.()
+  } catch {
+    /* ignore */
+  }
   if (!ok) {
     return {
       sent: false,
@@ -500,7 +458,18 @@ export async function checkReminderIfDue(
     const msHit = db
       .prepare(`SELECT 1 FROM contract_milestones WHERE last_reminded_date = ? LIMIT 1`)
       .get(today) as unknown
-    if (auditHit || expHit || msHit) return { sent: false, reason: 'already_sent' }
+    const staffHit = db
+      .prepare(`SELECT 1 FROM registered_staff WHERE last_reminded_date = ? LIMIT 1`)
+      .get(today) as unknown
+    const certHit = db
+      .prepare(`SELECT 1 FROM company_certs WHERE last_reminded_date = ? LIMIT 1`)
+      .get(today) as unknown
+    const empHit = db
+      .prepare(`SELECT 1 FROM employees WHERE last_reminded_date = ? LIMIT 1`)
+      .get(today) as unknown
+    if (auditHit || expHit || msHit || staffHit || certHit || empHit) {
+      return { sent: false, reason: 'already_sent' }
+    }
   }
 
   return sendReminderWebhook(db, {
@@ -523,7 +492,10 @@ export function startReminderLoop(db: Db, opts: ReminderLoopOptions = {}): () =>
     typeof opts.intervalMs === 'number' && Number.isFinite(opts.intervalMs) && opts.intervalMs > 0
       ? opts.intervalMs
       : 15 * 60 * 1000
+  let running = false
   const tick = async (): Promise<void> => {
+    if (running) return
+    running = true
     try {
       await checkReminderIfDue(db, {
         secretKey: opts.secretKey,
@@ -532,6 +504,8 @@ export function startReminderLoop(db: Db, opts: ReminderLoopOptions = {}): () =>
       })
     } catch (err: any) {
       console.warn(`[TeamVault] 每日提醒任务异常：${String(err?.message ?? err)}`)
+    } finally {
+      running = false
     }
   }
   const timer = setInterval(() => {

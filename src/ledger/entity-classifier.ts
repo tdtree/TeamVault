@@ -1,4 +1,5 @@
 import { writeAuditLog, type Db } from './db.js'
+import { loadEntityAliases } from './matcher.js'
 import type { EntityProfileRow, EntityRelation } from './types.js'
 
 export const ENTITY_RELATIONS: readonly EntityRelation[] = [
@@ -113,7 +114,7 @@ function isValidRelation(v: unknown): v is EntityRelation {
 
 export function listEntityProfiles(
   db: Db,
-  opts: { relation?: string; search?: string } = {},
+  opts: { relation?: string; search?: string; limit?: number; offset?: number } = {},
 ): EntityProfileRow[] {
   const conds: string[] = []
   const params: unknown[] = []
@@ -130,12 +131,17 @@ export function listEntityProfiles(
     params.push(like, like)
   }
   const where = conds.length ? `WHERE ${conds.join(' AND ')}` : ''
+  const rawLimit = Number(opts.limit)
+  const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(1000, Math.floor(rawLimit)) : 500
+  const rawOffset = Number(opts.offset)
+  const offset = Number.isFinite(rawOffset) && rawOffset > 0 ? Math.floor(rawOffset) : 0
   return db
     .prepare(
       `SELECT * FROM entity_profiles ${where}
-       ORDER BY LENGTH(entity_name) DESC, updated_at DESC, id DESC`,
+       ORDER BY LENGTH(entity_name) DESC, updated_at DESC, id DESC
+       LIMIT ? OFFSET ?`,
     )
-    .all(...params) as EntityProfileRow[]
+    .all(...params, limit, offset) as EntityProfileRow[]
 }
 
 export function upsertEntityProfile(
@@ -231,7 +237,7 @@ function loadKnownRules(db: Db): MatchRule[] {
   // 1. 人工/引导沉淀的单位关系档案优先级最高
   try {
     const profiles = db
-      .prepare(`SELECT entity_name, relation, source FROM entity_profiles WHERE relation != 'unknown'`)
+      .prepare(`SELECT entity_name, relation, source FROM entity_profiles WHERE relation != 'unknown' ORDER BY updated_at DESC LIMIT 500`)
       .all() as Array<{ entity_name: string; relation: EntityRelation; source: string }>
     for (const p of profiles) {
       const srcLabel = p.source === 'guidance' ? '用户白话引导' : p.source === 'manual' ? '单位关系档案' : '自动档案'
@@ -241,11 +247,9 @@ function loadKnownRules(db: Db): MatchRule[] {
     /* ignore */
   }
 
-  // 2. 主体别名表
+  // 2. 主体别名表（复用统一受限查询）
   try {
-    const aliases = db
-      .prepare(`SELECT alias_name, canonical_name, entity_type FROM entity_aliases`)
-      .all() as Array<{ alias_name: string; canonical_name: string; entity_type: string }>
+    const aliases = loadEntityAliases(db, 500)
     for (const a of aliases) {
       const rel: EntityRelation = a.entity_type === 'internal_entity' ? 'self' : 'client'
       const label = rel === 'self' ? '内部主体别名' : '客户别名'
@@ -259,7 +263,7 @@ function loadKnownRules(db: Db): MatchRule[] {
   // 3. 委外分包与设计委外名录 -> subcontractor
   try {
     const subs = db
-      .prepare(`SELECT DISTINCT vendor_name FROM contract_subcontracts WHERE vendor_name != ''`)
+      .prepare(`SELECT DISTINCT vendor_name FROM contract_subcontracts WHERE vendor_name != '' LIMIT 500`)
       .all() as Array<{ vendor_name: string }>
     for (const s of subs) add(s.vendor_name, 'subcontractor', `命中合同分包记录：${s.vendor_name}`)
   } catch {
@@ -267,7 +271,7 @@ function loadKnownRules(db: Db): MatchRule[] {
   }
   try {
     const vendors = db
-      .prepare(`SELECT DISTINCT name FROM design_vendors WHERE name != ''`)
+      .prepare(`SELECT DISTINCT name FROM design_vendors WHERE name != '' LIMIT 500`)
       .all() as Array<{ name: string }>
     for (const v of vendors) add(v.name, 'subcontractor', `命中设计委外名录：${v.name}`)
   } catch {
@@ -277,7 +281,7 @@ function loadKnownRules(db: Db): MatchRule[] {
   // 4. 合同签约主体 -> self；合同客户 -> client
   try {
     const signers = db
-      .prepare(`SELECT DISTINCT signing_entity FROM contracts WHERE signing_entity != ''`)
+      .prepare(`SELECT DISTINCT signing_entity FROM contracts WHERE signing_entity != '' LIMIT 500`)
       .all() as Array<{ signing_entity: string }>
     for (const s of signers) add(s.signing_entity, 'self', `命中合同签约主体：${s.signing_entity}`)
   } catch {
@@ -285,7 +289,7 @@ function loadKnownRules(db: Db): MatchRule[] {
   }
   try {
     const customers = db
-      .prepare(`SELECT DISTINCT customer_name FROM contracts WHERE customer_name != ''`)
+      .prepare(`SELECT DISTINCT customer_name FROM contracts WHERE customer_name != '' LIMIT 500`)
       .all() as Array<{ customer_name: string }>
     for (const c of customers) add(c.customer_name, 'client', `命中合同客户记录：${c.customer_name}`)
   } catch {

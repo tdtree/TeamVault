@@ -230,7 +230,11 @@ function findPendingDraftWithNumber(
   const target = normalizeContractNo(targetNo)
   if (!target) return undefined
   const rows = db
-    .prepare(`SELECT id, fields_json FROM pending_drafts WHERE status = 'pending' AND record_type = ? ORDER BY id ASC`)
+    .prepare(
+      `SELECT id, fields_json FROM pending_drafts
+       WHERE status = 'pending' AND record_type = ?
+       ORDER BY id DESC LIMIT 500`,
+    )
     .all(recordType) as { id: number; fields_json: string }[]
   for (const row of rows) {
     let parsed: Record<string, any> = {}

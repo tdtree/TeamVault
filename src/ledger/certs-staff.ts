@@ -1370,12 +1370,19 @@ function pickUrgentDue(
 
 export function listAllExpirations(db: Db, today?: string): FiveCategoryAlerts {
   const day = localTodayOr(today)
+  const maxScan = 500
+  const maxWindowCutoff = addDays(day, 366)
 
-  // 1) 注册人员：合同/继续教育到期
+  // 1) 注册人员：合同/继续教育到期（SQL 预筛上限 + 窗口内）
   const registeredStaff: any[] = []
   const staffRows = db
-    .prepare(`SELECT * FROM registered_staff WHERE status IN ('active','renewing') AND is_latest = 1 ORDER BY id ASC`)
-    .all() as RegisteredStaffRow[]
+    .prepare(
+      `SELECT * FROM registered_staff
+       WHERE status IN ('active','renewing') AND is_latest = 1
+         AND ((contract_end != '' AND contract_end <= ?) OR (continuing_edu_due != '' AND continuing_edu_due <= ?))
+       ORDER BY id ASC LIMIT ?`,
+    )
+    .all(maxWindowCutoff, maxWindowCutoff, maxScan) as RegisteredStaffRow[]
   for (const row of staffRows) {
     const remindDays = effectiveRemindDays(row.remind_days, 60)
     const candidates: Array<{ field: string; date: string; daysLeft: number }> = []
@@ -1394,8 +1401,13 @@ export function listAllExpirations(db: Db, today?: string): FiveCategoryAlerts {
   // 2) 企业证照：到期日
   const companyCerts: any[] = []
   const certRows = db
-    .prepare(`SELECT * FROM company_certs WHERE status IN ('active','renewing') AND is_latest = 1 ORDER BY id ASC`)
-    .all() as CompanyCertRow[]
+    .prepare(
+      `SELECT * FROM company_certs
+       WHERE status IN ('active','renewing') AND is_latest = 1
+         AND expire_date != '' AND expire_date <= ?
+       ORDER BY expire_date ASC, id ASC LIMIT ?`,
+    )
+    .all(maxWindowCutoff, maxScan) as CompanyCertRow[]
   for (const row of certRows) {
     const remindDays = effectiveRemindDays(row.remind_days, 60)
     const date = String(row.expire_date ?? '').trim()
@@ -1415,8 +1427,13 @@ export function listAllExpirations(db: Db, today?: string): FiveCategoryAlerts {
   // 3) 员工：劳动合同/试用期到期
   const employees: any[] = []
   const empRows = db
-    .prepare(`SELECT * FROM employees WHERE status IN ('active','probation') ORDER BY id ASC`)
-    .all() as EmployeeRow[]
+    .prepare(
+      `SELECT * FROM employees
+       WHERE status IN ('active','probation')
+         AND ((contract_end != '' AND contract_end <= ?) OR (probation_end != '' AND probation_end <= ?))
+       ORDER BY id ASC LIMIT ?`,
+    )
+    .all(maxWindowCutoff, maxWindowCutoff, maxScan) as EmployeeRow[]
   for (const row of empRows) {
     const remindDays = effectiveRemindDays(row.remind_days, 45)
     const candidates: Array<{ field: string; date: string; daysLeft: number }> = []
@@ -1441,9 +1458,9 @@ export function listAllExpirations(db: Db, today?: string): FiveCategoryAlerts {
        FROM contract_milestones m
        JOIN contracts c ON c.id = m.contract_id
        WHERE m.status = 'pending' AND m.due_date != '' AND m.due_date <= ?
-       ORDER BY m.due_date ASC, m.id ASC`,
+       ORDER BY m.due_date ASC, m.id ASC LIMIT ?`,
     )
-    .all(cutoff) as any[]
+    .all(cutoff, maxScan) as any[]
   const overdueMilestones: any[] = []
   for (const row of milestoneRows) {
     const diff = diffDays(day, row.due_date)
@@ -1466,9 +1483,9 @@ export function listAllExpirations(db: Db, today?: string): FiveCategoryAlerts {
     .prepare(
       `SELECT * FROM v_contract_progress
        WHERE invoiced_unpaid > 0 AND oldest_invoice_days >= ?
-       ORDER BY oldest_invoice_days DESC, invoiced_unpaid DESC, id DESC`,
+       ORDER BY oldest_invoice_days DESC, invoiced_unpaid DESC, id DESC LIMIT ?`,
     )
-    .all(alertDays) as any[]
+    .all(alertDays, maxScan) as any[]
   const overdueInvoices = invoiceRows.map((row) => ({
     ...row,
     overdue_days: Number(row.oldest_invoice_days ?? 0),
@@ -1478,8 +1495,8 @@ export function listAllExpirations(db: Db, today?: string): FiveCategoryAlerts {
   // 兼容保留旧 expirations 表数据
   const legacyExpirations: any[] = []
   const legacyRows = db
-    .prepare(`SELECT * FROM expirations WHERE status = 'active' ORDER BY expire_date ASC, id ASC`)
-    .all() as any[]
+    .prepare(`SELECT * FROM expirations WHERE status = 'active' ORDER BY expire_date ASC, id ASC LIMIT ?`)
+    .all(maxScan) as any[]
   for (const row of legacyRows) {
     const daysLeft = diffDays(day, String(row.expire_date ?? '').trim())
     if (daysLeft === null) continue

@@ -1,7 +1,16 @@
 // kb_documents / kb_chunks / kb_chunks_fts DAO
 import type Database from 'better-sqlite3'
+import { cachedStatement, idListJson } from '../perf/sqlite-stmt.js'
 import type { ChunkDraft } from './chunker.js'
 import { segmentText, tokenizeZh } from './tokenizer.js'
+import {
+  deleteChunkVecByDoc,
+  deleteChunkVecById,
+  updateChunkVecMetaByDoc,
+  upsertChunkVec,
+} from './vec-index.js'
+
+export { cachedStatement }
 
 export type Db = Database.Database
 
@@ -105,24 +114,7 @@ export function bumpKbVectorEpoch(db?: Db): void {
   kbVectorEpochGlobal += 1
 }
 
-// ---------- 预处理语句缓存（按连接隔离，避免每次检索重新编译 SQL） ----------
-
-const stmtCache = new WeakMap<object, Map<string, Database.Statement>>()
-
-export function cachedStatement(db: Db, sql: string): Database.Statement {
-  let map = stmtCache.get(db)
-  if (!map) {
-    map = new Map()
-    stmtCache.set(db, map)
-  }
-  let stmt = map.get(sql)
-  if (!stmt) {
-    if (map.size > 300) map.clear()
-    stmt = db.prepare(sql)
-    map.set(sql, stmt)
-  }
-  return stmt
-}
+// ---------- 预处理语句缓存统一复用 src/perf/sqlite-stmt.ts ----------
 
 function resolveEmbeddingBlob(embedding: string | Uint8Array | null | undefined): Buffer | null {
   if (embedding === null || embedding === undefined) return null
@@ -152,6 +144,8 @@ function insertChunkRows(
   spaceId: number,
   chunks: ChunkWriteInput[],
   now: number,
+  deptId: number | null = null,
+  isLatest: number = 1,
 ): number {
   const stmtChunk = db.prepare(
     `INSERT INTO kb_chunks (
@@ -194,6 +188,9 @@ function insertChunkRows(
     const chunkId = Number(info.lastInsertRowid)
     // FTS 行 rowid 与 kb_chunks.id 对齐，便于按 rowid 精确删除与 join
     stmtFts.run(chunkId, chunkId, spaceId, segmented)
+    if (blob && dim > 0) {
+      upsertChunkVec(db, { chunkId, spaceId, deptId, isLatest, blob, dim })
+    }
     count++
   }
   return count
@@ -245,7 +242,7 @@ export function insertDocumentWithChunks(
         now,
       )
     const docId = Number(info.lastInsertRowid)
-    insertChunkRows(db, docId, input.space_id, chunks, now)
+    insertChunkRows(db, docId, input.space_id, chunks, now, deptId, 1)
     return docId
   })
   const docId = tx()
@@ -262,8 +259,8 @@ export function updateDocumentWithChunks(
   const chunks = Array.isArray(input.chunks) ? input.chunks : []
   const tx = db.transaction(() => {
     const existing = db
-      .prepare(`SELECT id, department_id, doc_source FROM kb_documents WHERE id = ?`)
-      .get(docId) as { id: number; department_id?: number | null; doc_source?: string } | undefined
+      .prepare(`SELECT id, department_id, doc_source, is_latest FROM kb_documents WHERE id = ?`)
+      .get(docId) as { id: number; department_id?: number | null; doc_source?: string; is_latest?: number } | undefined
     if (!existing) throw new Error(`kb_documents 不存在：${docId}`)
     const deptId =
       input.department_id !== undefined
@@ -274,6 +271,7 @@ export function updateDocumentWithChunks(
         ? resolveDocSource(input.doc_source, input.indexed_file_id)
         : resolveDocSource(existing.doc_source, input.indexed_file_id)
 
+    deleteChunkVecByDoc(db, docId)
     db.prepare(
       `DELETE FROM kb_chunks_fts WHERE rowid IN (SELECT id FROM kb_chunks WHERE doc_id = ?)`,
     ).run(docId)
@@ -301,7 +299,7 @@ export function updateDocumentWithChunks(
       now,
       docId,
     )
-    insertChunkRows(db, docId, input.space_id, chunks, now)
+    insertChunkRows(db, docId, input.space_id, chunks, now, deptId, Number(existing.is_latest ?? 1))
     return docId
   })
   const updatedDocId = tx()
@@ -371,6 +369,9 @@ export function updateDocumentMetaOnly(
         ins.run(Number(row.rid), Number(row.chunk_id), newSpaceId, row.segmented_text ?? '')
       }
     }
+    if (spaceChanged || deptChanged) {
+      updateChunkVecMetaByDoc(db, docId, newSpaceId, newDeptId)
+    }
   })
   tx()
   // 空间或部门归属变动会改变检索隔离，此时失效向量缓存
@@ -379,6 +380,7 @@ export function updateDocumentMetaOnly(
 
 export function deleteDocument(db: Db, docId: number): void {
   const tx = db.transaction(() => {
+    deleteChunkVecByDoc(db, docId)
     db.prepare(
       `DELETE FROM kb_chunks_fts WHERE rowid IN (SELECT id FROM kb_chunks WHERE doc_id = ?)`,
     ).run(docId)
@@ -398,6 +400,9 @@ export interface ListDocumentsOptions {
   search?: string
   /** 是否包含历史版本（默认仅 is_latest = 1） */
   includeHistorical?: boolean
+  /** 分页上限（默认 200，上限 1000） */
+  limit?: number
+  offset?: number
 }
 
 function normalizeSpaceIds(ids: number[] | undefined): number[] {
@@ -464,25 +469,33 @@ export function listDocuments(db: Db, opts: ListDocumentsOptions = {}): KbDocume
   }
 
   const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : ''
+  const rawLimit = Number(opts.limit)
+  const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(1000, Math.floor(rawLimit)) : 200
+  const rawOffset = Number(opts.offset)
+  const offset = Number.isFinite(rawOffset) && rawOffset > 0 ? Math.floor(rawOffset) : 0
   const sql = `SELECT id, space_id, indexed_file_id, department_id, doc_source, title, category, source_path, file_mtime_date,
                       content_hash, chunk_count, enabled, created_by, updated_at,
                       version_group_id, version_label, is_latest
                FROM kb_documents ${whereSql}
-               ORDER BY updated_at DESC, id DESC`
-  return db.prepare(sql).all(...params) as KbDocumentMeta[]
+               ORDER BY updated_at DESC, id DESC
+               LIMIT ? OFFSET ?`
+  return db.prepare(sql).all(...params, limit, offset) as KbDocumentMeta[]
 }
 
 export function getDocument(
   db: Db,
   docId: number,
+  opts?: { includeEmbedding?: boolean },
 ): { doc: KbDocumentRow; chunks: KbChunkRow[] } | null {
-  const doc = db.prepare(`SELECT * FROM kb_documents WHERE id = ?`).get(docId) as
+  const doc = cachedStatement(db, `SELECT * FROM kb_documents WHERE id = ?`).get(docId) as
     | KbDocumentRow
     | undefined
   if (!doc) return null
-  const chunks = db
-    .prepare(`SELECT * FROM kb_chunks WHERE doc_id = ? ORDER BY chunk_index ASC, id ASC`)
-    .all(docId) as KbChunkRow[]
+  const cols = opts?.includeEmbedding ? '*' : CHUNK_META_COLUMNS
+  const chunks = cachedStatement(
+    db,
+    `SELECT ${cols} FROM kb_chunks WHERE doc_id = ? ORDER BY chunk_index ASC, id ASC`,
+  ).all(docId) as KbChunkRow[]
   return { doc, chunks }
 }
 
@@ -588,9 +601,9 @@ export function updateSingleChunk(
     if (!existing) return null
 
     const doc = db
-      .prepare(`SELECT title, source_path, file_mtime_date FROM kb_documents WHERE id = ?`)
+      .prepare(`SELECT title, source_path, file_mtime_date, department_id, is_latest FROM kb_documents WHERE id = ?`)
       .get(Number(existing.doc_id)) as
-      | { title: string; source_path: string; file_mtime_date: string }
+      | { title: string; source_path: string; file_mtime_date: string; department_id?: number | null; is_latest?: number }
       | undefined
 
     const content = String(input.content ?? '')
@@ -611,6 +624,18 @@ export function updateSingleChunk(
            embedding = ?, embed_dim = ?, updated_at = ?
          WHERE id = ?`,
       ).run(content, headingPath, pageHint, contextText, segmented, blob, dim, now, id)
+      if (blob && dim > 0) {
+        upsertChunkVec(db, {
+          chunkId: id,
+          spaceId: Number(existing.space_id),
+          deptId: doc?.department_id ?? null,
+          isLatest: Number(doc?.is_latest ?? 1),
+          blob,
+          dim,
+        })
+      } else {
+        deleteChunkVecById(db, id)
+      }
     } else {
       db.prepare(
         `UPDATE kb_chunks SET
@@ -652,26 +677,27 @@ export function searchFts(
 
   const latestSql = includeHistorical ? '' : ' AND d.is_latest = 1'
   let deptSql = ''
-  const deptParams: number[] = []
+  const params: Array<string | number> = [matchQuery, idListJson(spaceIds)]
   if (Array.isArray(allowedDeptIds)) {
     const dIds = normalizeSpaceIds(allowedDeptIds)
     if (dIds.length === 0) {
       deptSql = ' AND d.department_id IS NULL'
     } else {
-      deptSql = ` AND (d.department_id IS NULL OR d.department_id IN (${dIds.map(() => '?').join(', ')}))`
-      deptParams.push(...dIds)
+      deptSql = ` AND (d.department_id IS NULL OR d.department_id IN (SELECT value FROM json_each(?)))`
+      params.push(idListJson(dIds))
     }
   }
+  params.push(lim)
   const sql = `SELECT c.id AS chunk_id, (-bm25(kb_chunks_fts)) AS score
                FROM kb_chunks_fts
                JOIN kb_chunks c ON c.id = kb_chunks_fts.rowid
                JOIN kb_documents d ON d.id = c.doc_id
                WHERE kb_chunks_fts MATCH ?
-                 AND c.space_id IN (${spaceIds.map(() => '?').join(', ')})${latestSql}${deptSql}
+                 AND c.space_id IN (SELECT value FROM json_each(?))${latestSql}${deptSql}
                ORDER BY bm25(kb_chunks_fts) ASC, c.id ASC
                LIMIT ?`
   try {
-    const rows = cachedStatement(db, sql).all(matchQuery, ...spaceIds, ...deptParams, lim) as FtsHit[]
+    const rows = cachedStatement(db, sql).all(...params) as FtsHit[]
     return rows.map((r) => ({ chunk_id: Number(r.chunk_id), score: Number(r.score) }))
   } catch {
     return []

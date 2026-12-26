@@ -9,8 +9,10 @@ import type Database from 'better-sqlite3'
 import { toMarkdown, toMarkdownBytes, formatFromExtension } from '@firecrawl/anydoc'
 import { classifyPdf, extractPagesMarkdown, processPdf } from '@firecrawl/pdf-inspector'
 import { sha256Buffer, sha256File } from '../perf/stream-blob.js'
+import { LruCache } from '../perf/lru-cache.js'
 import { runExternalCli } from '../perf/worker-bridge.js'
 import { chunkMarkdown } from '../kb/chunker.js'
+import { segmentText } from '../kb/tokenizer.js'
 import { float32ToBase64, toFloat32Normalized } from '../kb/vector.js'
 
 const execFileAsync = promisify(execFile)
@@ -41,6 +43,10 @@ export interface ParseOptions {
   renderPdfPage?: (filePath: string | null, pageNo: number) => Promise<Buffer | null>
   maxOcrPagesPerFile?: number
   dailyOcrBudget?: number
+  /** 超出单文件 OCR 页数上限时是否自动临时放宽上限并给出提示（默认 false 保持显式上限兼容；后台队列默认 true） */
+  autoRaiseOcrLimit?: boolean
+  /** 自动临时放宽时的安全页数封顶（默认 200 页） */
+  autoRaiseOcrCeiling?: number
   today?: string
   nowMs?: number
   maxFileBytes?: number
@@ -56,6 +62,8 @@ export interface ParseResult {
   status: 'indexed' | 'ocr_capped' | 'error'
   chunks: CachedChunk[]
   errorMsg?: string
+  /** 非致命提示（如超上限已临时放宽页数自动识别） */
+  notice?: string
 }
 
 // ==================== 常量 ====================
@@ -74,10 +82,17 @@ const MAX_PARSE_FILE_BYTES_DEFAULT = 20 * 1024 * 1024
 const DEFAULT_MAX_OCR_PAGES_PER_FILE = 20
 const DEFAULT_DAILY_OCR_BUDGET = 2000
 
-const VISION_PDF_PAGE_PROMPT =
-  '请识别这一页图片中的全部文字，按原有阅读顺序输出为 Markdown（保留标题层级，表格输出为 Markdown 表格），不要添加任何解释或额外说明。'
-const VISION_IMAGE_PROMPT =
-  '请识别图片中的全部文字与结构化信息并输出为 Markdown；若包含合同、发票、付款、报价等业务信息，请完整保留关键字段、金额与日期。不要添加多余解释。'
+const DEFAULT_AUTO_RAISE_OCR_CEILING = 200
+
+const VISION_PDF_PAGE_PROMPT = [
+  '请识别这一页图片中的全部文字，按原有阅读顺序输出为 Markdown（保留标题层级，表格输出为 Markdown 表格），不要添加任何解释或额外说明。',
+  '若页面包含合同信息，请务必完整保留：甲方/乙方名称、合同金额（大小写）、付款节点与比例、交付日期/工期、签订日期、重点条款（违约/验收/质保/变更/开票）。',
+  '若本页出现手写签字或红色/黑色公章、合同专用章、骑缝章等，请在页末单独一行注明 `[签章识别] ...`（仅按实际画面如实描述，看不清请写不明确）。',
+].join('\n')
+const VISION_IMAGE_PROMPT = [
+  '请识别图片中的全部文字与结构化信息并输出为 Markdown；若包含合同、发票、付款、报价等业务信息，请完整保留关键字段、金额与日期。',
+  '合同类图片请务必重点保留：甲方/乙方、合同金额、付款节点、重点条款、交付日期、签订日期，并在末尾单独一行注明 `[签章识别] ...`（如实描述是否见签字或盖章）。不要添加多余解释。',
+].join('\n')
 
 // ==================== 小工具 ====================
 
@@ -189,19 +204,37 @@ interface ParseCacheRow {
   updated_at: number
 }
 
+const PARSE_CACHE_MAX_ROWS = 5000
+let parseCacheWritesSincePrune = 0
+
+// 拆列读取：先验元数据（embed_model + chunks_json 非空），命中后再取正文与切片，避免无效大列搬运
 function readCacheRow(db: Database.Database, contentHash: string, opts: ParseOptions): ParseCacheRow | null {
-  const row = db.prepare(`SELECT * FROM parse_cache WHERE content_hash = ?`).get(contentHash) as
-    | ParseCacheRow
+  const meta = db
+    .prepare(
+      `SELECT content_hash, ocr_pages, embed_model, updated_at,
+              (chunks_json IS NOT NULL AND chunks_json != '' AND chunks_json != '[]') AS has_chunks
+       FROM parse_cache WHERE content_hash = ?`,
+    )
+    .get(contentHash) as
+    | { content_hash: string; ocr_pages: number; embed_model: string; updated_at: number; has_chunks: number }
     | undefined
-  if (!row) return null
-  if (typeof row.parsed_md !== 'string') return null
+  if (!meta) return null
   if (opts.embed) {
-    // 调用方需要向量：缓存必须为同一 embedding 模型且已有切片
-    if (opts.embedModel && row.embed_model !== opts.embedModel) return null
-    const chunks = parseCachedChunks(row.chunks_json)
-    if (chunks.length === 0) return null
+    if (opts.embedModel && meta.embed_model !== opts.embedModel) return null
+    if (!meta.has_chunks) return null
   }
-  return row
+  const row = db
+    .prepare(`SELECT parsed_md, chunks_json FROM parse_cache WHERE content_hash = ?`)
+    .get(contentHash) as { parsed_md: string; chunks_json: string } | undefined
+  if (!row || typeof row.parsed_md !== 'string') return null
+  return {
+    content_hash: meta.content_hash,
+    parsed_md: row.parsed_md,
+    ocr_pages: meta.ocr_pages,
+    chunks_json: row.chunks_json,
+    embed_model: meta.embed_model,
+    updated_at: meta.updated_at,
+  }
 }
 
 function parseCachedChunks(chunksJson: string): CachedChunk[] {
@@ -216,13 +249,16 @@ function parseCachedChunks(chunksJson: string): CachedChunk[] {
   for (let i = 0; i < parsed.length; i++) {
     const raw = parsed[i] as Partial<CachedChunk> | null
     if (!raw || typeof raw !== 'object') continue
+    const content = String(raw.content ?? '')
+    const contextText = String(raw.context_text ?? content)
+    const segRaw = typeof raw.segmented_text === 'string' && raw.segmented_text ? raw.segmented_text : segmentText(contextText)
     out.push({
       chunk_index: Number.isFinite(Number(raw.chunk_index)) ? Number(raw.chunk_index) : i,
       heading_path: String(raw.heading_path ?? ''),
       page_hint: String(raw.page_hint ?? ''),
-      content: String(raw.content ?? ''),
-      context_text: String(raw.context_text ?? ''),
-      segmented_text: String(raw.segmented_text ?? ''),
+      content,
+      context_text: contextText,
+      segmented_text: segRaw,
       embedding: typeof raw.embedding === 'string' && raw.embedding.length > 0 ? raw.embedding : null,
       embed_dim: Number(raw.embed_dim) || 0,
     })
@@ -230,10 +266,29 @@ function parseCachedChunks(chunksJson: string): CachedChunk[] {
   return out
 }
 
-// PM-4：parse_cache 仅落盘文本切片，不重复存储 Base64 向量（向量 BLOB 只在 kb_chunks）；
-// 同进程内保留一个小的切片记忆缓存，避免缓存命中时重复计算 embedding；旧缓存中的 embedding 仍可读取。
+// PM-4 / P0-5：parse_cache 仅落盘文本切片；同进程内仅缓存轻量向量摘要（不含文本字段），硬限 4MB / 32 条 / 15 分钟 TTL
+interface ChunkEmbedMemoItem {
+  embedding: string | null
+  embed_dim: number
+}
 const CHUNK_MEMO_LIMIT = 32
-const chunkMemo = new Map<string, CachedChunk[]>()
+const CHUNK_MEMO_MAX_BYTES = 4 * 1024 * 1024
+const CHUNK_MEMO_TTL_MS = 15 * 60 * 1000
+const chunkMemo = new LruCache<string, ChunkEmbedMemoItem[]>(
+  CHUNK_MEMO_LIMIT,
+  CHUNK_MEMO_TTL_MS,
+  Date.now,
+  {
+    maxBytes: CHUNK_MEMO_MAX_BYTES,
+    sizeOf: (items, key) => {
+      let bytes = key.length * 2 + 64
+      for (let i = 0; i < items.length; i++) {
+        bytes += (items[i].embedding?.length ?? 0) + 16
+      }
+      return bytes
+    },
+  },
+)
 
 function chunkMemoKey(contentHash: string, embedModel: string): string {
   return `${contentHash}\u0000${embedModel ?? ''}`
@@ -241,15 +296,16 @@ function chunkMemoKey(contentHash: string, embedModel: string): string {
 
 function rememberChunks(contentHash: string, embedModel: string, chunks: CachedChunk[]): void {
   if (!contentHash) return
+  const hasEmbed = chunks.some((c) => typeof c.embedding === 'string' && c.embedding.length > 0)
+  if (!hasEmbed) return
   const key = chunkMemoKey(contentHash, embedModel)
   chunkMemo.set(
     key,
-    chunks.map((c) => ({ ...c, embedding: typeof c.embedding === 'string' && c.embedding ? c.embedding : null })),
+    chunks.map((c) => ({
+      embedding: typeof c.embedding === 'string' && c.embedding ? c.embedding : null,
+      embed_dim: Number(c.embed_dim) || 0,
+    })),
   )
-  if (chunkMemo.size > CHUNK_MEMO_LIMIT) {
-    const oldest = chunkMemo.keys().next().value
-    if (oldest !== undefined) chunkMemo.delete(oldest)
-  }
 }
 
 function hydrateCachedChunks(
@@ -276,13 +332,34 @@ function writeParseCache(
   embedModel: string,
   nowMs: number,
 ): void {
-  // 持久化副本剥离 embedding（置 null），大向量不再随 parse_cache 重复膨胀
-  const persistedChunks = chunks.map((c) => ({ ...c, embedding: null }))
+  // 持久化副本剥离 embedding 与可重建的 segmented_text，降低 parse_cache 体积
+  const persistedChunks = chunks.map((c) => ({
+    chunk_index: c.chunk_index,
+    heading_path: c.heading_path,
+    page_hint: c.page_hint,
+    content: c.content,
+    context_text: c.context_text,
+    embedding: null,
+    embed_dim: c.embed_dim,
+  }))
   rememberChunks(contentHash, embedModel, chunks)
   db.prepare(
     `INSERT OR REPLACE INTO parse_cache (content_hash, parsed_md, ocr_pages, chunks_json, embed_model, updated_at)
      VALUES (?, ?, ?, ?, ?, ?)`,
   ).run(contentHash, markdown, ocrPages, JSON.stringify(persistedChunks), embedModel, nowMs)
+  parseCacheWritesSincePrune += 1
+  if (parseCacheWritesSincePrune >= 50) {
+    parseCacheWritesSincePrune = 0
+    try {
+      db.prepare(
+        `DELETE FROM parse_cache WHERE content_hash NOT IN (
+           SELECT content_hash FROM parse_cache ORDER BY updated_at DESC LIMIT ?
+         )`,
+      ).run(PARSE_CACHE_MAX_ROWS)
+    } catch {
+      /* ignore */
+    }
+  }
 }
 
 // ==================== OCR 预算设置 ====================
@@ -401,6 +478,7 @@ interface ParsedContent {
   pagesNeedingOcr: number[]
   status: 'indexed' | 'ocr_capped'
   errorMsg?: string
+  notice?: string
 }
 
 interface UsageCounter {
@@ -668,15 +746,37 @@ async function parsePdfSource(
     ocrSettings = settings
     today = settings.today
     usedToday = settings.usedToday
+    const ceilingRaw = Number(opts.autoRaiseOcrCeiling)
+    const ceiling =
+      Number.isFinite(ceilingRaw) && ceilingRaw > 0
+        ? Math.floor(ceilingRaw)
+        : DEFAULT_AUTO_RAISE_OCR_CEILING
+    let effectiveMaxPerFile = settings.maxPerFile
+    let autoRaiseNotice: string | undefined
+    if (
+      opts.autoRaiseOcrLimit === true &&
+      Number.isFinite(settings.maxPerFile) &&
+      settings.maxPerFile > 0 &&
+      pagesNeedingOcr.length > settings.maxPerFile
+    ) {
+      effectiveMaxPerFile = Math.min(ceiling, pagesNeedingOcr.length)
+      if (effectiveMaxPerFile > settings.maxPerFile) {
+        autoRaiseNotice =
+          pagesNeedingOcr.length > ceiling
+            ? `提示：需识字 ${pagesNeedingOcr.length} 页，超过默认上限 ${settings.maxPerFile} 页；已临时放宽至安全封顶 ${effectiveMaxPerFile} 页自动识别`
+            : `提示：需识字 ${pagesNeedingOcr.length} 页，超过默认上限 ${settings.maxPerFile} 页；已临时放宽至 ${effectiveMaxPerFile} 页自动识别`
+        console.warn(`[OCR] ${opts.relPath ?? 'PDF'}：${autoRaiseNotice}`)
+      }
+    }
     const remainingBudget = Math.max(0, settings.dailyBudget - usedToday)
-    const cap = Math.max(0, Math.min(settings.maxPerFile, remainingBudget, pagesNeedingOcr.length))
+    const cap = Math.max(0, Math.min(effectiveMaxPerFile, remainingBudget, pagesNeedingOcr.length))
     const targets = pagesNeedingOcr.slice(0, cap)
     const usingCustomRender = typeof opts.renderPdfPage === 'function'
     const sourceFilePath = source.kind === 'file' ? source.filePath : null
 
     if (remainingBudget <= 0) {
       failureReason = '超出每日总识字页数预算'
-    } else if (settings.maxPerFile <= 0) {
+    } else if (effectiveMaxPerFile <= 0) {
       failureReason = '超出单文件识字页数上限'
     }
 
@@ -706,7 +806,7 @@ async function parsePdfSource(
             if (!failureReason) failureReason = '超出每日总识字页数预算'
             break
           }
-          if (used >= settings.maxPerFile) {
+          if (used >= effectiveMaxPerFile) {
             if (!failureReason) failureReason = '超出单文件识字页数上限'
             break
           }
@@ -749,6 +849,34 @@ async function parsePdfSource(
     } finally {
       if (tmpPdf) safeUnlink(tmpPdf)
     }
+
+    if (ocrTexts.size > 0) {
+      markdown = assemblePdfMarkdownWithOcr(pageMarkdowns, markdown, ocrTexts)
+    }
+    usage.ocrPagesUsed = used
+    const allDone = pagesNeedingOcr.every((p) => ocrTexts.has(p))
+    const status: ParsedContent['status'] = allDone ? 'indexed' : 'ocr_capped'
+    let errorMsg: string | undefined
+    if (!allDone) {
+      if (!failureReason && !customRenderEmpty) {
+        if (used >= effectiveMaxPerFile) {
+          failureReason = '超出单文件识字页数上限'
+        } else if (settings.dailyBudget - usedToday <= 0) {
+          failureReason = '超出每日总识字页数预算'
+        } else {
+          failureReason = 'PDF 页面渲染为图片失败（请检查 pdftoppm）'
+        }
+      }
+      if (failureReason) errorMsg = autoRaiseNotice ? `${autoRaiseNotice}；${failureReason}` : failureReason
+    }
+    return {
+      markdown,
+      ocrPagesUsed: used,
+      pagesNeedingOcr,
+      status,
+      ...(errorMsg ? { errorMsg } : {}),
+      ...(autoRaiseNotice ? { notice: autoRaiseNotice } : {}),
+    }
   }
 
   if (ocrTexts.size > 0) {
@@ -760,10 +888,11 @@ async function parsePdfSource(
   let errorMsg: string | undefined
   if (!allDone) {
     if (!failureReason && !customRenderEmpty) {
-      if (ocrSettings) {
-        if (used >= ocrSettings.maxPerFile) {
+      const settingsSnap = ocrSettings as OcrSettings | null
+      if (settingsSnap) {
+        if (used >= settingsSnap.maxPerFile) {
           failureReason = '超出单文件识字页数上限'
-        } else if (ocrSettings.dailyBudget - usedToday <= 0) {
+        } else if (settingsSnap.dailyBudget - usedToday <= 0) {
           failureReason = '超出每日总识字页数预算'
         } else {
           failureReason = 'PDF 页面渲染为图片失败（请检查 pdftoppm）'
@@ -908,6 +1037,7 @@ async function parseWithHash(
       status: parsed.status,
       chunks,
       ...(parsed.errorMsg ? { errorMsg: parsed.errorMsg } : {}),
+      ...(parsed.notice ? { notice: parsed.notice } : {}),
     }
   } catch (err: any) {
     return {

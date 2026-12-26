@@ -7,9 +7,9 @@ import { join } from 'node:path'
 import { promisify } from 'node:util'
 
 const execFileAsync = promisify(execFile)
-const MAX_PDF_PAGE_CACHE = 40
-const MAX_PDF_CACHE_BYTES = 16 * 1024 * 1024
-const MAX_SINGLE_PNG_CACHE_BYTES = 2 * 1024 * 1024
+const MAX_PDF_PAGE_CACHE = 12
+const MAX_PDF_CACHE_BYTES = 4 * 1024 * 1024
+const MAX_SINGLE_PNG_CACHE_BYTES = 1 * 1024 * 1024
 const pageCache = new Map<string, Buffer>()
 let pageCacheBytes = 0
 

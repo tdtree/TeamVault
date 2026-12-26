@@ -13,13 +13,22 @@ interface AliasLiteRow {
   created_at: number
 }
 
-function loadAliasRows(db: Db): AliasLiteRow[] {
+export function loadEntityAliases(db: Db, limit = 5000): AliasLiteRow[] {
+  const safeLimit = Math.max(1, Math.min(5000, Math.floor(Number(limit) || 5000)))
   return db
-    .prepare(`SELECT id, canonical_name, alias_name, entity_type, created_by, created_at FROM entity_aliases`)
-    .all() as AliasLiteRow[]
+    .prepare(
+      `SELECT id, canonical_name, alias_name, entity_type, created_by, created_at
+       FROM entity_aliases ORDER BY LENGTH(alias_name) DESC, id ASC LIMIT ?`,
+    )
+    .all(safeLimit) as AliasLiteRow[]
 }
 
-function resolveWithRows(rows: AliasLiteRow[], name: string | null | undefined): string {
+const loadAliasRows = loadEntityAliases
+
+export function resolveCanonicalNameWithAliases(
+  rows: ReadonlyArray<{ canonical_name: string; alias_name: string }>,
+  name: string | null | undefined,
+): string {
   const raw = (name ?? '').trim()
   if (!raw) return ''
   const key = normalizeName(raw)
@@ -33,9 +42,11 @@ function resolveWithRows(rows: AliasLiteRow[], name: string | null | undefined):
   return raw
 }
 
+const resolveWithRows = resolveCanonicalNameWithAliases
+
 // 将名称还原为标准客户名：先匹配别名，再匹配标准名本身，否则返回 trim 后的原名
 export function resolveCanonicalName(db: Db, name: string | null | undefined): string {
-  return resolveWithRows(loadAliasRows(db), name)
+  return resolveCanonicalNameWithAliases(loadEntityAliases(db), name)
 }
 
 // 学习/更新别名；已存在则忽略或更新指向，不重复插入

@@ -27,7 +27,7 @@ import type {
   QuoteRow,
 } from '../ledger/types.js'
 import { hybridSearchAsync } from '../kb/hybrid-search.js'
-import { base64ToFloat32, dotProduct, toFloat32Normalized } from '../kb/vector.js'
+import { blobToFloat32, dotProduct, toFloat32Normalized } from '../kb/vector.js'
 import {
   canAccessDepartment,
   canEditDepartmentMemory,
@@ -96,6 +96,10 @@ export interface ChatSendInput {
   pendingDraftTtlMs?: number
   /** 是否注入部门记忆（默认 true） */
   useDeptMemory?: boolean
+  /** 客户端断连时取消上游请求 */
+  signal?: AbortSignal
+  /** 是否在结果中累积 events[]；SSE 路由传 false 省内存 */
+  retainEvents?: boolean
   onEvent?: (ev: ChatEvent) => void
 }
 
@@ -1590,6 +1594,8 @@ function bestKbSimilarity(db: Db, hits: any[], queryVector?: number[]): number |
   let best: number | null = null
   const qVec =
     Array.isArray(queryVector) && queryVector.length > 0 ? toFloat32Normalized(queryVector) : null
+  const needChunkIds: number[] = []
+  const seenIds = new Set<number>()
   for (const hit of Array.isArray(hits) ? hits : []) {
     const score = Number(hit?.score)
     if (Number.isFinite(score) && score >= RERANK_SIMILARITY_MIN) {
@@ -1598,20 +1604,30 @@ function bestKbSimilarity(db: Db, hits: any[], queryVector?: number[]): number |
     }
     if (!qVec) continue
     const chunkId = Number(hit?.chunk_id)
-    if (!Number.isInteger(chunkId) || chunkId <= 0) continue
-    let row: { embedding?: Buffer | null } | undefined
+    if (!Number.isInteger(chunkId) || chunkId <= 0 || seenIds.has(chunkId)) continue
+    seenIds.add(chunkId)
+    needChunkIds.push(chunkId)
+  }
+  if (qVec && needChunkIds.length > 0) {
     try {
-      row = db.prepare(`SELECT embedding FROM kb_chunks WHERE id = ?`).get(chunkId) as
-        | { embedding?: Buffer | null }
-        | undefined
+      // 批量读取 BLOB 并直接解码为 Float32Array，避免 N+1 查询与 base64 中转
+      const rows = db
+        .prepare(
+          `SELECT id, embedding, embed_dim FROM kb_chunks
+           WHERE id IN (${needChunkIds.map(() => '?').join(', ')})
+             AND embedding IS NOT NULL`,
+        )
+        .all(...needChunkIds) as Array<{ id: number; embedding?: Uint8Array | null; embed_dim?: number }>
+      for (const row of rows) {
+        if (!row.embedding) continue
+        const chunkVec = blobToFloat32(row.embedding, Number(row.embed_dim))
+        if (chunkVec.length !== qVec.length) continue
+        const sim = dotProduct(qVec, toFloat32Normalized(chunkVec))
+        if (Number.isFinite(sim)) best = best === null ? sim : Math.max(best, sim)
+      }
     } catch {
-      row = undefined
+      /* 查询失败时沿用已知最优分 */
     }
-    if (!row?.embedding) continue
-    const chunkVec = base64ToFloat32(Buffer.from(row.embedding).toString('base64'))
-    if (chunkVec.length !== qVec.length) continue
-    const sim = dotProduct(qVec, toFloat32Normalized(chunkVec))
-    if (Number.isFinite(sim)) best = best === null ? sim : Math.max(best, sim)
   }
   return best
 }
@@ -1651,10 +1667,11 @@ function isGroundedInStrictMode(
 
 export async function handleChatSend(input: ChatSendInput): Promise<ChatSendResult> {
   const { db, user } = input
+  const retainEvents = input.retainEvents !== false
   const events: ChatEvent[] = []
   const emit = (event: ChatEventType, data: any): void => {
     const ev: ChatEvent = { event, data }
-    events.push(ev)
+    if (retainEvents) events.push(ev)
     try {
       input.onEvent?.(ev)
     } catch {
@@ -1802,7 +1819,7 @@ export async function handleChatSend(input: ChatSendInput): Promise<ChatSendResu
               emit('delta', { text: delta })
             }
           },
-          { temperature: 0.3 },
+          { temperature: 0.3, signal: input.signal },
         )
         const returned = typeof finalText === 'string' ? finalText.trim() : ''
         if (returned) {
@@ -1903,7 +1920,7 @@ export async function handleChatSend(input: ChatSendInput): Promise<ChatSendResu
               emit('delta', { text: delta })
             }
           },
-          { temperature: 0.3 },
+          { temperature: 0.3, signal: input.signal },
         )
         const returned = typeof finalText === 'string' ? finalText.trim() : ''
         if (returned) {
@@ -2422,7 +2439,7 @@ export async function handleChatSend(input: ChatSendInput): Promise<ChatSendResu
             emit('delta', { text: delta })
           }
         },
-        { temperature: 0.2 },
+        { temperature: 0.2, signal: input.signal },
       )
       const returned = typeof finalText === 'string' ? finalText.trim() : ''
       if (returned) {

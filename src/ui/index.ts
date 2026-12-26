@@ -89,7 +89,7 @@ const BODY_HTML = String.raw`<body>
 </aside>
 <div id="tv-help-mask" class="tv-help-mask" hidden></div>`
 
-export function renderAppHtml(): string {
+const STATIC_APP_HTML = (() => {
   const rawJs = [
     coreJs,
     iconsJs,
@@ -137,6 +137,10 @@ export function renderAppHtml(): string {
     '</body>',
     '</html>',
   ].join('\n')
+})()
+
+export function renderAppHtml(): string {
+  return STATIC_APP_HTML
 }
 
 export default renderAppHtml

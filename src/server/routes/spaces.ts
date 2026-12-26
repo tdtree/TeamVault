@@ -52,6 +52,7 @@ import {
   updateSingleChunk,
   type KbChunkRow,
 } from '../../kb/db.js'
+import { updateChunkVecDeptForNasSpace } from '../../kb/vec-index.js'
 import { float32ToBase64, toFloat32Normalized } from '../../kb/vector.js'
 import { KB_TEMPLATES } from '../../kb/templates.js'
 import { getManualPublicSpace, writeAuditLog } from '../../ledger/db.js'
@@ -1012,6 +1013,7 @@ export function registerSpacesRoutes(router: Router, _appCtx: AppContext): void 
              WHERE space_id = ? AND (indexed_file_id IS NOT NULL OR doc_source = 'nas')`,
           )
           .run(nextDeptId, id)
+        updateChunkVecDeptForNasSpace(ctx.db, id, nextDeptId)
         bumpKbVectorEpoch(ctx.db)
       }
       writeAuditLog(
@@ -1053,7 +1055,7 @@ export function registerSpacesRoutes(router: Router, _appCtx: AppContext): void 
     }
   })
 
-  // PM-7 Explorer 视图：单层文件夹树（严格空间权限校验）
+  // PM-7 Explorer 视图：SQL 一级文件夹聚合 + 分页 + 当前页文档批量关联（严格空间权限校验）
   router.add('GET', '/api/spaces/:id/tree', async (ctx) => {
     const user = ctx.requireUser()
     const id = parseId(ctx)
@@ -1065,80 +1067,122 @@ export function registerSpacesRoutes(router: Router, _appCtx: AppContext): void 
     } catch (err: any) {
       throw ctx.fail(400, String(err?.message ?? '路径非法'))
     }
+    const rawLimit = Number(ctx.query.get('limit') ?? '200')
+    const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(1000, Math.floor(rawLimit)) : 200
+    const rawOffset = Number(ctx.query.get('offset') ?? '0')
+    const offset = Number.isFinite(rawOffset) && rawOffset > 0 ? Math.floor(rawOffset) : 0
+
     const prefix = dirPath ? `${dirPath}/` : ''
     const escapedPrefix = prefix.replace(/[\\%_]/g, '\\$&')
-    const rows = (
-      prefix
-        ? ctx.db
-            .prepare(
-              `SELECT * FROM indexed_files WHERE space_id = ? AND rel_path LIKE ? ESCAPE '\\'
-               ORDER BY rel_path ASC`,
-            )
-            .all(id, `${escapedPrefix}%`)
-        : ctx.db
-            .prepare(`SELECT * FROM indexed_files WHERE space_id = ? ORDER BY rel_path ASC`)
-            .all(id)
-    ) as IndexedFileRow[]
+    const startPos = prefix.length + 1
+    const baseWhere = prefix
+      ? `space_id = ? AND rel_path LIKE ? ESCAPE '\\' AND substr(rel_path, ?) != ''`
+      : `space_id = ? AND rel_path != ''`
+    const baseParams: Array<number | string> = prefix ? [id, `${escapedPrefix}%`, startPos] : [id]
 
-    const docs = (
-      prefix
-        ? ctx.db
+    // SQL 侧直接拆分一级子目录名与直属文件，避免把十万行 indexed_files 拉进 JS 内存
+    const dirTotalRow = ctx.db
+      .prepare(
+        `SELECT COUNT(DISTINCT substr(substr(rel_path, ?), 1, instr(substr(rel_path, ?), '/') - 1)) AS c
+           FROM indexed_files
+          WHERE ${baseWhere} AND instr(substr(rel_path, ?), '/') > 0`,
+      )
+      .get(startPos, startPos, ...baseParams, startPos) as { c?: number } | undefined
+    const fileTotalRow = ctx.db
+      .prepare(
+        `SELECT COUNT(*) AS c FROM indexed_files
+          WHERE ${baseWhere} AND instr(substr(rel_path, ?), '/') = 0`,
+      )
+      .get(...baseParams, startPos) as { c?: number } | undefined
+    const dirTotal = Number(dirTotalRow?.c ?? 0)
+    const fileTotal = Number(fileTotalRow?.c ?? 0)
+    const total = dirTotal + fileTotal
+
+    const dirRows =
+      offset < dirTotal
+        ? (ctx.db
             .prepare(
-              `SELECT id, indexed_file_id, source_path, title, category,
-                      version_group_id, version_label, is_latest
-                 FROM kb_documents
-                WHERE space_id = ? AND source_path LIKE ? ESCAPE '\\'
-                ORDER BY is_latest DESC, id DESC`,
+              `SELECT DISTINCT substr(substr(rel_path, ?), 1, instr(substr(rel_path, ?), '/') - 1) AS dir_name
+                 FROM indexed_files
+                WHERE ${baseWhere} AND instr(substr(rel_path, ?), '/') > 0
+                ORDER BY dir_name ASC
+                LIMIT ? OFFSET ?`,
             )
-            .all(id, `${escapedPrefix}%`)
-        : ctx.db
+            .all(startPos, startPos, ...baseParams, startPos, limit, offset) as Array<{ dir_name: string }>)
+        : []
+
+    const dirs = dirRows
+      .filter((r) => Boolean(r.dir_name))
+      .map((r) => {
+        const dirName = String(r.dir_name)
+        const childPath = dirPath ? `${dirPath}/${dirName}` : dirName
+        return {
+          name: dirName,
+          relPath: childPath,
+          path: childPath,
+          type: 'dir',
+          kind: 'dir',
+          hasChildren: true,
+        }
+      })
+
+    const fileBudget = Math.max(0, limit - dirs.length)
+    const fileOffset = Math.max(0, offset - dirTotal)
+    const rows =
+      fileBudget > 0
+        ? (ctx.db
             .prepare(
-              `SELECT id, indexed_file_id, source_path, title, category,
-                      version_group_id, version_label, is_latest
-                 FROM kb_documents WHERE space_id = ?
-                ORDER BY is_latest DESC, id DESC`,
+              `SELECT id, rel_path, file_ext, file_size, mtime_ms, status, error_msg, content_hash
+                 FROM indexed_files
+                WHERE ${baseWhere} AND instr(substr(rel_path, ?), '/') = 0
+                ORDER BY rel_path ASC
+                LIMIT ? OFFSET ?`,
             )
-            .all(id)
-    ) as Array<any>
+            .all(...baseParams, startPos, fileBudget, fileOffset) as IndexedFileRow[])
+        : []
+
+    // 仅批量查询当前页直属文件对应的 kb_documents，绝不拉取整空间文档表
     const docByIndexedId = new Map<number, any>()
     const docByPath = new Map<string, any>()
-    for (const doc of docs) {
-      if (doc.indexed_file_id !== null && doc.indexed_file_id !== undefined) {
-        const key = Number(doc.indexed_file_id)
-        if (!docByIndexedId.has(key)) docByIndexedId.set(key, doc)
+    if (rows.length > 0) {
+      const fIds = rows.map((r) => Number(r.id)).filter((n) => Number.isInteger(n) && n > 0)
+      const relPaths = rows.map((r) => String(r.rel_path ?? '')).filter(Boolean)
+      const conds: string[] = []
+      const docParams: Array<number | string> = [id]
+      if (fIds.length > 0) {
+        conds.push(`indexed_file_id IN (${fIds.map(() => '?').join(', ')})`)
+        docParams.push(...fIds)
       }
-      const sp = String(doc.source_path ?? '')
-      if (sp && !docByPath.has(sp)) docByPath.set(sp, doc)
+      if (relPaths.length > 0) {
+        conds.push(`source_path IN (${relPaths.map(() => '?').join(', ')})`)
+        docParams.push(...relPaths)
+      }
+      if (conds.length > 0) {
+        const docs = ctx.db
+          .prepare(
+            `SELECT id, indexed_file_id, source_path, title, category,
+                    version_group_id, version_label, is_latest
+               FROM kb_documents
+              WHERE space_id = ? AND (${conds.join(' OR ')})
+              ORDER BY is_latest DESC, id DESC`,
+          )
+          .all(...docParams) as Array<any>
+        for (const doc of docs) {
+          if (doc.indexed_file_id !== null && doc.indexed_file_id !== undefined) {
+            const key = Number(doc.indexed_file_id)
+            if (!docByIndexedId.has(key)) docByIndexedId.set(key, doc)
+          }
+          const sp = String(doc.source_path ?? '')
+          if (sp && !docByPath.has(sp)) docByPath.set(sp, doc)
+        }
+      }
     }
 
-    const dirMap = new Map<string, any>()
-    const files: any[] = []
-    for (const row of rows) {
+    const files = rows.map((row) => {
       const rel = String(row.rel_path ?? '')
-      if (prefix && !rel.startsWith(prefix)) continue
-      const rest = rel.slice(prefix.length)
-      if (!rest) continue
-      const slash = rest.indexOf('/')
-      if (slash >= 0) {
-        const dirName = rest.slice(0, slash)
-        if (!dirName) continue
-        const childPath = dirPath ? `${dirPath}/${dirName}` : dirName
-        if (!dirMap.has(childPath)) {
-          dirMap.set(childPath, {
-            name: dirName,
-            relPath: childPath,
-            path: childPath,
-            type: 'dir',
-            kind: 'dir',
-            hasChildren: true,
-          })
-        }
-        continue
-      }
-      const doc =
-        (row.id ? docByIndexedId.get(Number(row.id)) : undefined) ?? docByPath.get(rel)
+      const doc = (row.id ? docByIndexedId.get(Number(row.id)) : undefined) ?? docByPath.get(rel)
       const name = rel.split('/').pop() ?? rel
-      files.push({
+      return {
         name,
         relPath: rel,
         path: rel,
@@ -1161,11 +1205,19 @@ export function registerSpacesRoutes(router: Router, _appCtx: AppContext): void 
         version_label: doc?.version_label ?? '',
         is_latest: doc?.is_latest !== undefined ? Number(doc.is_latest) === 1 : true,
         source_ref: `nas:${id}:${rel}`,
-      })
-    }
-    const dirs = [...dirMap.values()].sort((a, b) => String(a.name).localeCompare(String(b.name)))
-    files.sort((a, b) => String(a.name).localeCompare(String(b.name)))
-    ctx.ok({ spaceId: id, path: dirPath, dirs, files, items: [...dirs, ...files] })
+      }
+    })
+    ctx.ok({
+      spaceId: id,
+      path: dirPath,
+      dirs,
+      files,
+      items: [...dirs, ...files],
+      total,
+      hasMore: offset + dirs.length + files.length < total,
+      limit,
+      offset,
+    })
   })
 
   router.add('GET', '/api/spaces/:id/files', async (ctx) => {

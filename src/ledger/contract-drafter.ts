@@ -6,7 +6,7 @@ import { readDepartmentMemory } from '../departments/service.js'
 import type { Db } from './db.js'
 import { createDraft, type CreateDraftResult } from './drafts.js'
 import { fillDocxTemplate, scanDocxVariables } from './docx-template.js'
-import { resolveCanonicalName } from './matcher.js'
+import { loadEntityAliases, resolveCanonicalName } from './matcher.js'
 import { readZipEntries } from '../perf/zip-util.js'
 import type { DocTemplateRow } from './types.js'
 
@@ -439,9 +439,7 @@ export async function draftContractFromPrompt(
     }
   }
 
-  const aliasRows = db
-    .prepare(`SELECT alias_name, canonical_name FROM entity_aliases ORDER BY LENGTH(alias_name) DESC`)
-    .all() as Array<{ alias_name: string; canonical_name: string }>
+  const aliasRows = loadEntityAliases(db)
   let matchedCanonical = ''
   for (const alias of aliasRows) {
     if (alias.alias_name && prompt.includes(alias.alias_name)) {

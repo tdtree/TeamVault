@@ -34,11 +34,17 @@ export const DEFAULT_QUOTE_DATE_ASSUMPTION = '报价日期未注明，已默认�
 
 export const FIELD_LABELS: Record<string, string> = {
   contract_no: '合同编号',
-  customer_name: '客户名称',
+  customer_name: '甲方 / 客户名称',
   project_name: '项目名称',
-  signing_entity: '签约主体',
-  total_amount: '合同总额',
-  sign_date: '签约日期',
+  signing_entity: '乙方 / 签约主体',
+  total_amount: '合同金额',
+  sign_date: '签订日期',
+  delivery_date: '交付日期',
+  has_seal: '签章状态',
+  key_clauses: '重点条款',
+  milestones: '付款节点',
+  party_a: '甲方',
+  party_b: '乙方',
   invoice_no: '发票号',
   issuer_entity: '开票主体',
   buyer_name: '购买方名称',
@@ -225,11 +231,14 @@ interface FieldSpec {
 const SCHEMA_BY_TYPE: Record<string, FieldSpec[]> = {
   contract: [
     { key: 'contract_no', label: '合同编号', kind: 'text', required: false, aliases: ['contractNo', 'contract_number'] },
-    { key: 'signing_entity', label: '签约主体', kind: 'text', required: false, aliases: ['signingEntity'] },
-    { key: 'customer_name', label: '客户名称', kind: 'text', required: true, aliases: ['customerName', 'customer'] },
+    { key: 'signing_entity', label: '乙方/签约主体', kind: 'text', required: false, aliases: ['signingEntity', 'party_b', 'partyB', '乙方'] },
+    { key: 'customer_name', label: '甲方/客户名称', kind: 'text', required: true, aliases: ['customerName', 'customer', 'party_a', 'partyA', '甲方'] },
     { key: 'project_name', label: '项目名称', kind: 'text', required: true, aliases: ['projectName', 'project'] },
     { key: 'total_amount', label: '合同总额', kind: 'amount', required: true, aliases: ['totalAmount', 'amount'] },
-    { key: 'sign_date', label: '签约日期', kind: 'date', required: false, aliases: ['signDate'] },
+    { key: 'sign_date', label: '签订日期', kind: 'date', required: false, aliases: ['signDate', '签订日期'] },
+    { key: 'delivery_date', label: '交付日期', kind: 'text', required: false, aliases: ['deliveryDate', '交付日期', '工期截止日'] },
+    { key: 'has_seal', label: '签章状态', kind: 'text', required: false, aliases: ['seal_status', 'sealStatus', 'signed_and_sealed', '签章状态', '有没有签章'] },
+    { key: 'key_clauses', label: '重点条款', kind: 'text', required: false, aliases: ['keyClauses', '重点条款'] },
     { key: 'note', label: '备注', kind: 'text', required: false },
   ],
   invoice: [
@@ -404,10 +413,51 @@ export function validateDraft(
   // 保留自由自定义扩展项次（key -> value）
   const extraFields = normalizeExtraFields(src.extra_fields ?? src.extraFields ?? src.custom_fields)
   if (Object.keys(extraFields).length > 0) fields.extra_fields = extraFields
-  // 允许合同保留合法状态
+  // 允许合同保留合法状态与付款节点，并把 7 项重点字段同步镜像进 extra_fields 便于抽屉直观查看
   if (type === 'contract') {
     const st = textOf(src.status)
     if (['active', 'completed', 'terminated'].includes(st)) fields.status = st
+    const rawMilestones = src.milestones ?? src.payment_milestones ?? src['付款节点']
+    if (Array.isArray(rawMilestones) && rawMilestones.length > 0) {
+      const cleanedMilestones = rawMilestones
+        .filter((m) => m && typeof m === 'object')
+        .slice(0, 20)
+        .map((m: any) => ({
+          stage_name: textOf(m.stage_name ?? m.stage ?? m.name),
+          ratio_pct:
+            m.ratio_pct !== undefined && m.ratio_pct !== null && Number.isFinite(Number(m.ratio_pct))
+              ? Number(m.ratio_pct)
+              : null,
+          planned_amount: normalizeAmountValue(m.planned_amount ?? m.amount),
+          due_date: normalizeDateValue(m.due_date ?? m.date),
+          trigger_condition: textOf(m.trigger_condition ?? m.condition ?? m.note),
+        }))
+        .filter((m) => m.stage_name || m.planned_amount !== null || m.trigger_condition)
+      if (cleanedMilestones.length > 0) fields.milestones = cleanedMilestones
+    }
+    const mergedExtra: Record<string, string> = { ...(fields.extra_fields ?? {}) }
+    if (fields.customer_name && !mergedExtra['甲方']) mergedExtra['甲方'] = String(fields.customer_name)
+    if (fields.signing_entity && !mergedExtra['乙方']) mergedExtra['乙方'] = String(fields.signing_entity)
+    if (fields.delivery_date && !mergedExtra['交付日期']) mergedExtra['交付日期'] = String(fields.delivery_date)
+    if (fields.sign_date && !mergedExtra['签订日期']) mergedExtra['签订日期'] = String(fields.sign_date)
+    if (fields.has_seal && !mergedExtra['签章状态']) mergedExtra['签章状态'] = String(fields.has_seal)
+    if (fields.key_clauses && !mergedExtra['重点条款']) mergedExtra['重点条款'] = String(fields.key_clauses)
+    if (Array.isArray(fields.milestones) && fields.milestones.length > 0 && !mergedExtra['付款节点']) {
+      mergedExtra['付款节点'] = fields.milestones
+        .map((m: any) =>
+          [
+            m.stage_name,
+            m.ratio_pct !== null ? `${m.ratio_pct}%` : '',
+            m.planned_amount !== null ? `${m.planned_amount}元` : '',
+            m.due_date,
+            m.trigger_condition,
+          ]
+            .filter(Boolean)
+            .join(' / '),
+        )
+        .join('；')
+    }
+    if (Object.keys(mergedExtra).length > 0) fields.extra_fields = mergedExtra
   }
 
   return {

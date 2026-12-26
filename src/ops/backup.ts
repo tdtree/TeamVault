@@ -12,6 +12,7 @@ import { join } from 'node:path'
 import { createGzip } from 'node:zlib'
 import { pipeline } from 'node:stream/promises'
 import type { Db } from '../ledger/db.js'
+import { runSqliteMaintenance } from '../perf/sqlite-pragmas.js'
 
 // 兼容未压缩（.sqlite）与 gzip 压缩（.sqlite.gz）两种备份文件
 const BACKUP_NAME_RE = /^teamvault-\d{8}\.sqlite(\.gz)?$/
@@ -225,6 +226,7 @@ export async function runBackupIfDue(
   }
 
   const res = await runBackup(db, dataDir, { date: compact, compress })
+  runSqliteMaintenance(db)
   return { ran: true, file: { name: res.name, size: res.size } }
 }
 
@@ -243,11 +245,16 @@ export function startBackupLoop(
     typeof opts.intervalMs === 'number' && Number.isFinite(opts.intervalMs) && opts.intervalMs > 0
       ? opts.intervalMs
       : DEFAULT_CHECK_INTERVAL_MS
+  let running = false
   const tick = async (): Promise<void> => {
+    if (running) return
+    running = true
     try {
       await runBackupIfDue(db, dataDir, { hour: opts.hour, compress: opts.compress })
     } catch (err: any) {
       console.warn(`[TeamVault] 自动热备任务异常：${String(err?.message ?? err)}`)
+    } finally {
+      running = false
     }
   }
   const timer = setInterval(() => {

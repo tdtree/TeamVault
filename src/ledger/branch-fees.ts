@@ -341,34 +341,25 @@ export function summarizeBranchFees(
   db: Db,
   opts: { includeWaived?: boolean } = {},
 ): BranchFeeSummaryRow[] {
+  const where = opts.includeWaived ? '' : `WHERE status != 'waived'`
   const rows = db
-    .prepare(`SELECT branch_name, receivable_amount, received_amount, status FROM branch_management_fees`)
-    .all() as Array<{
-    branch_name: string
-    receivable_amount: number
-    received_amount: number
-    status: string
-  }>
-  const map = new Map<string, { receivable: number; received: number; unpaid: number; count: number }>()
-  for (const row of rows) {
-    if (!opts.includeWaived && row.status === 'waived') continue
-    const key = row.branch_name
-    const cur = map.get(key) ?? { receivable: 0, received: 0, unpaid: 0, count: 0 }
-    const receivable = Number(row.receivable_amount) || 0
-    const received = Number(row.received_amount) || 0
-    cur.receivable += receivable
-    cur.received += received
-    cur.unpaid += receivable - received
-    cur.count += 1
-    map.set(key, cur)
-  }
-  return [...map.entries()]
-    .map(([branch_name, v]) => ({
-      branch_name,
-      receivable: round2(v.receivable),
-      received: round2(v.received),
-      unpaid: round2(v.unpaid),
-      count: v.count,
+    .prepare(
+      `SELECT branch_name,
+              ROUND(COALESCE(SUM(receivable_amount), 0), 2) AS receivable,
+              ROUND(COALESCE(SUM(received_amount), 0), 2) AS received,
+              ROUND(COALESCE(SUM(receivable_amount - received_amount), 0), 2) AS unpaid,
+              COUNT(*) AS count
+       FROM branch_management_fees ${where}
+       GROUP BY branch_name`,
+    )
+    .all() as BranchFeeSummaryRow[]
+  return rows
+    .map((v) => ({
+      branch_name: v.branch_name,
+      receivable: round2(Number(v.receivable) || 0),
+      received: round2(Number(v.received) || 0),
+      unpaid: round2(Number(v.unpaid) || 0),
+      count: Number(v.count) || 0,
     }))
     .sort((a, b) => a.branch_name.localeCompare(b.branch_name, 'zh-CN'))
 }

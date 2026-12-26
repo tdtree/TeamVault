@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
-import { createReadStream } from 'node:fs'
-import { gzipSync } from 'node:zlib'
+import { createReadStream, statSync } from 'node:fs'
+import { gzipSync, gunzipSync } from 'node:zlib'
 import { mkdir, stat } from 'node:fs/promises'
 import {
   createServer,
@@ -255,18 +255,43 @@ const PLACEHOLDER_HTML = `<!DOCTYPE html>
 <style>body{font-family:system-ui,-apple-system,"Microsoft YaHei",sans-serif;margin:0;background:#f5f7fa;color:#1f2937;display:flex;align-items:center;justify-content:center;min-height:100vh}main{background:#fff;border-radius:12px;padding:28px 32px;box-shadow:0 6px 24px rgba(15,23,42,.08);max-width:520px}h1{font-size:20px;margin:0 0 12px}p{line-height:1.7;margin:8px 0;color:#4b5563}code{background:#f3f4f6;padding:2px 6px;border-radius:4px}</style></head>
 <body><main><h1>TeamVault 服务已启动</h1><p>后端接口已就绪；前端界面将在 Phase 4 加载。</p><p>健康检查：<code>/api/health</code></p></main></body></html>`
 
-let cachedAppHtml: { raw: Buffer; gzip: Buffer; etag: string } | null = null
+interface CachedHtmlBundle {
+  gzip: Buffer
+  etag: string
+  mtimeKey: string
+}
 
-async function renderAppHtmlCached(): Promise<{ raw: Buffer; gzip: Buffer; etag: string }> {
-  if (cachedAppHtml && process.env.NODE_ENV !== 'development') return cachedAppHtml
-  const html = await renderAppHtml()
-  const raw = Buffer.from(html, 'utf8')
-  const gzip = gzipSync(raw, { level: 6 })
-  const etag = `"${createHash('sha1').update(raw).digest('hex').slice(0, 16)}"`
-  if (html !== PLACEHOLDER_HTML && process.env.NODE_ENV !== 'development') {
-    cachedAppHtml = { raw, gzip, etag }
+let cachedAppHtml: CachedHtmlBundle | null = null
+let inFlightAppHtml: Promise<CachedHtmlBundle> | null = null
+
+function getUiMtimeKey(): string {
+  if (process.env.NODE_ENV !== 'development') return 'prod'
+  try {
+    const dir = join(process.cwd(), 'src', 'ui')
+    const st = statSync(dir)
+    return String(Math.floor(st.mtimeMs))
+  } catch {
+    return 'dev'
   }
-  return { raw, gzip, etag }
+}
+
+async function renderAppHtmlCached(): Promise<CachedHtmlBundle> {
+  const mtimeKey = getUiMtimeKey()
+  if (cachedAppHtml && cachedAppHtml.mtimeKey === mtimeKey) return cachedAppHtml
+  if (inFlightAppHtml) return inFlightAppHtml
+  inFlightAppHtml = (async () => {
+    const html = await renderAppHtml()
+    const raw = Buffer.from(html, 'utf8')
+    const gzip = gzipSync(raw, { level: 6 })
+    const etag = `"${createHash('sha1').update(gzip).digest('hex').slice(0, 16)}"`
+    const bundle: CachedHtmlBundle = { gzip, etag, mtimeKey }
+    // 仅常驻 gzip Buffer，避免 raw + gzip 双份占用内存
+    if (html !== PLACEHOLDER_HTML) cachedAppHtml = bundle
+    return bundle
+  })().finally(() => {
+    inFlightAppHtml = null
+  })
+  return inFlightAppHtml
 }
 
 async function renderAppHtml(): Promise<string> {
@@ -947,7 +972,7 @@ export function createApp(ctx: AppContext): { server: Server; handler: (req: Inc
               return
             }
             const acceptGzip = /\bgzip\b/i.test(String(req.headers['accept-encoding'] ?? ''))
-            const payload = acceptGzip ? bundle.gzip : bundle.raw
+            const payload = acceptGzip ? bundle.gzip : gunzipSync(bundle.gzip)
             if (!res.headersSent) {
               res.statusCode = 200
               res.setHeader('Content-Type', 'text/html; charset=utf-8')

@@ -2,7 +2,7 @@ import { TextDecoder } from 'node:util'
 import { toMarkdownBytes, formatFromExtension } from '@firecrawl/anydoc'
 import { writeAuditLog, type Db } from './db.js'
 import { computeBusinessFp, normalizeName } from './dedup.js'
-import { resolveCanonicalName } from './matcher.js'
+import { loadEntityAliases, resolveCanonicalName, resolveCanonicalNameWithAliases } from './matcher.js'
 import type { BankTransactionRow, BranchManagementFeeRow, ContractProgressRow } from './types.js'
 
 export interface ParsedBankFlow {
@@ -598,26 +598,14 @@ export function listBankFlows(db: Db, opts: ListBankFlowsOptions = {}): BankTran
 }
 
 function loadAliasRows(db: Db): Array<{ canonical_name: string; alias_name: string }> {
-  return db
-    .prepare(`SELECT canonical_name, alias_name FROM entity_aliases`)
-    .all() as Array<{ canonical_name: string; alias_name: string }>
+  return loadEntityAliases(db)
 }
 
 function resolveWithAliases(
   aliases: Array<{ canonical_name: string; alias_name: string }>,
   name: string,
 ): string {
-  const raw = String(name ?? '').trim()
-  if (!raw) return ''
-  const key = normalizeName(raw)
-  if (!key) return raw
-  for (const row of aliases) {
-    if (normalizeName(row.alias_name) === key) return row.canonical_name
-  }
-  for (const row of aliases) {
-    if (normalizeName(row.canonical_name) === key) return row.canonical_name
-  }
-  return raw
+  return resolveCanonicalNameWithAliases(aliases, name)
 }
 
 function nameKeysWithAliases(

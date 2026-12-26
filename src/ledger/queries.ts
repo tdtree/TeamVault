@@ -1,6 +1,6 @@
 import type { Db } from './db.js'
 import { normalizeName } from './dedup.js'
-import { learnAlias, resolveCanonicalName } from './matcher.js'
+import { learnAlias, loadEntityAliases, resolveCanonicalNameWithAliases } from './matcher.js'
 import type {
   ContractMilestoneRow,
   ContractProgressRow,
@@ -48,15 +48,13 @@ export function todayDateString(now: Date = new Date()): string {
 function customerVariants(db: Db, customer: string): string[] {
   const raw = customer.trim()
   if (!raw) return []
-  const canonical = resolveCanonicalName(db, raw)
+  const rows = loadEntityAliases(db)
+  const canonical = resolveCanonicalNameWithAliases(rows, raw)
   const keys = new Set<string>()
   for (const n of [raw, canonical]) {
     const k = normalizeName(n)
     if (k) keys.add(k)
   }
-  const rows = db
-    .prepare(`SELECT canonical_name, alias_name FROM entity_aliases`)
-    .all() as { canonical_name: string; alias_name: string }[]
   const canonicalKey = normalizeName(canonical)
   for (const r of rows) {
     if (normalizeName(r.canonical_name) === canonicalKey) {
@@ -174,13 +172,13 @@ export function getContractDetails(db: Db, contractId: number): ContractDetails 
     | undefined
   if (!contract) return null
   const milestones = db
-    .prepare(`SELECT * FROM contract_milestones WHERE contract_id = ? ORDER BY due_date ASC, id ASC`)
+    .prepare(`SELECT * FROM contract_milestones WHERE contract_id = ? ORDER BY due_date ASC, id ASC LIMIT 500`)
     .all(contractId) as ContractMilestoneRow[]
   const invoices = db
-    .prepare(`SELECT * FROM invoices WHERE contract_id = ? ORDER BY issue_date DESC, id DESC`)
+    .prepare(`SELECT * FROM invoices WHERE contract_id = ? ORDER BY issue_date DESC, id DESC LIMIT 500`)
     .all(contractId) as InvoiceRow[]
   const payments = db
-    .prepare(`SELECT * FROM payments WHERE contract_id = ? ORDER BY pay_date DESC, id DESC`)
+    .prepare(`SELECT * FROM payments WHERE contract_id = ? ORDER BY pay_date DESC, id DESC LIMIT 500`)
     .all(contractId) as PaymentRow[]
   return { contract, milestones, invoices, payments }
 }
@@ -419,7 +417,7 @@ export function listOverdueReceivables(
        FROM contract_milestones m
        JOIN contracts c ON c.id = m.contract_id
        WHERE m.status = 'pending' AND m.due_date != '' AND m.due_date < ?
-       ORDER BY m.due_date ASC, m.id ASC`,
+       ORDER BY m.due_date ASC, m.id ASC LIMIT 500`,
     )
     .all(today, today) as OverdueMilestoneItem[]
 
@@ -432,7 +430,7 @@ export function listOverdueReceivables(
     .prepare(
       `SELECT * FROM v_contract_progress
        WHERE invoiced_unpaid > 0 AND oldest_invoice_days >= ?
-       ORDER BY oldest_invoice_days DESC, invoiced_unpaid DESC, id DESC`,
+       ORDER BY oldest_invoice_days DESC, invoiced_unpaid DESC, id DESC LIMIT 500`,
     )
     .all(alertDays) as ContractProgressRow[]
 
@@ -568,11 +566,10 @@ export function addAlias(
 ): { ok: boolean; id?: number } {
   const res = learnAlias(db, input)
   if (!res.ok) return { ok: false }
-  const rows = db
-    .prepare(`SELECT id, alias_name FROM entity_aliases`)
-    .all() as { id: number; alias_name: string }[]
   const key = normalizeName(input.alias_name)
-  const hit = rows.find((r) => normalizeName(r.alias_name) === key)
+  const hit = db
+    .prepare(`SELECT id FROM entity_aliases WHERE REPLACE(LOWER(TRIM(alias_name)), ' ', '') = ? LIMIT 1`)
+    .get(key) as { id: number } | undefined
   return hit ? { ok: true, id: hit.id } : { ok: true }
 }
 
@@ -594,19 +591,25 @@ export function updateAlias(
   if (!aliasKey || !canonicalKey) return { ok: false, error: '标准名称与别名均不能为空' }
   if (aliasKey === canonicalKey) return { ok: false, error: '别名不能与标准名称相同' }
 
-  const others = db
-    .prepare(`SELECT id, canonical_name, alias_name FROM entity_aliases WHERE id != ?`)
-    .all(id) as Array<{ id: number; canonical_name: string; alias_name: string }>
-  if (others.some((r) => normalizeName(r.alias_name) === aliasKey)) {
-    return { ok: false, error: '该别名已存在，请勿重复' }
-  }
-  // 别名撑上其他行的标准名（或标准名撑上其他行的别名）会形成环
-  if (others.some((r) => normalizeName(r.canonical_name) === aliasKey)) {
-    return { ok: false, error: '别名与已有标准名称冲突，不能形成循环' }
-  }
-  if (others.some((r) => normalizeName(r.alias_name) === canonicalKey)) {
-    return { ok: false, error: '标准名称与已有别名冲突，不能形成循环' }
-  }
+  const dupAlias = db
+    .prepare(
+      `SELECT 1 FROM entity_aliases WHERE id != ? AND REPLACE(LOWER(TRIM(alias_name)), ' ', '') = ? LIMIT 1`,
+    )
+    .get(id, aliasKey)
+  if (dupAlias) return { ok: false, error: '该别名已存在，请勿重复' }
+  // 别名撞上其他行的标准名（或标准名撞上其他行的别名）会形成环
+  const clashCanonical = db
+    .prepare(
+      `SELECT 1 FROM entity_aliases WHERE id != ? AND REPLACE(LOWER(TRIM(canonical_name)), ' ', '') = ? LIMIT 1`,
+    )
+    .get(id, aliasKey)
+  if (clashCanonical) return { ok: false, error: '别名与已有标准名称冲突，不能形成循环' }
+  const clashAlias = db
+    .prepare(
+      `SELECT 1 FROM entity_aliases WHERE id != ? AND REPLACE(LOWER(TRIM(alias_name)), ' ', '') = ? LIMIT 1`,
+    )
+    .get(id, canonicalKey)
+  if (clashAlias) return { ok: false, error: '标准名称与已有别名冲突，不能形成循环' }
 
   try {
     const info = db

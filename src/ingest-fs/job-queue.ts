@@ -5,7 +5,12 @@ import { createLlmClient, loadLlmConfig } from '../ai/llm-client.js'
 import { createNasLedgerCallback } from '../ai/ingest.js'
 import { chunkMarkdown } from '../kb/chunker.js'
 import { bumpKbVectorEpoch, deleteDocument, insertDocumentWithChunks } from '../kb/db.js'
-import { float32ToBase64, toFloat32Normalized } from '../kb/vector.js'
+import {
+  updateChunkVecLatestByDoc,
+  updateChunkVecLatestForGroup,
+  upsertChunkVec,
+} from '../kb/vec-index.js'
+import { float32ToBlob, toFloat32Normalized } from '../kb/vector.js'
 import { getManualPublicSpace } from '../ledger/db.js'
 import type { IngestJobRow, IngestJobStatus, IngestJobType, MountSpaceRow } from '../ledger/types.js'
 import { resolveBlobPath, sha256Buffer } from '../perf/stream-blob.js'
@@ -71,6 +76,9 @@ export interface ProcessNextIngestJobOptions {
   fetchImpl?: typeof fetch
   parserOptions?: Partial<ParseOptions>
   ocrHoldThreshold?: number
+  /** 超页时自动给出提示并临时放宽页数上限（后台默认开启，显式传入 ocrHoldThreshold 时保持原暂挂行为） */
+  autoRaiseOcrLimit?: boolean
+  autoRaiseOcrCeiling?: number
 }
 
 export interface StartIngestJobLoopOptions extends ProcessNextIngestJobOptions {
@@ -592,6 +600,7 @@ function restorePreviousLatest(db: any, snapshot: JobSnapshot): void {
       db.prepare(
         `UPDATE kb_documents SET is_latest = 1 WHERE id = ? AND space_id = ? AND version_group_id = ?`,
       ).run(Number(snapshot.targetDoc.id), snapshot.spaceId, snapshot.groupId)
+      updateChunkVecLatestByDoc(db, Number(snapshot.targetDoc.id), 1)
     }
   } catch {
     /* ignore */
@@ -978,13 +987,13 @@ async function resolveOcrHoldByPath(
   job: IngestJobRow,
   pdfPath: string,
   opts: ProcessNextIngestJobOptions,
-): Promise<{ hold: boolean; estPages: number; pageCount: number; needOcr: number }> {
-  if (isOcrConfirmed(job)) return { hold: false, estPages: 0, pageCount: 0, needOcr: 0 }
+): Promise<{ hold: boolean; estPages: number; pageCount: number; needOcr: number; threshold: number }> {
+  if (isOcrConfirmed(job)) return { hold: false, estPages: 0, pageCount: 0, needOcr: 0, threshold: 0 }
   const threshold = readOcrHoldThreshold(db, opts)
   const { pageCount, needOcr } = await inspectPdfFile(pdfPath)
   const estPages = needOcr > 0 ? needOcr : pageCount
   const hold = pageCount > threshold || needOcr > threshold
-  return { hold, estPages, pageCount, needOcr }
+  return { hold, estPages, pageCount, needOcr, threshold }
 }
 
 function chunkTextHash(content: string): string {
@@ -1005,39 +1014,45 @@ function loadExistingEmbeddingMap(
   const map = new Map<string, ReusedEmbedding>()
   const doc = queryTargetDoc(db, spaceId, groupId, sourcePath)
   if (!doc) return map
-  let rows: Array<{ content: string; embedding: unknown; embed_dim: number }> = []
+  let stmt: any
   try {
-    rows = db
-      .prepare(
-        `SELECT content, embedding, embed_dim FROM kb_chunks
-          WHERE doc_id = ? AND embedding IS NOT NULL
-          ORDER BY chunk_index ASC, id ASC`,
-      )
-      .all(Number(doc.id)) as Array<{ content: string; embedding: unknown; embed_dim: number }>
+    stmt = db.prepare(
+      `SELECT id, content, embedding, embed_dim FROM kb_chunks
+        WHERE doc_id = ? AND id > ? AND embedding IS NOT NULL
+        ORDER BY id ASC LIMIT 200`,
+    )
   } catch {
     return map
   }
-  const entries: Array<{ hash: string; embedding: Buffer; embed_dim: number }> = []
-  const dims = new Set<number>()
-  for (const row of rows) {
-    let blob: Buffer | null = null
-    if (Buffer.isBuffer(row.embedding)) blob = Buffer.from(row.embedding)
-    else if (row.embedding instanceof Uint8Array) blob = Buffer.from(row.embedding)
-    if (!blob || blob.byteLength === 0) continue
-    let dim = Number(row.embed_dim) || 0
-    if (!Number.isFinite(dim) || dim <= 0) dim = Math.floor(blob.byteLength / 4)
-    if (dim <= 0) continue
-    dims.add(dim)
-    entries.push({
-      hash: chunkTextHash(String(row.content ?? '')),
-      embedding: blob,
-      embed_dim: dim,
-    })
-  }
-  // 向量维度不一致时不复用，避免混入不同模型的向量
-  if (dims.size !== 1) return map
-  for (const entry of entries) {
-    map.set(entry.hash, { embedding: entry.embedding, embed_dim: entry.embed_dim })
+  let cursor = 0
+  let expectedDim = 0
+  while (true) {
+    let rows: Array<{ id: number; content: string; embedding: unknown; embed_dim: number }> = []
+    try {
+      rows = stmt.all(Number(doc.id), cursor) as typeof rows
+    } catch {
+      return new Map()
+    }
+    if (rows.length === 0) break
+    cursor = Number(rows[rows.length - 1].id)
+    for (const row of rows) {
+      const blob = Buffer.isBuffer(row.embedding)
+        ? row.embedding
+        : row.embedding instanceof Uint8Array
+          ? Buffer.from(row.embedding.buffer, row.embedding.byteOffset, row.embedding.byteLength)
+          : null
+      if (!blob || blob.byteLength === 0) continue
+      let dim = Number(row.embed_dim) || 0
+      if (!Number.isFinite(dim) || dim <= 0) dim = Math.floor(blob.byteLength / 4)
+      if (dim <= 0) continue
+      // 向量维度不一致时立刻放弃复用并释放已累积映射
+      if (expectedDim === 0) expectedDim = dim
+      else if (expectedDim !== dim) {
+        map.clear()
+        return map
+      }
+      map.set(chunkTextHash(String(row.content ?? '')), { embedding: blob, embed_dim: dim })
+    }
   }
   return map
 }
@@ -1082,6 +1097,9 @@ async function fillMissingChunkEmbeddings(
   embedFn: (texts: string[]) => Promise<number[][]>,
 ): Promise<void> {
   if (missingIndexes.length === 0) return
+  const docMeta = db
+    .prepare(`SELECT space_id, department_id, is_latest FROM kb_documents WHERE id = ?`)
+    .get(docId) as { space_id: number; department_id?: number | null; is_latest?: number } | undefined
   const insertedRows = db
     .prepare(`SELECT id FROM kb_chunks WHERE doc_id = ? ORDER BY id ASC`)
     .all(docId) as Array<{ id: number }>
@@ -1111,10 +1129,18 @@ async function fillMissingChunkEmbeddings(
         }
         const normalized = toFloat32Normalized(rawVec as number[])
         if (normalized.length === 0) throw new Error('embedding 返回空向量')
-        const blob = Buffer.from(float32ToBase64(normalized), 'base64')
+        const blob = float32ToBlob(normalized)
         const row = insertedRows[chunkIdx]
         if (!row) continue
         updateStmt.run(blob, normalized.length, now, Number(row.id))
+        upsertChunkVec(db, {
+          chunkId: Number(row.id),
+          spaceId: Number(docMeta?.space_id ?? 0),
+          deptId: docMeta?.department_id ?? null,
+          isLatest: Number(docMeta?.is_latest ?? 1),
+          blob,
+          dim: normalized.length,
+        })
       }
     })
     tx()
@@ -1171,7 +1197,9 @@ async function processBlobImport(
     return status
   }
 
-  // 大 PDF 先 OCR 暂挂，避免后台长时间占满解析能力（超过 20MB 不读入堆直接暂挂）
+  // 大 PDF 先 OCR 暂挂；开启 autoRaiseOcrLimit 且未显式指定 ocrHoldThreshold 时，改为提示并临时放宽页数上限自动识别
+  let autoRaiseNotice = ''
+  let tempMaxOcrPages: number | undefined
   if (looksPdf && !isCadMetadataExt(ext) && !isOcrConfirmed(job)) {
     if (fileSize > pdfLimitBytes) {
       const holdCheck = isStale(db, jobId, targetKey, snapshot)
@@ -1191,19 +1219,37 @@ async function processBlobImport(
     }
     const decision = await resolveOcrHoldByPath(db, job, blobPath, opts)
     if (decision.hold) {
-      const holdCheck = isStale(db, jobId, targetKey, snapshot)
-      if (holdCheck !== 'ok') {
-        if (holdCheck === 'aborted') getQueueState(db).dirtySet.delete(targetKey)
-        else resolveStaleJob(db, jobId, targetKey)
-        return holdCheck
+      const canAutoRaise =
+        opts.autoRaiseOcrLimit === true && opts.ocrHoldThreshold === undefined
+      if (canAutoRaise) {
+        const ceiling = Math.max(
+          decision.threshold || 20,
+          Math.floor(Number(opts.autoRaiseOcrCeiling) || 200),
+        )
+        tempMaxOcrPages = Math.min(ceiling, Math.max(decision.estPages, decision.needOcr, decision.threshold))
+        autoRaiseNotice = `提示：PDF 共 ${decision.pageCount} 页（需识字 ${decision.needOcr} 页），超过默认上限 ${decision.threshold} 页，已临时放宽至 ${tempMaxOcrPages} 页自动识别`
+        console.warn(`[ingest_jobs] 任务 #${jobId} ${autoRaiseNotice}`)
+        db.prepare(`UPDATE ingest_jobs SET est_ocr_pages = ?, error_msg = ?, updated_at = ? WHERE id = ?`).run(
+          decision.estPages,
+          autoRaiseNotice,
+          now,
+          jobId,
+        )
+      } else {
+        const holdCheck = isStale(db, jobId, targetKey, snapshot)
+        if (holdCheck !== 'ok') {
+          if (holdCheck === 'aborted') getQueueState(db).dirtySet.delete(targetKey)
+          else resolveStaleJob(db, jobId, targetKey)
+          return holdCheck
+        }
+        const msg = `PDF 共 ${decision.pageCount} 页（需 OCR ${decision.needOcr} 页），超过慢解析阈值，已暂挂等待人工确认`
+        db.prepare(
+          `UPDATE ingest_jobs
+              SET status = 'ocr_held', est_ocr_pages = ?, error_msg = ?, updated_at = ?
+            WHERE id = ?`,
+        ).run(decision.estPages, msg, now, jobId)
+        return 'ocr_held'
       }
-      const msg = `PDF 共 ${decision.pageCount} 页（需 OCR ${decision.needOcr} 页），超过慢解析阈值，已暂挂等待人工确认`
-      db.prepare(
-        `UPDATE ingest_jobs
-            SET status = 'ocr_held', est_ocr_pages = ?, error_msg = ?, updated_at = ?
-          WHERE id = ?`,
-      ).run(decision.estPages, msg, now, jobId)
-      return 'ocr_held'
     }
   }
 
@@ -1252,11 +1298,15 @@ async function processBlobImport(
       fileExt: ext,
       allowCloudOcr,
       nowMs: now,
+      ...(opts.autoRaiseOcrLimit !== undefined ? { autoRaiseOcrLimit: opts.autoRaiseOcrLimit } : {}),
+      ...(opts.autoRaiseOcrCeiling !== undefined ? { autoRaiseOcrCeiling: opts.autoRaiseOcrCeiling } : {}),
+      ...(tempMaxOcrPages !== undefined ? { maxOcrPagesPerFile: tempMaxOcrPages } : {}),
     }
     const parsed = await parseFileToMarkdown(blobPath, parseOpts)
     if (parsed.status === 'error') {
       throw new Error(parsed.errorMsg || '文件解析失败')
     }
+    if (parsed.notice && !autoRaiseNotice) autoRaiseNotice = parsed.notice
     markdown = parsed.markdown
     contentHash = parsed.contentHash || sha256Buffer(markdown)
     chunks = parsed.chunks
@@ -1355,6 +1405,7 @@ async function processBlobImport(
         `UPDATE kb_documents SET is_latest = 0
           WHERE space_id = ? AND version_group_id = ? AND is_latest = 1`,
       ).run(spaceId, groupId)
+      updateChunkVecLatestForGroup(db, spaceId, groupId, 0)
     }
     const id = insertDocumentWithChunks(
       db,
@@ -1402,7 +1453,8 @@ async function processBlobImport(
   const stage2 = applyCheckpoint(docId, draftId)
   if (stage2 !== 'ok') return stage2
 
-  const finalErrorMsg = embedWarning ? sanitizeError(embedWarning) : ''
+  const finalParts = [autoRaiseNotice, embedWarning].filter(Boolean)
+  const finalErrorMsg = finalParts.length > 0 ? sanitizeError(finalParts.join('；')) : ''
   db.prepare(
     `UPDATE ingest_jobs
         SET status = 'done', result_doc_id = ?, result_draft_id = ?, error_msg = ?, updated_at = ?
@@ -1606,6 +1658,10 @@ export function startIngestJobLoop(
     Number.isFinite(intervalMsRaw) && intervalMsRaw > 0 ? Math.max(10, Math.floor(intervalMsRaw)) : 1500
   let stopped = false
   let running = false
+  const loopOpts: ProcessNextIngestJobOptions = {
+    ...opts,
+    autoRaiseOcrLimit: opts?.autoRaiseOcrLimit ?? true,
+  }
 
   const tick = async (): Promise<void> => {
     if (stopped || running) return
@@ -1613,7 +1669,7 @@ export function startIngestJobLoop(
     try {
       for (;;) {
         if (stopped) break
-        const job = await processNextIngestJob(db, opts)
+        const job = await processNextIngestJob(db, loopOpts)
         if (!job) break
         if (job.status === 'queued' || job.status === 'running') break
         // 让出事件循环，保证前台 HTTP / 对话响应不被后台入库阻塞

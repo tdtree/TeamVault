@@ -451,7 +451,7 @@ export async function extractLedgerFromText(
     missing_fields: validated.missing_fields,
     assumptions: validated.assumptions,
     department: validated.department,
-    raw_inputs: [text],
+    raw_inputs: trimRawInputs([text]),
   }
   try {
     writeAuditLog(db, {
@@ -508,6 +508,17 @@ export interface ApplyDraftUpdateResult {
   updated_keys: string[]
 }
 
+const MAX_RAW_INPUTS = 8
+const MAX_RAW_INPUT_CHARS = 2000
+
+function trimRawInputs(inputs: string[]): string[] {
+  const tail = inputs.slice(-MAX_RAW_INPUTS)
+  return tail.map((s) => {
+    const str = String(s ?? '')
+    return str.length > MAX_RAW_INPUT_CHARS ? str.slice(0, MAX_RAW_INPUT_CHARS) : str
+  })
+}
+
 export async function applyDraftSupplement(
   db: Db,
   input: ApplyDraftUpdateInput,
@@ -516,7 +527,7 @@ export async function applyDraftSupplement(
   const { pending, newMessage } = input
   const today = resolveToday(opts?.today)
   const department = textOf(input.department) || textOf(opts?.department) || pending.department
-  const rawInputs = [...pending.raw_inputs, newMessage]
+  const rawInputs = trimRawInputs([...pending.raw_inputs, newMessage])
   const { llm, ready } = resolveLlm(db, opts)
 
   let patch: Record<string, any> = {}

@@ -59,6 +59,8 @@ function createBackgroundParserOptions(
   secretKey: Buffer,
 ): Partial<ParseOptions> {
   return {
+    // 后台扫描与队列默认开启自动临时放宽页数并提示，减少人工点选「继续识字」
+    autoRaiseOcrLimit: true,
     get vision() {
       try {
         const cfg = loadLlmConfig(db, secretKey) as any

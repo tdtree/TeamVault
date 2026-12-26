@@ -571,7 +571,7 @@ describe('kb_documents CRUD 与 FTS 同步清理', () => {
     const docId = created.docId
     expect(docId).toBeGreaterThan(0)
 
-    const loaded = getDocument(db, docId)
+    const loaded = getDocument(db, docId, { includeEmbedding: true })
     expect(loaded).not.toBeNull()
     expect(loaded!.doc.title).toBe('采购合同管理办法')
     expect(loaded!.doc.category).toBe('制度')
