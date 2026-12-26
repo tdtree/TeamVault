@@ -31,6 +31,12 @@ export const PLUGIN_CATALOG: PluginCatalogItem[] = [
   { code: 'employees', name: '员工档案', description: '员工劳动合同、试用期与人事档案' },
   { code: 'cert_packager', name: '证照打包', description: '投标证照一键带水印 ZIP 打包' },
   { code: 'outputs', name: '部门成果库', description: '多表整合汇总、新编表格与部门可读写成品库' },
+  { code: 'private_ledger', name: '私账记账', description: '高密级多工作表私账流水、账户余额与分类统计（独立白名单授权）' },
+  { code: 'design_standards', name: '规范查询', description: '建筑/结构/机电等现行与作废规范库，联动 NAS 在线预览' },
+  { code: 'design_deliverables', name: '项目成果查询', description: '按项目/阶段/专业树状归档与在线阅图' },
+  { code: 'design_vendors', name: '委外名录', description: '设计委外团队专业、报价参考、评分及作品集' },
+  { code: 'design_issues', name: '技术问题库', description: '审图意见、技术问题现象与节点详图对比' },
+  { code: 'design_schedule', name: '人员排期', description: '人员 × 时间轴轻量排期甘特表与负荷预警' },
 ]
 
 const PLUGIN_CODES = new Set(PLUGIN_CATALOG.map((p) => p.code))

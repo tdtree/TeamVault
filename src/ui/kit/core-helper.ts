@@ -9,12 +9,24 @@ function ico(name, size){ return (TV.icon && typeof TV.icon === 'function') ? TV
 function navLinkHtml(hash, name, iconName, label, badge, code){
   var active = TV.state.route === name;
   if(code !== undefined) active = active && String(TV.state.deptCode || '') === String(code);
-  var html = '<a class="tv-nav-item' + (active ? ' active' : '') + '" href="' + hash + '">'
+  var html = '<a class="tv-nav-item' + (active ? ' active' : '') + '" href="' + hash + '" title="' + TV.esc(label) + '">'
     + '<span class="tv-nav-ico">' + ico(iconName, 18) + '</span>'
     + '<span class="tv-nav-label">' + TV.esc(label) + '</span>';
   var n = Number(badge || 0);
   if(n > 0) html += '<span class="tv-nav-badge">' + TV.esc(n > 99 ? '99+' : String(n)) + '</span>';
   return html + '</a>';
+}
+function isSidebarCollapsed(){
+  try{ return localStorage.getItem('tv_sidebar_collapsed') === '1'; }catch(e){ return false; }
+}
+function applySidebarCollapse(side){
+  if(!side) return;
+  side.classList.toggle('collapsed', isSidebarCollapsed());
+}
+function toggleSidebarCollapse(){
+  var next = !isSidebarCollapsed();
+  try{ localStorage.setItem('tv_sidebar_collapsed', next ? '1' : '0'); }catch(e){}
+  applySidebarCollapse($('tv-sidebar'));
 }
 function updateUserChip(){
   var m = TV.state.me || {};
@@ -26,7 +38,9 @@ function updateUserChip(){
 function renderSidebar(){
   var side = $('tv-sidebar');
   if(!side) return;
-  var html = '<div class="tv-nav-group">核心入口</div>';
+  var html = '<button type="button" class="tv-sidebar-toggle" id="tv-sidebar-fold" title="收起/展开侧边栏">'
+    + ico('panelLeft', 16) + '<span>收起侧栏</span></button>'
+    + '<div class="tv-nav-group">核心入口</div>';
   html += navLinkHtml('#/home', 'home', 'home', '智能工作台');
   html += navLinkHtml('#/alerts', 'alerts', 'bell', '到期预警', TV.state.alertCount);
   html += '<div class="tv-nav-group">部门板块</div>';
@@ -49,8 +63,11 @@ function renderSidebar(){
   html += navLinkHtml('#/kb', 'kb', 'book', '资料与知识库');
   html += navLinkHtml('#/settings', 'settings', 'settings', '团队与设置');
   html += '<div class="tv-sidebar-foot"><div class="tv-muted" id="tv-side-user" style="margin-bottom:6px"></div>'
-    + '<button type="button" class="tv-btn tv-btn-ghost" id="tv-logout-btn" style="width:100%">退出登录</button></div>';
+    + '<button type="button" class="tv-btn tv-btn-ghost" id="tv-logout-btn" title="退出登录" style="width:100%">'
+    + ico('arrowRight', 15) + '<span class="tv-nav-label">退出登录</span></button></div>';
   side.innerHTML = html;
+  applySidebarCollapse(side);
+  var fold = $('tv-sidebar-fold'); if(fold) fold.onclick = toggleSidebarCollapse;
   updateUserChip();
   var logout = $('tv-logout-btn'); if(logout) logout.onclick = doLogout;
   var links = side.querySelectorAll('a.tv-nav-item,a.tv-nav-sub');

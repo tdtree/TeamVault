@@ -492,7 +492,11 @@ describe('自定义部门板块、权限隔离与部门记忆', () => {
 
     // 插件目录覆盖全部预置插件
     const catalogCodes = new Set(PLUGIN_CATALOG.map((p) => p.code))
-    expect(catalogCodes.size).toBe(15)
+    expect(catalogCodes.size).toBe(21)
+    expect(catalogCodes.has('private_ledger')).toBe(true)
+    for (const c of ['design_standards', 'design_deliverables', 'design_vendors', 'design_issues', 'design_schedule']) {
+      expect(catalogCodes.has(c)).toBe(true)
+    }
     for (const dept of listDepartments(db)) {
       for (const plugin of dept.enabledPlugins) expect(catalogCodes.has(plugin)).toBe(true)
     }

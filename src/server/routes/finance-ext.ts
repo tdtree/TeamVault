@@ -1,4 +1,4 @@
-import { hasFeature, PERMISSION_DENIED_ERROR } from '../../auth/permissions.js'
+import { hasDepartmentPlugin, hasFeature, PERMISSION_DENIED_ERROR } from '../../auth/permissions.js'
 import type { SessionUserRow } from '../../auth/session.js'
 import { parseMultipart } from '../multipart.js'
 import type { ApiContext, AppContext, Router } from '../http.js'
@@ -257,17 +257,20 @@ export function registerFinanceExtRoutes(router: Router, _ctx: AppContext): void
     const user = ctx.requireUser()
     const today = (ctx.query.get('today') ?? '').trim() || undefined
     const data = listAllExpirations(ctx.db, today)
+    const cats = data.categories
+    if (!hasDepartmentPlugin(ctx.db, user, 'registered_staff')) cats.registeredStaff = []
+    if (!hasDepartmentPlugin(ctx.db, user, 'company_certs')) cats.companyCerts = []
+    if (!hasDepartmentPlugin(ctx.db, user, 'employees')) cats.employees = []
     if (!hasFeature(user, 'can_view_finance')) {
-      const cats = data.categories
       cats.overdueMilestones = []
       cats.overdueInvoices = []
-      data.totalAlerts =
-        cats.registeredStaff.length +
-        cats.companyCerts.length +
-        cats.employees.length +
-        cats.overdueMilestones.length +
-        cats.overdueInvoices.length
     }
+    data.totalAlerts =
+      cats.registeredStaff.length +
+      cats.companyCerts.length +
+      cats.employees.length +
+      cats.overdueMilestones.length +
+      cats.overdueInvoices.length
     ctx.ok(data)
   })
 }

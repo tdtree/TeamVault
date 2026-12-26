@@ -7,9 +7,12 @@ import { createNasLedgerCallback } from '../../ai/ingest.js'
 import { decryptSecret, encryptSecret, getSecretKey } from '../../auth/crypto.js'
 import {
   assertSpaceAccess,
+  canAccessKbDocument,
   canAccessSpace,
+  getAccessibleDepartmentIds,
   getSpaceScope,
   hasFeature,
+  isDefaultMemberUser,
   parseDeptSpaceIds,
   PERMISSION_DENIED_ERROR,
   resolveRealInsideRoot,
@@ -37,6 +40,7 @@ import { parseMultipart } from '../multipart.js'
 import { saveBlobStream } from '../../perf/stream-blob.js'
 import { chunkMarkdown } from '../../kb/chunker.js'
 import {
+  bumpKbVectorEpoch,
   deleteDocument,
   getChunkRows,
   getDocument,
@@ -55,6 +59,64 @@ import type { ApiContext, AppContext, Router } from '../http.js'
 
 const INGEST_MODES = ['kb_only', 'ledger_inbox', 'both']
 const FILE_STATUSES = ['indexed', 'skipped', 'encrypted_skipped', 'ocr_capped', 'error']
+
+function parseDeptIdInput(
+  ctx: ApiContext,
+  raw: unknown,
+  user: SessionUserRow,
+): number | null {
+  if (raw === undefined || raw === null || raw === '' || raw === 'public' || raw === 'null') return null
+  const n = Number(raw)
+  if (!Number.isInteger(n) || n <= 0) throw ctx.fail(400, '无效的归属部门编号')
+  const dept = ctx.db.prepare(`SELECT id, enabled FROM departments WHERE id = ?`).get(n) as
+    | { id: number; enabled: number }
+    | undefined
+  if (!dept || Number(dept.enabled) !== 1) throw ctx.fail(400, `部门板块 #${n} 不存在或已停用`)
+  if (Number(user.is_admin) !== 1 || isDefaultMemberUser(user)) {
+    if (!getAccessibleDepartmentIds(ctx.db, user).includes(n)) {
+      throw ctx.fail(403, PERMISSION_DENIED_ERROR)
+    }
+  }
+  return n
+}
+
+function syncSpacePrimaryDepartment(
+  db: ApiContext['db'],
+  spaceId: number,
+  prevDeptId: number | null,
+  nextDeptId: number | null,
+  now: number,
+): void {
+  if (prevDeptId && prevDeptId !== nextDeptId) {
+    const prev = db
+      .prepare(`SELECT id, nas_space_ids_json FROM departments WHERE id = ?`)
+      .get(prevDeptId) as { id: number; nas_space_ids_json: string } | undefined
+    if (prev) {
+      const filtered = parseDeptSpaceIds(prev.nas_space_ids_json).filter((id) => id !== spaceId)
+      db.prepare(`UPDATE departments SET nas_space_ids_json = ?, updated_at = ? WHERE id = ?`).run(
+        JSON.stringify(filtered),
+        now,
+        prevDeptId,
+      )
+    }
+  }
+  if (nextDeptId) {
+    const next = db
+      .prepare(`SELECT id, nas_space_ids_json FROM departments WHERE id = ?`)
+      .get(nextDeptId) as { id: number; nas_space_ids_json: string } | undefined
+    if (next) {
+      const ids = parseDeptSpaceIds(next.nas_space_ids_json)
+      if (!ids.includes(spaceId)) {
+        ids.push(spaceId)
+        db.prepare(`UPDATE departments SET nas_space_ids_json = ?, updated_at = ? WHERE id = ?`).run(
+          JSON.stringify(ids),
+          now,
+          nextDeptId,
+        )
+      }
+    }
+  }
+}
 
 function asText(value: unknown): string {
   if (typeof value === 'string') return value.trim()
@@ -540,13 +602,23 @@ export function registerSpacesRoutes(router: Router, _appCtx: AppContext): void 
             )
             const remotePassEnc = remotePassRaw ? encryptSecret(remotePassRaw, key) : ''
             const allowCloudOcr = asFlag(folder.allowCloudOcr ?? folder.allow_cloud_ocr, 1)
+            const deptRaw = Array.isArray(folder.departmentIds)
+              ? folder.departmentIds
+              : Array.isArray(folder.department_ids)
+                ? folder.department_ids
+                : []
+            const firstDeptRaw = folder.departmentId ?? folder.department_id ?? deptRaw[0]
+            const primaryDeptId =
+              firstDeptRaw !== undefined && firstDeptRaw !== null && firstDeptRaw !== '' && Number(firstDeptRaw) > 0
+                ? Number(firstDeptRaw)
+                : null
             const info = ctx.db
               .prepare(
                 `INSERT INTO mount_spaces (
                    code, name, host_mount_path, lan_path_prefix, ingest_mode, inbox_hints,
                    allow_cloud_ocr, enabled, last_scan_at, created_at,
-                   source_type, remote_host, remote_share, remote_subpath, remote_user, remote_pass_enc
-                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?)`,
+                   source_type, department_id, remote_host, remote_share, remote_subpath, remote_user, remote_pass_enc
+                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?)`,
               )
               .run(
                 code,
@@ -560,6 +632,7 @@ export function registerSpacesRoutes(router: Router, _appCtx: AppContext): void 
                 asFlag(folder.enabled, 1),
                 now,
                 sourceType,
+                primaryDeptId,
                 remoteHost,
                 remoteShare,
                 remoteSubpath,
@@ -568,11 +641,6 @@ export function registerSpacesRoutes(router: Router, _appCtx: AppContext): void 
               )
             const spaceId = Number(info.lastInsertRowid)
 
-            const deptRaw = Array.isArray(folder.departmentIds)
-              ? folder.departmentIds
-              : Array.isArray(folder.department_ids)
-                ? folder.department_ids
-                : []
             for (const rawDeptId of deptRaw) {
               const deptId = Number(rawDeptId)
               if (!Number.isInteger(deptId) || deptId <= 0) continue
@@ -832,12 +900,13 @@ export function registerSpacesRoutes(router: Router, _appCtx: AppContext): void 
       if (!INGEST_MODES.includes(ingestMode)) {
         throw new Error('入库模式只能为 kb_only、ledger_inbox 或 both')
       }
+      const departmentId = parseDeptIdInput(ctx, body?.department_id ?? body?.departmentId, user)
       const now = ctx.nowMs()
       const info = ctx.db
         .prepare(
           `INSERT INTO mount_spaces (code, name, host_mount_path, lan_path_prefix, ingest_mode,
-             inbox_hints, allow_cloud_ocr, enabled, last_scan_at, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`,
+             inbox_hints, allow_cloud_ocr, enabled, department_id, last_scan_at, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`,
         )
         .run(
           code,
@@ -848,9 +917,11 @@ export function registerSpacesRoutes(router: Router, _appCtx: AppContext): void 
           asText(body?.inbox_hints ?? body?.inboxHints) || 'contract,invoice,payment,quote,expiration',
           asFlag(body?.allow_cloud_ocr ?? body?.allowCloudOcr, 1),
           asFlag(body?.enabled, 1),
+          departmentId,
           now,
         )
       const id = Number(info.lastInsertRowid)
+      syncSpacePrimaryDepartment(ctx.db, id, null, departmentId, now)
       writeAuditLog(
         ctx.db,
         {
@@ -859,12 +930,13 @@ export function registerSpacesRoutes(router: Router, _appCtx: AppContext): void 
           target_type: 'mount_space',
           target_id: id,
           summary: `新建挂载空间 #${id}（${code} / ${name}）`,
-          snapshot: { code, name, ingest_mode: ingestMode },
+          snapshot: { code, name, ingest_mode: ingestMode, department_id: departmentId },
         },
         now,
       )
-      ctx.ok(ctx.db.prepare(`SELECT * FROM mount_spaces WHERE id = ?`).get(id))
+      ctx.ok(sanitizeSpace(ctx.db.prepare(`SELECT * FROM mount_spaces WHERE id = ?`).get(id)))
     } catch (err: any) {
+      if (err?.status) throw err
       throw ctx.fail(400, String(err?.message ?? '新建空间失败'))
     }
   })
@@ -904,11 +976,19 @@ export function registerSpacesRoutes(router: Router, _appCtx: AppContext): void 
         Number(existing.allow_cloud_ocr),
       )
       const enabled = asFlag(body?.enabled, Number(existing.enabled))
+      const prevDeptId =
+        existing.department_id !== undefined && existing.department_id !== null && Number(existing.department_id) > 0
+          ? Number(existing.department_id)
+          : null
+      const hasDeptField = hasOwn(body, 'department_id') || hasOwn(body, 'departmentId')
+      const nextDeptId = hasDeptField
+        ? parseDeptIdInput(ctx, body?.department_id ?? body?.departmentId, user)
+        : prevDeptId
       const now = ctx.nowMs()
       ctx.db
         .prepare(
           `UPDATE mount_spaces SET code = ?, name = ?, host_mount_path = ?, lan_path_prefix = ?,
-             ingest_mode = ?, inbox_hints = ?, allow_cloud_ocr = ?, enabled = ?
+             ingest_mode = ?, inbox_hints = ?, allow_cloud_ocr = ?, enabled = ?, department_id = ?
            WHERE id = ?`,
         )
         .run(
@@ -920,8 +1000,19 @@ export function registerSpacesRoutes(router: Router, _appCtx: AppContext): void 
           inboxHints,
           allowCloudOcr,
           enabled,
+          nextDeptId,
           id,
         )
+      if (hasDeptField && prevDeptId !== nextDeptId) {
+        syncSpacePrimaryDepartment(ctx.db, id, prevDeptId, nextDeptId, now)
+        ctx.db
+          .prepare(
+            `UPDATE kb_documents SET department_id = ?
+             WHERE space_id = ? AND (indexed_file_id IS NOT NULL OR doc_source = 'nas')`,
+          )
+          .run(nextDeptId, id)
+        bumpKbVectorEpoch(ctx.db)
+      }
       writeAuditLog(
         ctx.db,
         {
@@ -930,12 +1021,13 @@ export function registerSpacesRoutes(router: Router, _appCtx: AppContext): void 
           target_type: 'mount_space',
           target_id: id,
           summary: `更新挂载空间 #${id}（${code} / ${name}）`,
-          snapshot: { before: existing, after: { code, name, ingest_mode: ingestMode, enabled } },
+          snapshot: { before: existing, after: { code, name, ingest_mode: ingestMode, enabled, department_id: nextDeptId } },
         },
         now,
       )
-      ctx.ok(ctx.db.prepare(`SELECT * FROM mount_spaces WHERE id = ?`).get(id))
+      ctx.ok(sanitizeSpace(ctx.db.prepare(`SELECT * FROM mount_spaces WHERE id = ?`).get(id)))
     } catch (err: any) {
+      if (err?.status) throw err
       throw ctx.fail(400, String(err?.message ?? '更新空间失败'))
     }
   })
@@ -1158,6 +1250,10 @@ export function registerSpacesRoutes(router: Router, _appCtx: AppContext): void 
   router.add('GET', '/api/kb/docs', async (ctx) => {
     const user = ctx.requireUser()
     const allowedSpaceIds = getSpaceScope(ctx.db, user)
+    const allowedDeptIds =
+      Number(user.is_admin) === 1 && !isDefaultMemberUser(user)
+        ? null
+        : getAccessibleDepartmentIds(ctx.db, user)
     const spaceRaw = ctx.query.get('space_id') ?? ctx.query.get('spaceId')
     let spaceId: number | undefined
     if (spaceRaw) {
@@ -1166,20 +1262,45 @@ export function registerSpacesRoutes(router: Router, _appCtx: AppContext): void 
       if (!canAccessSpace(ctx.db, user, n)) throw ctx.fail(403, PERMISSION_DENIED_ERROR)
       spaceId = n
     }
+    const sourceRaw = asText(ctx.query.get('doc_source') ?? ctx.query.get('source')).toLowerCase()
+    const docSource =
+      sourceRaw === 'nas' || sourceRaw === 'web' || sourceRaw === 'upload' || sourceRaw === 'non_nas'
+        ? sourceRaw
+        : undefined
+    const deptRaw = asText(ctx.query.get('department_id') ?? ctx.query.get('deptId'))
+    let departmentFilter: number | null | 'public' | undefined
+    if (deptRaw === 'public' || deptRaw === 'null') {
+      departmentFilter = 'public'
+    } else if (deptRaw) {
+      const dn = Number(deptRaw)
+      if (!Number.isInteger(dn) || dn <= 0) throw ctx.fail(400, '无效的部门编号')
+      if (allowedDeptIds !== null && !allowedDeptIds.includes(dn)) {
+        ctx.ok([])
+        return
+      }
+      departmentFilter = dn
+    }
     const rawLimit = Number(ctx.query.get('limit') ?? '')
     const rawOffset = Number(ctx.query.get('offset') ?? '')
     const docs = listDocuments(ctx.db, {
       allowedSpaceIds,
+      allowedDeptIds,
       space_id: spaceId,
+      department_id: departmentFilter,
+      doc_source: docSource,
       search: ctx.query.get('search') ?? undefined,
     })
     const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(500, Math.floor(rawLimit)) : docs.length
     const offset = Number.isFinite(rawOffset) && rawOffset > 0 ? Math.floor(rawOffset) : 0
-    const withFlags = docs.map((d: any) => ({
-      ...d,
-      read_only: d.indexed_file_id !== null && d.indexed_file_id !== undefined,
-      editable: d.indexed_file_id === null || d.indexed_file_id === undefined,
-    }))
+    const withFlags = docs.map((d: any) => {
+      const isNas = d.indexed_file_id !== null && d.indexed_file_id !== undefined
+      return {
+        ...d,
+        doc_source: d.doc_source || (isNas ? 'nas' : 'web'),
+        read_only: isNas,
+        editable: !isNas,
+      }
+    })
     ctx.ok(withFlags.slice(offset, offset + limit))
   })
 
@@ -1203,6 +1324,11 @@ export function registerSpacesRoutes(router: Router, _appCtx: AppContext): void 
         spaceId = Number(getManualPublicSpace(ctx.db).id)
         if (!canAccessSpace(ctx.db, user, spaceId)) throw ctx.fail(403, PERMISSION_DENIED_ERROR)
       }
+      const departmentId = parseDeptIdInput(
+        ctx,
+        body?.department_id ?? body?.departmentId,
+        user,
+      )
       const category = asText(body?.category) || '通用'
       const sourcePath = asText(body?.source_path ?? body?.sourcePath) || 'manual'
       const now = ctx.nowMs()
@@ -1214,6 +1340,8 @@ export function registerSpacesRoutes(router: Router, _appCtx: AppContext): void 
         {
           space_id: spaceId,
           indexed_file_id: null,
+          department_id: departmentId,
+          doc_source: 'web',
           title,
           category,
           source_path: sourcePath,
@@ -1252,7 +1380,7 @@ export function registerSpacesRoutes(router: Router, _appCtx: AppContext): void 
     const existing = getDocument(ctx.db, docId)
     if (!existing) throw ctx.fail(404, `知识库文档 #${docId} 不存在`)
     const doc = existing.doc as KbDocumentRow
-    if (!canAccessSpace(ctx.db, user, Number(doc.space_id))) throw ctx.fail(403, PERMISSION_DENIED_ERROR)
+    if (!canAccessKbDocument(ctx.db, user, doc)) throw ctx.fail(403, PERMISSION_DENIED_ERROR)
     // NAS 挂载文档严格只读：任何角色（含管理员）都禁止在线改写
     if (doc.indexed_file_id !== null && doc.indexed_file_id !== undefined) {
       throw ctx.fail(403, 'NAS 挂载文档为只读，禁止在线编辑')
@@ -1273,6 +1401,10 @@ export function registerSpacesRoutes(router: Router, _appCtx: AppContext): void 
         if (!canAccessSpace(ctx.db, user, n)) throw ctx.fail(403, PERMISSION_DENIED_ERROR)
         spaceId = n
       }
+      const hasDept = hasOwn(body, 'department_id') || hasOwn(body, 'departmentId')
+      const departmentId = hasDept
+        ? parseDeptIdInput(ctx, body?.department_id ?? body?.departmentId, user)
+        : (doc.department_id ?? null)
       const category = hasOwn(body, 'category') ? asText(body.category) || '通用' : doc.category
       const sourcePath = hasOwn(body, 'source_path') || hasOwn(body, 'sourcePath')
         ? asText(body?.source_path ?? body?.sourcePath) || 'manual'
@@ -1284,6 +1416,7 @@ export function registerSpacesRoutes(router: Router, _appCtx: AppContext): void 
         title: doc.title,
         category: doc.category,
         space_id: Number(doc.space_id),
+        department_id: doc.department_id ?? null,
         source_path: doc.source_path,
         enabled: Number(doc.enabled),
         content_hash: doc.content_hash,
@@ -1292,6 +1425,7 @@ export function registerSpacesRoutes(router: Router, _appCtx: AppContext): void 
         title,
         category,
         space_id: spaceId,
+        department_id: departmentId,
         source_path: sourcePath,
         enabled,
         content_hash: contentHash,
@@ -1302,7 +1436,7 @@ export function registerSpacesRoutes(router: Router, _appCtx: AppContext): void 
         updateDocumentMetaOnly(
           ctx.db,
           docId,
-          { space_id: spaceId, title, category, source_path: sourcePath, enabled },
+          { space_id: spaceId, department_id: departmentId, title, category, source_path: sourcePath, enabled },
           now,
         )
         writeAuditLog(
@@ -1337,6 +1471,8 @@ export function registerSpacesRoutes(router: Router, _appCtx: AppContext): void 
         {
           space_id: spaceId,
           indexed_file_id: doc.indexed_file_id,
+          department_id: departmentId,
+          doc_source: (doc.doc_source as any) || 'web',
           title,
           category,
           source_path: sourcePath,
@@ -1384,7 +1520,10 @@ export function registerSpacesRoutes(router: Router, _appCtx: AppContext): void 
       | KbChunkRow
       | undefined
     if (!existing) throw ctx.fail(404, `知识库切片 #${chunkId} 不存在`)
-    if (!canAccessSpace(ctx.db, user, Number(existing.space_id))) {
+    const parentDoc = ctx.db
+      .prepare(`SELECT space_id, department_id FROM kb_documents WHERE id = ?`)
+      .get(Number(existing.doc_id)) as { space_id: number; department_id?: number | null } | undefined
+    if (!canAccessKbDocument(ctx.db, user, parentDoc ?? { space_id: Number(existing.space_id) })) {
       throw ctx.fail(403, PERMISSION_DENIED_ERROR)
     }
     const body = await ctx.readJson()
@@ -1455,7 +1594,7 @@ export function registerSpacesRoutes(router: Router, _appCtx: AppContext): void 
     const existing = getDocument(ctx.db, docId)
     if (!existing) throw ctx.fail(404, `知识库文档 #${docId} 不存在`)
     const doc = existing.doc as KbDocumentRow
-    if (!canAccessSpace(ctx.db, user, Number(doc.space_id))) throw ctx.fail(403, PERMISSION_DENIED_ERROR)
+    if (!canAccessKbDocument(ctx.db, user, doc)) throw ctx.fail(403, PERMISSION_DENIED_ERROR)
     if (doc.indexed_file_id !== null && doc.indexed_file_id !== undefined) {
       throw ctx.fail(403, 'NAS 挂载文档为只读，禁止删除')
     }
@@ -1481,12 +1620,12 @@ export function registerSpacesRoutes(router: Router, _appCtx: AppContext): void 
     const docId = parseId(ctx)
     const existing = getDocument(ctx.db, docId)
     if (!existing) throw ctx.fail(404, `知识库文档 #${docId} 不存在`)
-    if (!canAccessSpace(ctx.db, user, Number(existing.doc.space_id))) {
+    if (!canAccessKbDocument(ctx.db, user, existing.doc)) {
       throw ctx.fail(403, PERMISSION_DENIED_ERROR)
     }
     const d: any = existing.doc
     const readOnly = d.indexed_file_id !== null && d.indexed_file_id !== undefined
-    ctx.ok({ ...d, read_only: readOnly, editable: !readOnly })
+    ctx.ok({ ...d, doc_source: d.doc_source || (readOnly ? 'nas' : 'web'), read_only: readOnly, editable: !readOnly })
   })
 
   router.add('GET', '/api/kb/docs/:id/chunks', async (ctx) => {
@@ -1494,7 +1633,7 @@ export function registerSpacesRoutes(router: Router, _appCtx: AppContext): void 
     const docId = parseId(ctx)
     const existing = getDocument(ctx.db, docId)
     if (!existing) throw ctx.fail(404, `知识库文档 #${docId} 不存在`)
-    if (!canAccessSpace(ctx.db, user, Number(existing.doc.space_id))) {
+    if (!canAccessKbDocument(ctx.db, user, existing.doc)) {
       throw ctx.fail(403, PERMISSION_DENIED_ERROR)
     }
     ctx.ok(strippedChunks(ctx, docId))

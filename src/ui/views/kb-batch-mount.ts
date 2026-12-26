@@ -19,8 +19,9 @@ kbBatchMountModal=function(){
    +'<div class="tv-row" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><button type="button" class="tv-btn tv-btn-primary" id="bmBrowse">浏览目录</button><button type="button" class="tv-btn tv-btn-ghost" id="bmSelectFiles">全选本层文件</button><span class="tv-muted" id="bmSelCount">已选 0 个文件夹、0 个文件</span></div>'
    +'<div class="tv-row" id="bmCrumbs" style="display:flex;gap:4px;align-items:center;flex-wrap:wrap"></div>'
    +'<div class="tv-list" id="bmDirs" style="max-height:260px;overflow:auto;border:1px solid var(--border);border-radius:8px;padding:6px"><p class="tv-muted">点「浏览目录」开始选择要挂载的文件夹或要导入的文件。</p></div>'
-   +'<div class="tv-grid" style="display:grid;gap:8px;grid-template-columns:repeat(auto-fit,minmax(220px,1fr))"><div><div class="tv-muted" style="margin-bottom:4px">归属部门板块</div><div class="tv-row" style="display:flex;gap:8px;flex-wrap:wrap">'
-   +(depts.length?depts.map(function(d){return '<label class="tv-row" style="display:flex;gap:4px;align-items:center"><input type="checkbox" data-bm-dept="'+esc(d.id)+'"><span>'+esc(d.name||d.code||('部门 #'+d.id))+'</span></label>'}).join(''):'<span class="tv-muted">暂无部门板块，可稍后在设置中授权。</span>')
+   +'<div class="tv-grid" style="display:grid;gap:8px;grid-template-columns:repeat(auto-fit,minmax(220px,1fr))"><div><div class="tv-muted" style="margin-bottom:4px">归属部门板块（必选其一）</div><div class="tv-row" style="display:flex;gap:8px;flex-wrap:wrap">'
+   +'<label class="tv-row" style="display:flex;gap:4px;align-items:center"><input type="checkbox" id="bmPublic"><span>全员公共</span></label>'
+   +(depts.length?depts.map(function(d){return '<label class="tv-row" style="display:flex;gap:4px;align-items:center"><input type="checkbox" data-bm-dept="'+esc(d.id)+'"><span>'+esc(d.name||d.code||('部门 #'+d.id))+'</span></label>'}).join(''):'<span class="tv-muted">暂无部门板块。</span>')
    +'</div></div><label class="tv-row"><span class="tv-muted">工作模式</span><select class="tv-select" id="bmModeSel">'
    +'<option value="'+esc(MODE_SEARCH)+'">仅查资料</option><option value="'+esc(MODE_LEDGER)+'">自动识别入账</option><option value="'+esc(MODE_BOTH)+'">资料与入账双开启</option></select></label></div>'
    +'</div><div class="tv-row" style="margin-top:10px"><button type="button" class="tv-btn tv-btn-primary" id="bmSubmit">一键批量挂载</button></div>';
@@ -91,7 +92,9 @@ kbBatchMountModal=function(){
     var submit=t.closest('#bmSubmit');if(!submit)return;
     var fkeys=Object.keys(bm.selectedFolders),fikeys=Object.keys(bm.selectedFiles);
     if(!fkeys.length&&!fikeys.length){TV.toast('请先勾选至少一个文件夹或文件','warn');return}
-    var deptIds=$$('[data-bm-dept]',content).filter(function(x){return x.checked}).map(function(x){return Number(x.getAttribute('data-bm-dept'))}).filter(function(n){return n>0});
+    var isPub=Boolean($('#bmPublic',content)&&$('#bmPublic',content).checked);
+    var deptIds=isPub?[]:$$('[data-bm-dept]',content).filter(function(x){return x.checked}).map(function(x){return Number(x.getAttribute('data-bm-dept'))}).filter(function(n){return n>0});
+    if(!isPub&&!deptIds.length){TV.toast('请选择归属部门或勾选「全员公共」','warn');return}
     var mode=val('#bmModeSel')||MODE_SEARCH;
     var folders=fkeys.map(function(key){
       var it=bm.selectedFolders[key]||{};var f={name:it.name||'目录',ingestMode:mode,departmentIds:deptIds};

@@ -620,6 +620,129 @@ CREATE TABLE IF NOT EXISTS workspace_files (
   created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_workspace_files_dept ON workspace_files(department_id, is_latest, updated_at DESC);
+
+-- ==================== 9. Phase 2 财务工作簿：委外分包与 ZBJY 私账流水 ====================
+CREATE TABLE IF NOT EXISTS contract_subcontracts (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  contract_id INTEGER NOT NULL REFERENCES contracts(id) ON DELETE CASCADE,
+  vendor_name TEXT NOT NULL,
+  specialty TEXT NOT NULL DEFAULT '',
+  subcontract_amount REAL NOT NULL DEFAULT 0,
+  paid_amount REAL NOT NULL DEFAULT 0,
+  invoiced_amount REAL NOT NULL DEFAULT 0,
+  status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','completed','terminated')),
+  contract_source_ref TEXT NOT NULL DEFAULT '',
+  invoice_source_ref TEXT NOT NULL DEFAULT '',
+  note TEXT NOT NULL DEFAULT '',
+  created_by TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_subcontracts_contract ON contract_subcontracts(contract_id);
+
+CREATE TABLE IF NOT EXISTS private_ledger_entries (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  department_id INTEGER NOT NULL REFERENCES departments(id) ON DELETE CASCADE,
+  entry_date TEXT NOT NULL,
+  direction TEXT NOT NULL CHECK(direction IN ('in','out')),
+  account_name TEXT NOT NULL DEFAULT '默认账户',
+  category TEXT NOT NULL DEFAULT '日常',
+  amount REAL NOT NULL,
+  counterparty TEXT NOT NULL DEFAULT '',
+  summary TEXT NOT NULL DEFAULT '',
+  project_tag TEXT NOT NULL DEFAULT '',
+  source_ref TEXT NOT NULL DEFAULT '',
+  note TEXT NOT NULL DEFAULT '',
+  created_by TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_private_ledger_dept_date ON private_ledger_entries(department_id, entry_date DESC, id DESC);
+
+-- ==================== 10. Phase 3 设计部 5 大业务模块 ====================
+CREATE TABLE IF NOT EXISTS design_standards (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  department_id INTEGER NOT NULL REFERENCES departments(id) ON DELETE CASCADE,
+  code TEXT NOT NULL,
+  name TEXT NOT NULL,
+  discipline TEXT NOT NULL DEFAULT '综合',
+  status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','deprecated')),
+  effective_date TEXT NOT NULL DEFAULT '',
+  source_ref TEXT NOT NULL DEFAULT '',
+  note TEXT NOT NULL DEFAULT '',
+  created_by TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_design_standards_dept ON design_standards(department_id, status, discipline);
+
+CREATE TABLE IF NOT EXISTS design_deliverables (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  department_id INTEGER NOT NULL REFERENCES departments(id) ON DELETE CASCADE,
+  project_name TEXT NOT NULL,
+  stage TEXT NOT NULL DEFAULT '施工图',
+  discipline TEXT NOT NULL DEFAULT '综合',
+  file_name TEXT NOT NULL,
+  version_label TEXT NOT NULL DEFAULT '',
+  source_ref TEXT NOT NULL DEFAULT '',
+  note TEXT NOT NULL DEFAULT '',
+  created_by TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_design_deliv_dept ON design_deliverables(department_id, project_name, stage, discipline);
+
+CREATE TABLE IF NOT EXISTS design_vendors (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  department_id INTEGER NOT NULL REFERENCES departments(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  specialties TEXT NOT NULL DEFAULT '',
+  quote_ref TEXT NOT NULL DEFAULT '',
+  rating REAL NOT NULL DEFAULT 0,
+  contact TEXT NOT NULL DEFAULT '',
+  portfolio_ref TEXT NOT NULL DEFAULT '',
+  contract_ref TEXT NOT NULL DEFAULT '',
+  note TEXT NOT NULL DEFAULT '',
+  created_by TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_design_vendors_dept ON design_vendors(department_id, name);
+
+CREATE TABLE IF NOT EXISTS design_issues (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  department_id INTEGER NOT NULL REFERENCES departments(id) ON DELETE CASCADE,
+  discipline TEXT NOT NULL DEFAULT '综合',
+  project_name TEXT NOT NULL DEFAULT '',
+  symptom TEXT NOT NULL,
+  solution TEXT NOT NULL DEFAULT '',
+  tags TEXT NOT NULL DEFAULT '',
+  detail_ref TEXT NOT NULL DEFAULT '',
+  compare_ref TEXT NOT NULL DEFAULT '',
+  note TEXT NOT NULL DEFAULT '',
+  created_by TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_design_issues_dept ON design_issues(department_id, discipline, project_name);
+
+CREATE TABLE IF NOT EXISTS design_tasks (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  department_id INTEGER NOT NULL REFERENCES departments(id) ON DELETE CASCADE,
+  project_name TEXT NOT NULL,
+  task_title TEXT NOT NULL,
+  assignee TEXT NOT NULL,
+  discipline TEXT NOT NULL DEFAULT '综合',
+  start_date TEXT NOT NULL,
+  end_date TEXT NOT NULL,
+  load_status TEXT NOT NULL DEFAULT 'normal' CHECK(load_status IN ('normal','busy','overload','done')),
+  nas_ref TEXT NOT NULL DEFAULT '',
+  note TEXT NOT NULL DEFAULT '',
+  created_by TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_design_tasks_dept ON design_tasks(department_id, assignee, start_date);
 `
 
 // 旧库缺列清单（幂等 ALTER TABLE 迁移；chat_base_url 用空默认值以便从旧列复制）
@@ -660,11 +783,18 @@ const CHAT_SESSIONS_MIGRATE_COLUMNS: Array<[string, string]> = [
 // V1.2 增量列（全部幂等 ALTER TABLE）
 const MOUNT_SPACES_MIGRATE_COLUMNS: Array<[string, string]> = [
   ['source_type', `TEXT NOT NULL DEFAULT 'local'`],
+  ['department_id', `INTEGER`],
   ['remote_host', `TEXT NOT NULL DEFAULT ''`],
   ['remote_share', `TEXT NOT NULL DEFAULT ''`],
   ['remote_subpath', `TEXT NOT NULL DEFAULT ''`],
   ['remote_user', `TEXT NOT NULL DEFAULT ''`],
   ['remote_pass_enc', `TEXT NOT NULL DEFAULT ''`],
+]
+
+// 知识文档强制归属部门与来源分流（nas / web / upload）
+const KB_DOCUMENTS_MIGRATE_COLUMNS: Array<[string, string]> = [
+  ['department_id', `INTEGER`],
+  ['doc_source', `TEXT NOT NULL DEFAULT 'web'`],
 ]
 
 const USER_DEPARTMENTS_MIGRATE_COLUMNS: Array<[string, string]> = [
@@ -766,6 +896,42 @@ function migrateLegacySettings(db: Db): void {
   ).run()
 }
 
+// 旧库回填文档来源标记与空间主归属部门（幂等）
+function migrateDocSourceAndSpaceDept(db: Db): void {
+  db.prepare(
+    `UPDATE kb_documents SET doc_source = 'nas'
+     WHERE indexed_file_id IS NOT NULL AND (doc_source IS NULL OR doc_source != 'nas')`,
+  ).run()
+  db.prepare(
+    `UPDATE kb_documents SET doc_source = 'web'
+     WHERE indexed_file_id IS NULL AND (doc_source IS NULL OR doc_source = '')`,
+  ).run()
+  const spaces = db
+    .prepare(`SELECT id FROM mount_spaces WHERE department_id IS NULL`)
+    .all() as Array<{ id: number }>
+  if (spaces.length === 0) return
+  const unmapped = new Set(spaces.map((s) => Number(s.id)))
+  const depts = db
+    .prepare(`SELECT id, nas_space_ids_json FROM departments WHERE enabled = 1 ORDER BY sort_order ASC, id ASC`)
+    .all() as Array<{ id: number; nas_space_ids_json: string }>
+  const upd = db.prepare(`UPDATE mount_spaces SET department_id = ? WHERE id = ? AND department_id IS NULL`)
+  for (const dept of depts) {
+    let ids: unknown
+    try {
+      ids = JSON.parse(String(dept.nas_space_ids_json ?? '[]'))
+    } catch {
+      continue
+    }
+    if (!Array.isArray(ids)) continue
+    for (const raw of ids) {
+      const sid = Number(raw)
+      if (!unmapped.has(sid)) continue
+      upd.run(Number(dept.id), sid)
+      unmapped.delete(sid)
+    }
+  }
+}
+
 // 幂等建表 + 旧库迁移 + 内置数据（manual_public 空间 + app_settings id=1）
 export function initSchema(db: Db, now: number = Date.now()): void {
   db.exec(SCHEMA_DDL)
@@ -776,6 +942,7 @@ export function initSchema(db: Db, now: number = Date.now()): void {
   ensureColumns(db, 'mount_spaces', MOUNT_SPACES_MIGRATE_COLUMNS)
   ensureColumns(db, 'user_departments', USER_DEPARTMENTS_MIGRATE_COLUMNS)
   ensureColumns(db, 'kb_documents', VERSION_CHAIN_MIGRATE_COLUMNS)
+  ensureColumns(db, 'kb_documents', KB_DOCUMENTS_MIGRATE_COLUMNS)
   ensureColumns(db, 'company_certs', VERSION_CHAIN_MIGRATE_COLUMNS)
   ensureColumns(db, 'registered_staff', VERSION_CHAIN_MIGRATE_COLUMNS)
   ensureColumns(db, 'quotes', FLEX_META_MIGRATE_COLUMNS)
@@ -786,8 +953,23 @@ export function initSchema(db: Db, now: number = Date.now()): void {
     ['line_items_json', `TEXT NOT NULL DEFAULT '[]'`],
     ['extra_fields_json', `TEXT NOT NULL DEFAULT '{}'`],
   ])
+  ensureColumns(db, 'contract_milestones', [
+    ['ratio_pct', `REAL`],
+    ['actual_amount', `REAL`],
+    ['paid_date', `TEXT NOT NULL DEFAULT ''`],
+    ['source_ref', `TEXT NOT NULL DEFAULT ''`],
+  ])
+  ensureColumns(db, 'invoices', [
+    ['invoice_type', `TEXT NOT NULL DEFAULT '普通发票'`],
+    ['tax_rate', `TEXT NOT NULL DEFAULT ''`],
+  ])
   ensurePendingDraftsAllowsCustom(db)
   migrateDepartmentRoles(db)
+  migrateDocSourceAndSpaceDept(db)
+  db.exec(
+    `CREATE INDEX IF NOT EXISTS idx_kb_docs_dept_source ON kb_documents(department_id, doc_source);
+     CREATE INDEX IF NOT EXISTS idx_mount_spaces_dept ON mount_spaces(department_id);`,
+  )
   seedDefaults(db, now)
   migrateLegacySettings(db)
 }

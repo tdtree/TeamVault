@@ -16,34 +16,57 @@ function kbStatsText(s){
   return '已生效 '+Number(fs.indexed||0)+' / 文件 '+Number(fs.total||0)+' · 加密跳过 '+Number(fs[ST_ENCRYPTED]||0)+' · 超页待识字 '+Number(fs[ST_CAPPED]||0)+' · 失败 '+Number(fs.error||0);
 }
 function kbSpaceCardHtml(s){
-  var html='<div class="tv-card" data-space-card="'+esc(s.id)+'">';
+  var sel=Number(kbState.selectedSpaceId)===Number(s.id);
+  var html='<div class="tv-card tv-space-row'+(sel?' selected':'')+'" data-space-card="'+esc(s.id)+'" style="padding:8px 12px">';
   html+='<div class="tv-row" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><b>'+esc(s.name||'')+'</b>'+kbModeBadge(s.ingest_mode);
   html+='<span class="tv-badge '+(Number(s.enabled)?'green':'red')+'">'+(Number(s.enabled)?'已启用':'已停用')+'</span><span class="tv-badge">'+(Number(s[F_ALLOW_OCR])?'允许云端识字':'仅解析文本层')+'</span><span style="flex:1"></span>';
-  html+='<button type="button" class="tv-btn tv-btn-primary" data-sp-scan="'+esc(s.id)+'">立即同步</button>'
-   +'<button type="button" class="tv-btn tv-btn-ghost" data-sp-explore="'+esc(s.id)+'">浏览文件</button>'
-   +'<button type="button" class="tv-btn tv-btn-ghost" data-sp-files="'+esc(s.id)+'">状态清单</button>';
-  if(can('is_admin'))html+='<button type="button" class="tv-btn tv-btn-ghost" data-sp-edit="'+esc(s.id)+'">编辑</button>';
-  html+='</div><div class="tv-muted" style="display:flex;gap:12px;flex-wrap:wrap;margin-top:6px"><span>编码：'+esc(s.code||'')+'</span><span>路径：'+esc(s.host_mount_path||'（网页文档空间）')+'</span>'
-   +(s.lan_path_prefix?('<span>局域网前缀：'+esc(s.lan_path_prefix)+'</span>'):'')
+  html+='<button type="button" class="tv-btn tv-btn-primary tv-btn-sm" data-sp-scan="'+esc(s.id)+'">立即同步</button>'
+   +'<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-sp-explore="'+esc(s.id)+'">浏览文件</button>'
+   +'<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-sp-files="'+esc(s.id)+'">状态清单</button>';
+  if(can('is_admin'))html+='<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-sp-edit="'+esc(s.id)+'">设置</button>';
+  html+='</div><div class="tv-muted" style="display:flex;gap:12px;flex-wrap:wrap;margin-top:4px"><span>路径：'+esc(s.host_mount_path||'（站内文档库）')+'</span>'
    +'<span>上次同步：'+esc(fmtTime(s.last_scan_at))+'</span><span data-sp-count="'+esc(s.id)+'">'+esc(kbStatsText(s))+'</span></div>';
   return html+'<div data-sp-files-box="'+esc(s.id)+'"></div></div>';
+}
+function kbRenderSpacesList(){
+  var box=$('#kbSpaceList');if(!box)return;
+  var filter=String(kbState.spaceDeptFilter||'');
+  var list=(kbState.spaces||[]).filter(function(s){
+    var did=s&&s.department_id?Number(s.department_id):0;
+    if(!filter)return true;
+    if(filter==='public')return did<=0;
+    return did===Number(filter);
+  });
+  if(!list.length){box.innerHTML='<div class="tv-card"><p class="tv-muted">当前筛选下没有可访问的挂载空间。</p></div>';return}
+  var groups={},order=[];
+  list.forEach(function(s){
+    var did=s&&s.department_id?String(s.department_id):'public';
+    if(!groups[did]){groups[did]=[];order.push(did)}
+    groups[did].push(s);
+  });
+  order.sort(function(a,b){if(a==='public')return 1;if(b==='public')return -1;return Number(a)-Number(b)});
+  box.innerHTML=order.map(function(k){
+    var label=k==='public'?'全员公共':kbDeptName(k);
+    return '<details open class="tv-dept-group"><summary><span>'+esc(label)+'</span><span class="tv-badge">'+groups[k].length+'</span></summary>'
+      +'<div class="tv-dept-group-body">'+groups[k].map(kbSpaceCardHtml).join('')+'</div></details>';
+  }).join('');
 }
 async function kbLoadSpaces(){
   var box=$('#kbSpaceList');if(!box)return;
   try{
     var res=await TV.api('GET','/api/spaces');
-    var list=Array.isArray(res)?res:((res&&(res.spaces||res.items))||[]);
-    kbState.spaces=list;
-    if(!list.length){box.innerHTML='<div class="tv-card"><p class="tv-muted">还没有可访问的挂载空间，请联系管理员为你勾选可访问的 NAS 空间。</p></div>';return}
-    box.innerHTML=list.map(kbSpaceCardHtml).join('');
+    kbState.spaces=Array.isArray(res)?res:((res&&(res.spaces||res.items))||[]);
+    kbRenderSpacesList();
   }catch(e){box.innerHTML='<p class="tv-error">空间加载失败：'+esc(e.message||'')+'</p>'}
 }
 function kbSpaceModal(space){
   var isEdit=Boolean(space&&space.id),s=space||{ingest_mode:MODE_SEARCH,enabled:1,inbox_hints:''};
   if(!space)s[F_ALLOW_OCR]=1;
   var cur=s.ingest_mode||MODE_SEARCH;
+  var curDept=isEdit?(s.department_id?String(s.department_id):'public'):'';
   function opt(val,label){return '<option value="'+esc(val)+'"'+(cur===val?' selected':'')+'>'+label+'</option>'}
   var html='<div class="tv-grid" style="display:grid;gap:8px">'
+   +'<label class="tv-row"><span class="tv-muted">归属部门（必选）</span><select class="tv-select" data-k="department_id">'+kbDeptOptsHtml(curDept,true,'')+'</select></label>'
    +'<label class="tv-row"><span class="tv-muted">空间编码（字母、数字、下划线）</span><input class="tv-input" data-k="code" value="'+esc(s.code||'')+'"></label><label class="tv-row"><span class="tv-muted">空间名称</span><input class="tv-input" data-k="name" value="'+esc(s.name||'')+'"></label>'
    +'<label class="tv-row"><span class="tv-muted">只读挂载路径（纯网页文档可留空）</span><input class="tv-input" data-k="host_mount_path" value="'+esc(s.host_mount_path||'')+'"></label><label class="tv-row"><span class="tv-muted">局域网路径前缀（复制路径时用）</span><input class="tv-input" data-k="lan_path_prefix" value="'+esc(s.lan_path_prefix||'')+'"></label>'
    +'<label class="tv-row"><span class="tv-muted">空间模式</span><select class="tv-select" data-k="ingest_mode">'+opt(MODE_SEARCH,'仅查资料')+opt(MODE_LEDGER,'自动识别入账')+opt(MODE_BOTH,'资料与入账双开启')+'</select></label><label class="tv-row"><span class="tv-muted">入库提示（英文逗号分隔，可留空）</span><input class="tv-input" data-k="inbox_hints" value="'+esc(s.inbox_hints||'')+'"></label>'
@@ -54,6 +77,8 @@ function kbSpaceModal(space){
   btn.onclick=function(){
     var payload={};
     $$('[data-k]',content).forEach(function(inp){payload[inp.getAttribute('data-k')]=String(inp.value||'').trim()});
+    if(!payload.department_id){TV.toast('请选择归属部门（或全员公共）','warn');return}
+    payload.department_id=payload.department_id==='public'?null:Number(payload.department_id);
     var allow=content.querySelector('#kbSpAllowOcr'),enabled=content.querySelector('#kbSpEnabled');
     payload[F_ALLOW_OCR]=allow&&allow.checked?1:0;payload.enabled=enabled&&enabled.checked?1:0;
     if(!payload.code||!payload.name){TV.toast('请填写空间编码与名称','warn');return}

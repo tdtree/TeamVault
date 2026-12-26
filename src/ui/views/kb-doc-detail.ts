@@ -64,15 +64,13 @@ function kbDocRenewModal(){
     +'<label class="tv-model-row"><span class="tv-muted">生效日期</span><input class="tv-input" type="date" data-kdr="effective_date"></label>'
     +'<label class="tv-model-row"><span class="tv-muted">换版说明（可选）</span><input class="tv-input" data-kdr="note" placeholder="例如 更新制度条款"></label>'
     +'</div><div class="tv-row" style="margin-top:10px"><button type="button" class="tv-btn tv-btn-primary" id="kdRenewSave">保存新版本</button></div>';
-  var content=TV.modal('更新换版 · '+(doc.title||''),html);if(!content)return;
-  var btn=content.querySelector('#kdRenewSave');if(!btn)return;
+  var content=TV.modal('更新换版 · '+(doc.title||''),html);if(!content)return;var btn=content.querySelector('#kdRenewSave');if(!btn)return;
   btn.onclick=function(){
     var payload={};$$('[data-kdr]',content).forEach(function(el){payload[el.getAttribute('data-kdr')]=String(el.value||'').trim()});
     btn.disabled=true;btn.textContent='正在生成…';
     TV.api('POST','/api/kb/docs/'+doc.id+'/renew',payload).then(function(res){
       TV.closeModal();TV.toast('已生成新版本，旧版自动归档','ok');
-      var newId=res&&res.id?Number(res.id):Number(doc.id);
-      kbLoadDocs().then(function(){kbDocOpen(newId)});
+      kbLoadDocs().then(function(){kbDocOpen(res&&res.id?Number(res.id):Number(doc.id))});
     }).catch(function(e){btn.disabled=false;btn.textContent='保存新版本';TV.toast((e&&e.message)||'换版失败','err')});
   };
 }
@@ -108,10 +106,9 @@ function kbNasDetailHtml(d,spaceName){
   if(d.file_mtime_date)html+='<span class="tv-muted">资料日期：'+esc(d.file_mtime_date)+'</span>';
   html+='</div><div class="tv-muted" style="margin-top:4px;word-break:break-all">来源路径：'+esc(d.source_path||'未记录')+'</div>';
   html+='<div class="tv-row" style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px">';
-  html+='<a class="tv-btn tv-btn-primary" href="'+esc(kbPreviewHref(d,false))+'" target="_blank" rel="noopener">查看原件</a>';
-  html+='<button type="button" class="tv-btn tv-btn-primary" data-kd-preview="1">预览</button>';
-  html+='<a class="tv-btn tv-btn-ghost" href="'+esc(kbPreviewHref(d,true))+'" target="_blank" rel="noopener" download>下载原件</a>';
-  html+='<button type="button" class="tv-btn tv-btn-ghost" data-kd-copy="1">复制局域网路径</button></div>';
+  html+='<button type="button" class="tv-btn tv-btn-primary tv-btn-sm" data-kd-preview="1">查看原件</button>'
+   +'<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-kd-copy="1">复制局域网路径</button>'
+   +'<a class="tv-btn tv-btn-ghost tv-btn-sm" href="'+esc(kbPreviewHref(d,true))+'" target="_blank" rel="noopener" download>下载原件</a></div>';
   if(lan)html+='<div class="tv-muted" style="margin-top:6px;word-break:break-all">局域网路径：'+esc(lan)+'</div>';
   else html+='<div class="tv-muted" style="margin-top:6px">该空间还没有配置局域网路径前缀，复制前请先让管理员在空间设置里填写。</div>';
   html+='<div class="tv-muted" style="margin-top:10px">提取的 Markdown 原文</div>';
@@ -138,7 +135,9 @@ function kbDocEditHtml(d,spaces){
     +'<input class="tv-input" data-kd="title" style="flex:1;min-width:140px" value="'+esc(d.title||'')+'"></label>';
   html+='<label class="tv-row" style="display:flex;gap:6px;align-items:center"><span class="tv-muted" style="min-width:64px">分类</span>'
     +'<input class="tv-input" data-kd="category" list="kbDocCatList" style="flex:1;min-width:140px" value="'+esc(d.category||'通用')+'">'+catList+'</label>';
-  html+='<label class="tv-row" style="display:flex;gap:6px;align-items:center"><span class="tv-muted" style="min-width:64px">所属空间</span>'
+  html+='<label class="tv-row" style="display:flex;gap:6px;align-items:center"><span class="tv-muted" style="min-width:64px">归属部门</span>'
+    +'<select class="tv-select" data-kd="department_id" style="flex:1;min-width:140px">'+kbDeptOptsHtml(d.department_id?String(d.department_id):'public',false,'')+'</select></label>'
+    +'<label class="tv-row" style="display:flex;gap:6px;align-items:center"><span class="tv-muted" style="min-width:64px">所属空间</span>'
     +'<select class="tv-select" data-kd="space_id" style="flex:1;min-width:140px">'+kbSpaceOptionsHtml(d.space_id,spaces)+'</select></label>';
   html+='<label class="tv-row" style="display:flex;gap:6px;align-items:flex-start"><span class="tv-muted" style="min-width:64px">正文</span>'
     +'<textarea class="tv-textarea" data-kd="content_md" rows="16" style="flex:1;width:100%;min-width:140px;min-height:280px;background:var(--surface-2);color:var(--text)">'+esc(d.content_md||'')+'</textarea></label>';
@@ -158,12 +157,9 @@ function kbDocDetailHtml(doc){
 function kbRenderDetail(){
   var box=$('#kbDocDetail');if(!box)return;
   var doc=kbState.active;
-  if(!doc){box.innerHTML='<p class="tv-muted">点击左侧文档查看正文；网页手写文档可直接在这里修改，来自 NAS 挂载的资料只能只读查看。</p>';return}
+  if(!doc){box.innerHTML='<p class="tv-muted">点击左侧文档查看正文；网页手写文档可直接修改。</p>';return}
   var spaces=(TV.state&&TV.state.spaces)||[];
-  if(!spaces.length&&!kbState.spacesTried){
-    kbState.spacesTried=true;box.innerHTML=kbDocDetailHtml(doc);
-    kbEnsureSpaces().then(function(){kbRenderDetail()});return;
-  }
+  if(!spaces.length&&!kbState.spacesTried){kbState.spacesTried=true;box.innerHTML=kbDocDetailHtml(doc);kbEnsureSpaces().then(function(){kbRenderDetail()});return}
   box.innerHTML=kbVersionBarHtml(doc)+kbDocDetailHtml(doc);
 }
 function kbResetDetail(){
@@ -176,17 +172,18 @@ function kbResetDetail(){
 function kbDocSave(btn){
   var box=$('#kbDocDetail');if(!box)return;
   var id=btn.getAttribute('data-kd-save');
-  var title='',category='',spaceId='',content='';
+  var title='',category='',spaceId='',deptId='',content='';
   $$('[data-kd]',box).forEach(function(inp){
     var k=inp.getAttribute('data-kd');
     if(k==='title')title=String(inp.value||'').trim();
     else if(k==='category')category=String(inp.value||'').trim();
     else if(k==='space_id')spaceId=String(inp.value||'').trim();
+    else if(k==='department_id')deptId=String(inp.value||'').trim();
     else if(k==='content_md')content=String(inp.value||'');
   });
   if(!title){TV.toast('请填写文档标题','warn');return}
   if(!content.trim()){TV.toast('请填写或粘贴文档正文','warn');return}
-  var payload={title:title,category:category||'通用',content_md:content};
+  var payload={title:title,category:category||'通用',content_md:content,department_id:deptId==='public'||!deptId?null:Number(deptId)};
   var sid=Number(spaceId);if(spaceId&&isFinite(sid))payload.space_id=sid;
   btn.disabled=true;
   TV.api('PUT','/api/kb/docs/'+id,payload).then(function(res){

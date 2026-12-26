@@ -63,6 +63,87 @@ export function requireFeature(user: AuthUser | null | undefined, key: FeatureKe
   return hasFeature(user, key) ? { ok: true } : deny()
 }
 
+// 用户可访问的启用部门 id（admin = 全部启用部门；默认普通成员 = []；普通用户 = user_departments 授权）
+export function getAccessibleDepartmentIds(
+  db: PermissionsDb,
+  user: AuthUser | null | undefined,
+): number[] {
+  if (!user) return []
+  if (user.active !== undefined && Number(user.active) !== 1) return []
+  if (isDefaultMemberUser(user)) return []
+  try {
+    if (Number(user.is_admin) === 1) {
+      const rows = db
+        .prepare(`SELECT id FROM departments WHERE enabled = 1 ORDER BY id ASC`)
+        .all() as Array<{ id: number }>
+      return rows.map((r) => Number(r.id))
+    }
+    if (!Number.isInteger(user.id) || user.id <= 0) return []
+    const rows = db
+      .prepare(
+        `SELECT d.id AS id
+         FROM user_departments ud
+         JOIN departments d ON d.id = ud.department_id
+         WHERE ud.user_id = ? AND d.enabled = 1
+         ORDER BY d.id ASC`,
+      )
+      .all(user.id) as Array<{ id: number }>
+    return rows.map((r) => Number(r.id))
+  } catch {
+    return []
+  }
+}
+
+// 检查用户是否拥有某个启用的部门业务插件（admin 恒为 true）
+export function hasDepartmentPlugin(
+  db: PermissionsDb,
+  user: AuthUser | null | undefined,
+  pluginCode: string,
+): boolean {
+  if (!user) return false
+  if (user.active !== undefined && Number(user.active) !== 1) return false
+  if (isDefaultMemberUser(user)) return false
+  if (Number(user.is_admin) === 1) return true
+  if (!Number.isInteger(user.id) || user.id <= 0) return false
+  try {
+    const rows = db
+      .prepare(
+        `SELECT d.enabled_plugins_json AS plugins
+         FROM user_departments ud
+         JOIN departments d ON d.id = ud.department_id
+         WHERE ud.user_id = ? AND d.enabled = 1`,
+      )
+      .all(user.id) as Array<{ plugins: unknown }>
+    for (const row of rows) {
+      let list: unknown
+      try {
+        list = JSON.parse(String(row.plugins ?? '[]'))
+      } catch {
+        continue
+      }
+      if (Array.isArray(list) && list.includes(pluginCode)) return true
+    }
+    return false
+  } catch {
+    return false
+  }
+}
+
+// 知识文档访问控制：空间权限 + 归属部门隔离（department_id IS NULL 为全员公共）
+export function canAccessKbDocument(
+  db: PermissionsDb,
+  user: AuthUser | null | undefined,
+  doc: { space_id: number; department_id?: number | null } | null | undefined,
+): boolean {
+  if (!user || !doc) return false
+  if (user.active !== undefined && Number(user.active) !== 1) return false
+  if (Number(user.is_admin) === 1 && !isDefaultMemberUser(user)) return true
+  if (!canAccessSpace(db, user, Number(doc.space_id))) return false
+  const deptId = Number(doc.department_id ?? 0)
+  if (!Number.isInteger(deptId) || deptId <= 0) return true
+  return getAccessibleDepartmentIds(db, user).includes(deptId)
+}
+
 // 解析部门 nas_space_ids_json（容忍非法/脏 JSON，绝不抛出）
 export function parseDeptSpaceIds(raw: unknown): number[] {
   let parsed: unknown
@@ -100,15 +181,29 @@ function userGrantedSpaceIds(db: PermissionsDb, userId: number): number[] {
   }
   const deptRows = db
     .prepare(
-      `SELECT d.nas_space_ids_json AS ids
+      `SELECT d.id AS dept_id, d.nas_space_ids_json AS ids
        FROM user_departments ud
        JOIN departments d ON d.id = ud.department_id
        WHERE ud.user_id = ? AND d.enabled = 1`,
     )
-    .all(userId) as Array<{ ids: unknown }>
+    .all(userId) as Array<{ dept_id: number; ids: unknown }>
+  const userDeptIds: number[] = []
   for (const row of deptRows) {
+    userDeptIds.push(Number(row.dept_id))
     for (const id of parseDeptSpaceIds(row.ids)) {
       if (enabled.has(id)) out.add(id)
+    }
+  }
+  if (userDeptIds.length > 0) {
+    try {
+      const owned = db
+        .prepare(
+          `SELECT id FROM mount_spaces WHERE enabled = 1 AND department_id IN (${userDeptIds.map(() => '?').join(', ')})`,
+        )
+        .all(...userDeptIds) as Array<{ id: number }>
+      for (const r of owned) out.add(Number(r.id))
+    } catch {
+      /* 旧库无 department_id 列时忽略 */
     }
   }
   return Array.from(out).sort((a, b) => a - b)

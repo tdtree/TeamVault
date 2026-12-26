@@ -2,6 +2,7 @@ import {
   assertSpaceAccess,
   getSpaceScope,
   getUserSpaceIds,
+  hasDepartmentPlugin,
   hasFeature,
   isDefaultMemberUser,
   PERMISSION_DENIED_ERROR,
@@ -171,15 +172,29 @@ function buildMePayload(ctx: ApiContext): Record<string, any> {
   const now = ctx.nowMs()
   const today = localDate(now)
   const plus30 = localDate(now, 30)
-  const expiring = ctx.db
-    .prepare(
-      `SELECT COUNT(*) AS c FROM expirations
-       WHERE status = 'active' AND expire_date != '' AND expire_date >= ? AND expire_date <= ?`,
-    )
-    .get(today, plus30) as { c: number } | undefined
-  const pending = ctx.db
-    .prepare(`SELECT COUNT(*) AS c FROM pending_drafts WHERE status = 'pending'`)
-    .get() as { c: number } | undefined
+  const canSeeExp =
+    Number(row.is_admin) === 1 ||
+    hasFeature(row as any, 'can_view_finance') ||
+    hasDepartmentPlugin(ctx.db, row as any, 'company_certs') ||
+    hasDepartmentPlugin(ctx.db, row as any, 'registered_staff') ||
+    hasDepartmentPlugin(ctx.db, row as any, 'employees')
+  const expiring = canSeeExp
+    ? (ctx.db
+        .prepare(
+          `SELECT COUNT(*) AS c FROM expirations
+           WHERE status = 'active' AND expire_date != '' AND expire_date >= ? AND expire_date <= ?`,
+        )
+        .get(today, plus30) as { c: number } | undefined)
+    : undefined
+  const canSeeDrafts =
+    Number(row.is_admin) === 1 ||
+    hasFeature(row as any, 'can_edit_ledger') ||
+    hasFeature(row as any, 'can_manage_kb')
+  const pending = canSeeDrafts
+    ? (ctx.db
+        .prepare(`SELECT COUNT(*) AS c FROM pending_drafts WHERE status = 'pending'`)
+        .get() as { c: number } | undefined)
+    : undefined
 
   return {
     // user 中的 primary_department_id 由 publicUser 统一兜底透出

@@ -24,15 +24,20 @@ function safeUnlink(p: string): void {
   }
 }
 
-export async function getPdfPageCount(filePath: string): Promise<number> {
+export async function getPdfPageInfo(filePath: string): Promise<{ pageCount: number; available: boolean }> {
   try {
     const { stdout } = await execFileAsync('pdfinfo', [filePath], { timeout: 10_000 })
     const m = /^Pages:\s*(\d+)/m.exec(String(stdout ?? ''))
-    if (m) return Math.max(1, Math.min(500, Number(m[1])))
+    if (m) return { pageCount: Math.max(1, Math.min(500, Number(m[1]))), available: true }
   } catch {
-    /* fallback below */
+    return { pageCount: 1, available: false }
   }
-  return 1
+  return { pageCount: 1, available: true }
+}
+
+export async function getPdfPageCount(filePath: string): Promise<number> {
+  const info = await getPdfPageInfo(filePath)
+  return info.pageCount
 }
 
 export async function renderPdfPagePng(

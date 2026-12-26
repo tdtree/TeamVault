@@ -636,6 +636,8 @@ export async function scanSpace(
             const docInput = {
               space_id: spaceId,
               indexed_file_id: indexedFileId > 0 ? indexedFileId : null,
+              department_id: (space as any).department_id ?? null,
+              doc_source: 'nas' as const,
               title: docTitle,
               category: '工程图纸',
               source_path: item.relPath,
@@ -745,6 +747,8 @@ export async function scanSpace(
               const docInput = {
                 space_id: spaceId,
                 indexed_file_id: indexedFileId > 0 ? indexedFileId : null,
+                department_id: (space as any).department_id ?? null,
+                doc_source: 'nas' as const,
                 title: docTitle,
                 category: '通用',
                 source_path: item.relPath,

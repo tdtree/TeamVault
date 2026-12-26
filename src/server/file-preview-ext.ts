@@ -414,12 +414,17 @@ function canReadBlobMeta(
   user: AuthUser | null | undefined,
   meta: { space_id?: number | null; department_id?: number | null } | undefined,
 ): boolean {
+  if (!user) return false
+  if (Number(user.is_admin) === 1) return true
+  const deptId = Number(meta?.department_id ?? 0)
+  // 若文件已绑定归属部门，非管理员必须拥有该部门权限，禁止通过其他通用开关绕过
+  if (Number.isInteger(deptId) && deptId > 0) {
+    return canAccessDepartment(db, user, deptId)
+  }
   return (
-    Number(user?.is_admin) === 1 ||
     hasFeature(user, 'can_view_finance') ||
     hasFeature(user, 'can_edit_ledger') ||
-    Boolean(meta?.space_id && canAccessSpace(db, user, Number(meta.space_id))) ||
-    Boolean(meta?.department_id && canAccessDepartment(db, user, Number(meta.department_id)))
+    Boolean(meta?.space_id && canAccessSpace(db, user, Number(meta.space_id)))
   )
 }
 

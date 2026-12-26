@@ -42,42 +42,60 @@ function kbSpaceOptionsHtml(selectedId,spaces){
   }
   return html||'<option value="">默认空间</option>';
 }
+function kbDocSourceBadge(d){
+  if(kbDocIsNas(d))return '<span class="tv-badge amber">来自 NAS 挂载资料</span>';
+  var src=String(d&&d.doc_source||'web');
+  return src==='upload'?'<span class="tv-badge">零星上传</span>':'<span class="tv-badge blue">站内文档</span>';
+}
 function kbDocItemHtml(d,manage){
   var isNas=kbDocIsNas(d);
   var active=Number(kbState.activeId)===Number(d.id);
   var pvAttr=(isNas&&d.source_path)?(' data-preview-ref="'+esc('nas:'+String(d.space_id||'')+':'+String(d.source_path))+'" data-preview-title="'+esc(d.title||'原件预览')+'"'):'';
-  var html='<div class="tv-row" data-doc-open="'+esc(d.id)+'"'+pvAttr+' style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;padding:6px 8px;border-bottom:1px solid #F1F5F9;cursor:pointer'+(active?';background:#EEF4FF':'')+'">';
+  var html='<div class="tv-row tv-doc-row'+(active?' selected':'')+'" data-doc-open="'+esc(d.id)+'"'+pvAttr+' style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;padding:6px 8px;border-bottom:1px solid var(--border);cursor:pointer">';
   html+='<b style="flex:1;min-width:120px">'+esc(d.title||'未命名文档')+'</b>';
-  html+='<span class="tv-badge">'+esc(d.category||'通用')+'</span>';
-  html+='<span class="tv-badge '+(isNas?'amber':'blue')+'">'+(isNas?'来自 NAS 挂载资料':'网页手写文档')+'</span>';
-  if(isNas)html+='<span class="tv-badge">只读</span>';
-  html+='<span class="tv-muted">'+esc(String(d.chunk_count||0))+' 个知识点'+(d.file_mtime_date?(' · '+esc(d.file_mtime_date)):'')+'</span>';
-  html+='<span style="flex:1"></span>';
-  html+='<button type="button" class="tv-btn tv-btn-ghost" data-doc-open="'+esc(d.id)+'">'+(active?'查看中':'查看')+'</button>';
+  html+='<span class="tv-badge">'+esc(d.category||'通用')+'</span>'+kbDocSourceBadge(d);
+  html+='<span class="tv-muted">'+esc(String(d.chunk_count||0))+' 块</span>';
   if(manage&&!isNas&&d.editable!==false){
-    html+='<button type="button" class="tv-btn tv-btn-ghost" data-doc-del="'+esc(d.id)+'">删除</button>';
+    html+='<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-doc-del="'+esc(d.id)+'">删除</button>';
   }
   return html+'</div>';
 }
-async function kbLoadDocs(){
+function kbRenderDocsList(){
   var box=$('#kbDocList');if(!box)return;
   var manage=can('can_manage_kb');
+  var rows=kbState.docs||[];
+  if(!rows.length){box.innerHTML='<p class="tv-muted" style="padding:8px">当前筛选下还没有站内文档或零星上传资料。点右上角「+ 新增文档」或「上传文件」。</p>';return}
+  var groups={},order=[];
+  rows.forEach(function(d){
+    var k=(d&&d.department_id&&Number(d.department_id)>0)?String(d.department_id):'public';
+    if(!groups[k]){groups[k]=[];order.push(k)}
+    groups[k].push(d);
+  });
+  order.sort(function(a,b){if(a==='public')return 1;if(b==='public')return -1;return Number(a)-Number(b)});
+  box.innerHTML=order.map(function(k){
+    var label=k==='public'?'全员公共':kbDeptName(k);
+    return '<details open class="tv-dept-group"><summary><span>'+esc(label)+'</span><span class="tv-badge">'+groups[k].length+'</span></summary>'
+      +'<div class="tv-dept-group-body" style="padding:0;gap:0">'+groups[k].map(function(d){return kbDocItemHtml(d,manage)}).join('')+'</div></details>';
+  }).join('');
+}
+async function kbLoadDocs(){
+  var box=$('#kbDocList');if(!box)return;
   try{
-    var rows=(await TV.api('GET','/api/kb/docs'))||[];
+    var qs=['doc_source=non_nas'];
+    if(kbState.docDeptFilter)qs.push('department_id='+encodeURIComponent(kbState.docDeptFilter));
+    var rows=(await TV.api('GET','/api/kb/docs?'+qs.join('&')))||[];
     kbState.docs=rows;
     if(kbState.activeId&&!rows.some(function(d){return Number(d.id)===Number(kbState.activeId)})){
       kbState.activeId=0;kbState.active=null;kbResetDetail();
     }
-    if(!rows.length){box.innerHTML='<p class="tv-muted">还没有网页知识文档。点右上角「+ 新增文档」粘贴内容，或点「载入示例模板」体验。</p>';return}
-    box.innerHTML=rows.map(function(d){return kbDocItemHtml(d,manage)}).join('');
+    kbRenderDocsList();
   }catch(e){box.innerHTML='<p class="tv-error">加载失败：'+esc(e.message||'')+'</p>'}
 }
 async function kbDocOpen(id){
   var docId=Number(id);
   if(!docId)return;
   kbState.activeId=docId;
-  var list=$('#kbDocList');
-  if(list)list.innerHTML=(kbState.docs||[]).map(function(d){return kbDocItemHtml(d,can('can_manage_kb'))}).join('');
+  kbRenderDocsList();
   var box=$('#kbDocDetail');
   if(box)box.innerHTML='<p class="tv-muted">正在加载文档正文…</p>';
   var chunkBox=$('#kbChunkBox');
@@ -96,6 +114,7 @@ async function kbDocOpen(id){
 function kbDocModal(){
   var spaces=kbDocList();
   var html='<div class="tv-grid" style="display:grid;gap:8px">'
+   +'<label class="tv-row"><span class="tv-muted">归属部门（必选）</span><select class="tv-select" data-kd="department_id">'+kbDeptOptsHtml('',true,'')+'</select></label>'
    +'<label class="tv-row"><span class="tv-muted">文档标题</span><input class="tv-input" data-kd="title" value=""></label>'
    +'<label class="tv-row"><span class="tv-muted">分类</span><input class="tv-input" data-kd="category" value="通用"></label>'
    +'<label class="tv-row"><span class="tv-muted">所属空间</span><select class="tv-select" data-kd="space_id">'+kbSpaceOptionsHtml('',spaces)+'</select></label>'
@@ -118,6 +137,8 @@ function kbDocModal(){
     $$('[data-kd]',content).forEach(function(inp){payload[inp.getAttribute('data-kd')]=String(inp.value||'')});
     payload.title=String(payload.title||'').trim();
     payload.category=String(payload.category||'').trim()||'通用';
+    if(!payload.department_id){TV.toast('请选择归属部门（或全员公共）','warn');return}
+    payload.department_id=payload.department_id==='public'?null:Number(payload.department_id);
     if(!payload.title){TV.toast('请填写文档标题','warn');return}
     if(!String(payload.content_md||'').trim()){TV.toast('请填写或粘贴文档正文','warn');return}
     if(payload.space_id)payload.space_id=Number(payload.space_id);else delete payload.space_id;

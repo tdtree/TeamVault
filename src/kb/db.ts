@@ -13,6 +13,8 @@ export interface ChunkWriteInput extends ChunkDraft {
 export interface DocumentWriteInput {
   space_id: number
   indexed_file_id?: number | null
+  department_id?: number | null
+  doc_source?: 'nas' | 'web' | 'upload'
   title: string
   category?: string
   source_path?: string
@@ -28,6 +30,8 @@ export interface KbDocumentRow {
   id: number
   space_id: number
   indexed_file_id: number | null
+  department_id?: number | null
+  doc_source?: 'nas' | 'web' | 'upload' | string
   title: string
   category: string
   source_path: string
@@ -47,6 +51,8 @@ export interface KbDocumentMeta {
   id: number
   space_id: number
   indexed_file_id: number | null
+  department_id?: number | null
+  doc_source?: 'nas' | 'web' | 'upload' | string
   title: string
   category: string
   source_path: string
@@ -193,23 +199,40 @@ function insertChunkRows(
   return count
 }
 
+function normalizeDeptId(raw: number | null | undefined): number | null {
+  const n = Number(raw)
+  return Number.isInteger(n) && n > 0 ? n : null
+}
+
+function resolveDocSource(
+  explicit: string | undefined,
+  indexedFileId: number | null | undefined,
+): 'nas' | 'web' | 'upload' {
+  if (explicit === 'nas' || explicit === 'web' || explicit === 'upload') return explicit
+  return indexedFileId !== null && indexedFileId !== undefined ? 'nas' : 'web'
+}
+
 export function insertDocumentWithChunks(
   db: Db,
   input: DocumentWriteInput,
   now: number = Date.now(),
 ): number {
   const chunks = Array.isArray(input.chunks) ? input.chunks : []
+  const docSource = resolveDocSource(input.doc_source, input.indexed_file_id)
+  const deptId = normalizeDeptId(input.department_id)
   const tx = db.transaction(() => {
     const info = db
       .prepare(
         `INSERT INTO kb_documents (
-           space_id, indexed_file_id, title, category, source_path, file_mtime_date,
+           space_id, indexed_file_id, department_id, doc_source, title, category, source_path, file_mtime_date,
            content_md, content_hash, chunk_count, enabled, created_by, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         input.space_id,
         input.indexed_file_id ?? null,
+        deptId,
+        docSource,
         input.title ?? '',
         input.category ?? '通用',
         input.source_path ?? '',
@@ -238,8 +261,18 @@ export function updateDocumentWithChunks(
 ): number {
   const chunks = Array.isArray(input.chunks) ? input.chunks : []
   const tx = db.transaction(() => {
-    const existing = db.prepare(`SELECT id FROM kb_documents WHERE id = ?`).get(docId)
+    const existing = db
+      .prepare(`SELECT id, department_id, doc_source FROM kb_documents WHERE id = ?`)
+      .get(docId) as { id: number; department_id?: number | null; doc_source?: string } | undefined
     if (!existing) throw new Error(`kb_documents 不存在：${docId}`)
+    const deptId =
+      input.department_id !== undefined
+        ? normalizeDeptId(input.department_id)
+        : normalizeDeptId(existing.department_id)
+    const docSource =
+      input.doc_source !== undefined
+        ? resolveDocSource(input.doc_source, input.indexed_file_id)
+        : resolveDocSource(existing.doc_source, input.indexed_file_id)
 
     db.prepare(
       `DELETE FROM kb_chunks_fts WHERE rowid IN (SELECT id FROM kb_chunks WHERE doc_id = ?)`,
@@ -247,13 +280,15 @@ export function updateDocumentWithChunks(
     db.prepare(`DELETE FROM kb_chunks WHERE doc_id = ?`).run(docId)
     db.prepare(
       `UPDATE kb_documents SET
-         space_id = ?, indexed_file_id = ?, title = ?, category = ?, source_path = ?,
+         space_id = ?, indexed_file_id = ?, department_id = ?, doc_source = ?, title = ?, category = ?, source_path = ?,
          file_mtime_date = ?, content_md = ?, content_hash = ?, chunk_count = ?,
          enabled = ?, created_by = ?, updated_at = ?
        WHERE id = ?`,
     ).run(
       input.space_id,
       input.indexed_file_id ?? null,
+      deptId,
+      docSource,
       input.title ?? '',
       input.category ?? '通用',
       input.source_path ?? '',
@@ -280,6 +315,7 @@ export function updateDocumentMetaOnly(
   docId: number,
   input: {
     space_id: number
+    department_id?: number | null
     title: string
     category?: string
     source_path?: string
@@ -288,20 +324,26 @@ export function updateDocumentMetaOnly(
   now: number = Date.now(),
 ): void {
   let spaceChanged = false
+  let deptChanged = false
   const tx = db.transaction(() => {
     const existing = db
-      .prepare(`SELECT id, space_id, chunk_count FROM kb_documents WHERE id = ?`)
-      .get(docId) as { id: number; space_id: number; chunk_count: number } | undefined
+      .prepare(`SELECT id, space_id, department_id, chunk_count FROM kb_documents WHERE id = ?`)
+      .get(docId) as { id: number; space_id: number; department_id?: number | null; chunk_count: number } | undefined
     if (!existing) throw new Error(`kb_documents 不存在：${docId}`)
     const oldSpaceId = Number(existing.space_id)
     const newSpaceId = Number(input.space_id)
+    const oldDeptId = normalizeDeptId(existing.department_id)
+    const newDeptId =
+      input.department_id !== undefined ? normalizeDeptId(input.department_id) : oldDeptId
     spaceChanged = oldSpaceId !== newSpaceId
+    deptChanged = oldDeptId !== newDeptId
 
     db.prepare(
-      `UPDATE kb_documents SET space_id = ?, title = ?, category = ?, source_path = ?, enabled = ?, updated_at = ?
+      `UPDATE kb_documents SET space_id = ?, department_id = ?, title = ?, category = ?, source_path = ?, enabled = ?, updated_at = ?
        WHERE id = ?`,
     ).run(
       newSpaceId,
+      newDeptId,
       input.title ?? '',
       input.category ?? '通用',
       input.source_path ?? '',
@@ -331,8 +373,8 @@ export function updateDocumentMetaOnly(
     }
   })
   tx()
-  // 仅空间变动会改变向量归属，此时失效向量缓存
-  if (spaceChanged) bumpKbVectorEpoch(db)
+  // 空间或部门归属变动会改变检索隔离，此时失效向量缓存
+  if (spaceChanged || deptChanged) bumpKbVectorEpoch(db)
 }
 
 export function deleteDocument(db: Db, docId: number): void {
@@ -350,6 +392,9 @@ export function deleteDocument(db: Db, docId: number): void {
 export interface ListDocumentsOptions {
   space_id?: number
   allowedSpaceIds?: number[]
+  allowedDeptIds?: number[] | null
+  department_id?: number | null | 'public'
+  doc_source?: 'nas' | 'web' | 'upload' | 'non_nas'
   search?: string
   /** 是否包含历史版本（默认仅 is_latest = 1） */
   includeHistorical?: boolean
@@ -385,6 +430,30 @@ export function listDocuments(db: Db, opts: ListDocumentsOptions = {}): KbDocume
     where.push(`space_id IN (${ids.map(() => '?').join(', ')})`)
     params.push(...ids)
   }
+  if (opts.allowedDeptIds !== undefined && opts.allowedDeptIds !== null) {
+    const dIds = normalizeSpaceIds(opts.allowedDeptIds)
+    if (dIds.length === 0) {
+      where.push('department_id IS NULL')
+    } else {
+      where.push(`(department_id IS NULL OR department_id IN (${dIds.map(() => '?').join(', ')}))`)
+      params.push(...dIds)
+    }
+  }
+  if (opts.department_id === 'public' || opts.department_id === null) {
+    where.push('department_id IS NULL')
+  } else if (typeof opts.department_id === 'number' && Number.isInteger(opts.department_id) && opts.department_id > 0) {
+    where.push('department_id = ?')
+    params.push(opts.department_id)
+  }
+  if (opts.doc_source === 'nas') {
+    where.push(`(doc_source = 'nas' OR indexed_file_id IS NOT NULL)`)
+  } else if (opts.doc_source === 'web') {
+    where.push(`(doc_source = 'web' AND indexed_file_id IS NULL)`)
+  } else if (opts.doc_source === 'upload') {
+    where.push(`(doc_source = 'upload' AND indexed_file_id IS NULL)`)
+  } else if (opts.doc_source === 'non_nas') {
+    where.push(`(indexed_file_id IS NULL AND doc_source IN ('web', 'upload'))`)
+  }
   const search = (opts.search ?? '').trim()
   if (search) {
     const pattern = `%${escapeLikePattern(search)}%`
@@ -395,7 +464,7 @@ export function listDocuments(db: Db, opts: ListDocumentsOptions = {}): KbDocume
   }
 
   const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : ''
-  const sql = `SELECT id, space_id, indexed_file_id, title, category, source_path, file_mtime_date,
+  const sql = `SELECT id, space_id, indexed_file_id, department_id, doc_source, title, category, source_path, file_mtime_date,
                       content_hash, chunk_count, enabled, created_by, updated_at,
                       version_group_id, version_label, is_latest
                FROM kb_documents ${whereSql}
@@ -573,6 +642,7 @@ export function searchFts(
   allowedSpaceIds: number[],
   limit: number = 20,
   includeHistorical: boolean = false,
+  allowedDeptIds?: number[] | null,
 ): FtsHit[] {
   const matchQuery = buildFtsMatchQuery(query ?? '')
   if (!matchQuery) return []
@@ -581,16 +651,27 @@ export function searchFts(
   const lim = Math.max(1, Math.floor(Number(limit) || 20))
 
   const latestSql = includeHistorical ? '' : ' AND d.is_latest = 1'
+  let deptSql = ''
+  const deptParams: number[] = []
+  if (Array.isArray(allowedDeptIds)) {
+    const dIds = normalizeSpaceIds(allowedDeptIds)
+    if (dIds.length === 0) {
+      deptSql = ' AND d.department_id IS NULL'
+    } else {
+      deptSql = ` AND (d.department_id IS NULL OR d.department_id IN (${dIds.map(() => '?').join(', ')}))`
+      deptParams.push(...dIds)
+    }
+  }
   const sql = `SELECT c.id AS chunk_id, (-bm25(kb_chunks_fts)) AS score
                FROM kb_chunks_fts
                JOIN kb_chunks c ON c.id = kb_chunks_fts.rowid
                JOIN kb_documents d ON d.id = c.doc_id
                WHERE kb_chunks_fts MATCH ?
-                 AND c.space_id IN (${spaceIds.map(() => '?').join(', ')})${latestSql}
+                 AND c.space_id IN (${spaceIds.map(() => '?').join(', ')})${latestSql}${deptSql}
                ORDER BY bm25(kb_chunks_fts) ASC, c.id ASC
                LIMIT ?`
   try {
-    const rows = cachedStatement(db, sql).all(matchQuery, ...spaceIds, lim) as FtsHit[]
+    const rows = cachedStatement(db, sql).all(matchQuery, ...spaceIds, ...deptParams, lim) as FtsHit[]
     return rows.map((r) => ({ chunk_id: Number(r.chunk_id), score: Number(r.score) }))
   } catch {
     return []

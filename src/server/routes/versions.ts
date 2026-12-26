@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { canAccessSpace, hasFeature, PERMISSION_DENIED_ERROR } from '../../auth/permissions.js'
+import { canAccessKbDocument, canAccessSpace, hasFeature, PERMISSION_DENIED_ERROR } from '../../auth/permissions.js'
 import { canAccessDepartment } from '../../departments/service.js'
 import { bumpKbVectorEpoch } from '../../kb/db.js'
 import {
@@ -68,9 +68,9 @@ export function registerVersionsRoutes(router: Router, _ctx: AppContext): void {
       )
       if (recordIds.length > 0) {
         const rows = ctx.db
-          .prepare(`SELECT id, space_id FROM kb_documents WHERE id IN (${recordIds.map(() => '?').join(',')})`)
-          .all(...recordIds) as Array<{ id: number; space_id: number }>
-        if (rows.length > 0 && !rows.some((r) => canAccessSpace(ctx.db, user, Number(r.space_id)))) {
+          .prepare(`SELECT id, space_id, department_id FROM kb_documents WHERE id IN (${recordIds.map(() => '?').join(',')})`)
+          .all(...recordIds) as Array<{ id: number; space_id: number; department_id?: number | null }>
+        if (rows.length > 0 && !rows.some((r) => canAccessKbDocument(ctx.db, user, r))) {
           throw ctx.fail(403, PERMISSION_DENIED_ERROR)
         }
       }
@@ -129,7 +129,7 @@ export function registerVersionsRoutes(router: Router, _ctx: AppContext): void {
       | KbDocumentRow
       | undefined
     if (!old) throw ctx.fail(404, `知识库文档 #${id} 不存在`)
-    if (!canAccessSpace(ctx.db, user, Number(old.space_id))) {
+    if (!canAccessKbDocument(ctx.db, user, old)) {
       throw ctx.fail(403, PERMISSION_DENIED_ERROR)
     }
     const body = await ctx.readJson<any>()
@@ -210,14 +210,16 @@ export function registerVersionsRoutes(router: Router, _ctx: AppContext): void {
       const info = ctx.db
         .prepare(
           `INSERT INTO kb_documents
-             (space_id, indexed_file_id, title, category, source_path, file_mtime_date,
+             (space_id, indexed_file_id, department_id, doc_source, title, category, source_path, file_mtime_date,
               content_md, content_hash, chunk_count, enabled, created_by, updated_at,
               version_group_id, version_label, is_latest)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`,
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`,
         )
         .run(
           old.space_id,
           old.indexed_file_id ?? null,
+          (old as any).department_id ?? null,
+          (old as any).doc_source || (old.indexed_file_id !== null && old.indexed_file_id !== undefined ? 'nas' : 'web'),
           title,
           category,
           sourcePath,

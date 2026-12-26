@@ -362,12 +362,18 @@ export function registerLedgerRoutes(router: Router, _appCtx: AppContext): void 
       const dueDate = parseDate(pick(body, ['due_date', 'dueDate']), '预计收款日', false)
       const statusRaw = asText(body?.status) || 'pending'
       if (!MILESTONE_STATUSES.includes(statusRaw)) throw new Error('节点状态取值无效')
+      const ratioRaw = pick(body, ['ratio_pct', 'ratioPct'])
+      const ratioPct = ratioRaw !== undefined && ratioRaw !== null && ratioRaw !== '' ? parseAmount(ratioRaw, '约定比例') : null
+      const actualRaw = pick(body, ['actual_amount', 'actualAmount'])
+      const actualAmount = actualRaw !== undefined && actualRaw !== null && actualRaw !== '' ? parseAmount(actualRaw, '实际收款金额') : null
+      const paidDate = parseDate(pick(body, ['paid_date', 'paidDate']), '实际收款日期', false)
+      const sourceRef = asText(pick(body, ['source_ref', 'sourceRef']))
       const now = ctx.nowMs()
       const info = ctx.db
         .prepare(
           `INSERT INTO contract_milestones (contract_id, stage_name, planned_amount, due_date,
-             trigger_condition, status, note, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+             trigger_condition, status, ratio_pct, actual_amount, paid_date, source_ref, note, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           contractId,
@@ -376,6 +382,10 @@ export function registerLedgerRoutes(router: Router, _appCtx: AppContext): void 
           dueDate,
           asText(body?.trigger_condition ?? body?.triggerCondition),
           statusRaw,
+          ratioPct,
+          actualAmount,
+          paidDate,
+          sourceRef,
           asText(body?.note),
           now,
         )
@@ -425,14 +435,27 @@ export function registerLedgerRoutes(router: Router, _appCtx: AppContext): void 
           ? asText(body?.trigger_condition ?? body?.triggerCondition)
           : existing.trigger_condition
       const note = hasOwn(body, 'note') ? asText(body?.note) : existing.note
+      const ratioPct = hasOwn(body, 'ratio_pct') || hasOwn(body, 'ratioPct')
+        ? (() => { const r = pick(body, ['ratio_pct', 'ratioPct']); return r === null || r === '' ? null : parseAmount(r, '约定比例') })()
+        : ((existing as any).ratio_pct ?? null)
+      const actualAmount = hasOwn(body, 'actual_amount') || hasOwn(body, 'actualAmount')
+        ? (() => { const r = pick(body, ['actual_amount', 'actualAmount']); return r === null || r === '' ? null : parseAmount(r, '实际收款金额') })()
+        : ((existing as any).actual_amount ?? null)
+      const paidDate = hasOwn(body, 'paid_date') || hasOwn(body, 'paidDate')
+        ? parseDate(pick(body, ['paid_date', 'paidDate']), '实际收款日期', false)
+        : ((existing as any).paid_date ?? '')
+      const sourceRef = hasOwn(body, 'source_ref') || hasOwn(body, 'sourceRef')
+        ? asText(pick(body, ['source_ref', 'sourceRef']))
+        : ((existing as any).source_ref ?? '')
       const now = ctx.nowMs()
       ctx.db
         .prepare(
           `UPDATE contract_milestones
-           SET stage_name = ?, planned_amount = ?, due_date = ?, trigger_condition = ?, status = ?, note = ?
+           SET stage_name = ?, planned_amount = ?, due_date = ?, trigger_condition = ?, status = ?,
+               ratio_pct = ?, actual_amount = ?, paid_date = ?, source_ref = ?, note = ?
            WHERE id = ?`,
         )
-        .run(stageName, plannedAmount, dueDate, triggerCondition, status, note, mid)
+        .run(stageName, plannedAmount, dueDate, triggerCondition, status, ratioPct, actualAmount, paidDate, sourceRef, note, mid)
       writeAuditLog(
         ctx.db,
         {
@@ -489,12 +512,14 @@ export function registerLedgerRoutes(router: Router, _appCtx: AppContext): void 
       const statusRaw = asText(body?.status) || 'valid'
       if (!INVOICE_STATUSES.includes(statusRaw)) throw new Error('发票状态取值无效')
       const invoiceNo = asText(body?.invoice_no ?? body?.invoiceNo)
+      const invoiceType = asText(pick(body, ['invoice_type', 'invoiceType'])) || '普通发票'
+      const taxRate = asText(pick(body, ['tax_rate', 'taxRate']))
       const now = ctx.nowMs()
       const info = ctx.db
         .prepare(
           `INSERT INTO invoices (contract_id, invoice_no, issuer_entity, buyer_name, amount, issue_date,
-             status, source_ref, file_hash, note, created_by, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+             invoice_type, tax_rate, status, source_ref, file_hash, note, created_by, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           contractId,
@@ -503,6 +528,8 @@ export function registerLedgerRoutes(router: Router, _appCtx: AppContext): void 
           asText(body?.buyer_name ?? body?.buyerName),
           amount,
           issueDate,
+          invoiceType,
+          taxRate,
           statusRaw,
           asText(body?.source_ref ?? body?.sourceRef),
           asText(body?.file_hash ?? body?.fileHash),
@@ -572,11 +599,19 @@ export function registerLedgerRoutes(router: Router, _appCtx: AppContext): void 
         hasOwn(body, 'file_hash') || hasOwn(body, 'fileHash')
           ? asText(body?.file_hash ?? body?.fileHash)
           : existing.file_hash
+      const invoiceType =
+        hasOwn(body, 'invoice_type') || hasOwn(body, 'invoiceType')
+          ? asText(pick(body, ['invoice_type', 'invoiceType'])) || '普通发票'
+          : ((existing as any).invoice_type ?? '普通发票')
+      const taxRate =
+        hasOwn(body, 'tax_rate') || hasOwn(body, 'taxRate')
+          ? asText(pick(body, ['tax_rate', 'taxRate']))
+          : ((existing as any).tax_rate ?? '')
       const now = ctx.nowMs()
       ctx.db
         .prepare(
           `UPDATE invoices SET contract_id = ?, invoice_no = ?, issuer_entity = ?, buyer_name = ?,
-             amount = ?, issue_date = ?, status = ?, source_ref = ?, file_hash = ?, note = ?
+             amount = ?, issue_date = ?, invoice_type = ?, tax_rate = ?, status = ?, source_ref = ?, file_hash = ?, note = ?
            WHERE id = ?`,
         )
         .run(
@@ -586,6 +621,8 @@ export function registerLedgerRoutes(router: Router, _appCtx: AppContext): void 
           buyerName,
           amount,
           issueDate,
+          invoiceType,
+          taxRate,
           status,
           sourceRef,
           fileHash,

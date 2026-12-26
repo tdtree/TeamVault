@@ -55,7 +55,13 @@ var D = {
   link:'M10 13.5a3.5 3.5 0 0 0 5 0l3-3a3.5 3.5 0 0 0-5-5l-1.5 1.5M14 10.5a3.5 3.5 0 0 0-5 0l-3 3a3.5 3.5 0 0 0 5 5l1.5-1.5',
   eye:'M2.5 12S6 6.5 12 6.5 21.5 12 21.5 12 18 17.5 12 17.5 2.5 12 2.5 12zM12 9.5a2.5 2.5 0 1 0 0 5 2.5 2.5 0 0 0 0-5z',
   list:'M8 6h12M8 12h12M8 18h12M4 6h.01M4 12h.01M4 18h.01',
-  arrowRight:'M4 12h15M13 6l6 6-6 6'
+  arrowRight:'M4 12h15M13 6l6 6-6 6',
+  panelLeft:'M4 5h16v14H4zM9 5v14',
+  rotateCcw:'M4 10a8 8 0 1 1 2 6M4 5v5h5',
+  rotateCw:'M20 10a8 8 0 1 0-2 6M20 5v5h-5',
+  zoomIn:'M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14zM16.2 16.2 21 21M11 8v6M8 11h6',
+  zoomOut:'M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14zM16.2 16.2 21 21M8 11h6',
+  maximize:'M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5'
 };
 TV.icon = function(name, size){
   var key = String(name === undefined || name === null ? '' : name);

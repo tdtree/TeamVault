@@ -1,7 +1,12 @@
 import { performance } from 'node:perf_hooks'
 import type Database from 'better-sqlite3'
-import { getSpaceScope } from '../../auth/permissions.js'
-import { hasFeature } from '../../auth/permissions.js'
+import {
+  getAccessibleDepartmentIds,
+  getSpaceScope,
+  hasDepartmentPlugin,
+  hasFeature,
+  isDefaultMemberUser,
+} from '../../auth/permissions.js'
 import { maskIdCard } from '../../ledger/certs-staff.js'
 import { getDepartmentRole } from '../../departments/service.js'
 import { searchFts } from '../../kb/db.js'
@@ -43,16 +48,30 @@ function parseIncludeHistorical(ctx: ApiContext): boolean {
   return raw === '1' || raw === 'true' || raw === 'yes'
 }
 
+function deptScopeSql(
+  allowedDeptIds: number[] | null,
+  col = 'department_id',
+): { sql: string; params: number[] } {
+  if (allowedDeptIds === null) return { sql: '', params: [] }
+  if (allowedDeptIds.length === 0) return { sql: `AND ${col} IS NULL`, params: [] }
+  return {
+    sql: `AND (${col} IS NULL OR ${col} IN (${allowedDeptIds.map(() => '?').join(', ')}))`,
+    params: allowedDeptIds,
+  }
+}
+
 function addKbDocs(
   ctx: ApiContext,
   query: string,
   includeHistorical: boolean,
   allowedSpaceIds: number[],
+  allowedDeptIds: number[] | null,
   items: SearchItem[],
 ): void {
   const db = ctx.db
   const seen = new Set<number>()
   const byId = new Map<number, any>()
+  const deptClause = deptScopeSql(allowedDeptIds, 'department_id')
 
   const addRow = (row: any, score: number): void => {
     if (!row) return
@@ -79,8 +98,8 @@ function addKbDocs(
     })
   }
 
-  // 1) FTS5 chunk search (permission pre-filtered + latest filter)
-  const ftsHits = searchFts(db, query, allowedSpaceIds, 80, includeHistorical)
+  // 1) FTS5 chunk search (permission pre-filtered + dept + latest filter)
+  const ftsHits = searchFts(db, query, allowedSpaceIds, 80, includeHistorical, allowedDeptIds)
   const docScores = new Map<number, number>()
   if (ftsHits.length > 0) {
     const chunkStmt = db.prepare(`SELECT doc_id FROM kb_chunks WHERE id = ?`)
@@ -102,9 +121,10 @@ function addKbDocs(
            FROM kb_documents
           WHERE id IN (${ids.map(() => '?').join(', ')})
             AND space_id IN (${allowedSpaceIds.map(() => '?').join(', ')})
+            ${deptClause.sql}
             ${includeHistorical ? '' : 'AND is_latest = 1'}`,
       )
-      .all(...ids, ...allowedSpaceIds) as any[]
+      .all(...ids, ...allowedSpaceIds, ...deptClause.params) as any[]
     for (const row of rows) {
       byId.set(Number(row.id), row)
       addRow(row, 100 + (docScores.get(Number(row.id)) ?? 0))
@@ -118,12 +138,13 @@ function addKbDocs(
       `SELECT id, space_id, title, category, source_path, updated_at, version_label, is_latest
          FROM kb_documents
         WHERE space_id IN (${allowedSpaceIds.map(() => '?').join(', ')})
+          ${deptClause.sql}
           ${includeHistorical ? '' : 'AND is_latest = 1'}
           AND (title LIKE ? ESCAPE '\\' OR source_path LIKE ? ESCAPE '\\' OR category LIKE ? ESCAPE '\\')
         ORDER BY updated_at DESC, id DESC
         LIMIT 200`,
     )
-    .all(...allowedSpaceIds, pattern, pattern, pattern) as any[]
+    .all(...allowedSpaceIds, ...deptClause.params, pattern, pattern, pattern) as any[]
   for (const row of likeRows) {
     addRow(row, 50)
   }
@@ -690,6 +711,11 @@ function collectFastItems(
 ): InternalFastItem[] {
   const items: InternalFastItem[] = []
   const allowedSpaceIds = getSpaceScope(db, user)
+  const docAllowedDeptIds =
+    Number(user?.is_admin) === 1 && !isDefaultMemberUser(user)
+      ? null
+      : getAccessibleDepartmentIds(db, user)
+  const docDeptClause = deptScopeSql(docAllowedDeptIds, 'department_id')
 
   const spaceMap = new Map<number, { name: string; code: string }>()
   const deptRows: Array<{
@@ -823,11 +849,11 @@ function collectFastItems(
       const placeholders = allowedSpaceIds.map(() => '?').join(', ')
       const kbRows = db
         .prepare(
-          `SELECT id, space_id, title, category, source_path, updated_at, version_label, is_latest
+          `SELECT id, space_id, department_id, title, category, source_path, updated_at, version_label, is_latest
              FROM kb_documents
-            WHERE space_id IN (${placeholders})`,
+            WHERE space_id IN (${placeholders}) ${docDeptClause.sql}`,
         )
-        .all(...allowedSpaceIds) as any[]
+        .all(...allowedSpaceIds, ...docDeptClause.params) as any[]
       for (const row of kbRows) {
         const isLatest = Number(row.is_latest ?? 1) === 1
         if (!includeHistorical && !isLatest) continue
@@ -965,88 +991,92 @@ function collectFastItems(
     }
   }
 
-  try {
-    const certRows = db
-      .prepare(
-        `SELECT id, cert_name, cert_category, cert_no, holder_entity, source_ref, version_label, is_latest, created_at
-           FROM company_certs`,
-      )
-      .all() as any[]
-    for (const row of certRows) {
-      const isLatest = Number(row.is_latest ?? 1) === 1
-      if (!includeHistorical && !isLatest) continue
-      const id = Number(row.id)
-      const title = str(row.cert_name) || `证照 #${id}`
-      const extra = [row.cert_no, row.holder_entity, row.cert_category].filter(Boolean).join(' ')
-      if (!fastPrecheck(parsed, '', title.toLowerCase(), extra.toLowerCase(), '', '', '', '')) continue
-      items.push(
-        makeFastItem(
-          {
-            kind: 'company_cert',
-            id,
-            title,
-            relPath: '',
-            fullPath: title,
-            parentPath: '',
-            spaceId: null,
-            deptId: null,
-            deptName: '',
-            ext: '',
-            size: 0,
-            mtimeMs: Number(row.created_at ?? 0) || 0,
-            sourceRef: str(row.source_ref) || `company_cert:${id}`,
-            route: `#/certs?id=${id}`,
-            isLatest,
-            versionLabel: str(row.version_label),
-          },
-          extra,
-        ),
-      )
+  if (hasDepartmentPlugin(db, user, 'company_certs')) {
+    try {
+      const certRows = db
+        .prepare(
+          `SELECT id, cert_name, cert_category, cert_no, holder_entity, source_ref, version_label, is_latest, created_at
+             FROM company_certs`,
+        )
+        .all() as any[]
+      for (const row of certRows) {
+        const isLatest = Number(row.is_latest ?? 1) === 1
+        if (!includeHistorical && !isLatest) continue
+        const id = Number(row.id)
+        const title = str(row.cert_name) || `证照 #${id}`
+        const extra = [row.cert_no, row.holder_entity, row.cert_category].filter(Boolean).join(' ')
+        if (!fastPrecheck(parsed, '', title.toLowerCase(), extra.toLowerCase(), '', '', '', '')) continue
+        items.push(
+          makeFastItem(
+            {
+              kind: 'company_cert',
+              id,
+              title,
+              relPath: '',
+              fullPath: title,
+              parentPath: '',
+              spaceId: null,
+              deptId: null,
+              deptName: '',
+              ext: '',
+              size: 0,
+              mtimeMs: Number(row.created_at ?? 0) || 0,
+              sourceRef: str(row.source_ref) || `company_cert:${id}`,
+              route: `#/certs?id=${id}`,
+              isLatest,
+              versionLabel: str(row.version_label),
+            },
+            extra,
+          ),
+        )
+      }
+    } catch {
+      /* ignore */
     }
-  } catch {
-    /* ignore */
   }
 
-  try {
-    const staffRows = db
-      .prepare(
-        `SELECT id, person_name, id_card_masked, specialty, cert_no, reg_unit, version_label, is_latest, created_at
-           FROM registered_staff`,
-      )
-      .all() as any[]
-    for (const row of staffRows) {
-      const isLatest = Number(row.is_latest ?? 1) === 1
-      if (!includeHistorical && !isLatest) continue
-      const id = Number(row.id)
-      const title = str(row.person_name) || `注册人员 #${id}`
-      const extra = [row.specialty, row.cert_no, row.reg_unit, row.id_card_masked].filter(Boolean).join(' ')
-      if (!fastPrecheck(parsed, '', title.toLowerCase(), extra.toLowerCase(), '', '', '', '')) continue
-      items.push(
-        makeFastItem(
-          {
-            kind: 'registered_staff',
-            id,
-            title,
-            relPath: '',
-            fullPath: title,
-            parentPath: '',
-            spaceId: null,
-            deptId: null,
-            deptName: '',
-            ext: '',
-            size: 0,
-            mtimeMs: Number(row.created_at ?? 0) || 0,
-            sourceRef: `registered_staff:${id}`,
-            route: `#/staff?id=${id}`,
-            isLatest,
-            versionLabel: str(row.version_label),
-          },
-          extra,
-        ),
-      )
+  if (hasDepartmentPlugin(db, user, 'registered_staff')) {
+    try {
+      const staffRows = db
+        .prepare(
+          `SELECT id, person_name, id_card_masked, specialty, cert_no, reg_unit, version_label, is_latest, created_at
+             FROM registered_staff`,
+        )
+        .all() as any[]
+      for (const row of staffRows) {
+        const isLatest = Number(row.is_latest ?? 1) === 1
+        if (!includeHistorical && !isLatest) continue
+        const id = Number(row.id)
+        const title = str(row.person_name) || `注册人员 #${id}`
+        const extra = [row.specialty, row.cert_no, row.reg_unit, row.id_card_masked].filter(Boolean).join(' ')
+        if (!fastPrecheck(parsed, '', title.toLowerCase(), extra.toLowerCase(), '', '', '', '')) continue
+        items.push(
+          makeFastItem(
+            {
+              kind: 'registered_staff',
+              id,
+              title,
+              relPath: '',
+              fullPath: title,
+              parentPath: '',
+              spaceId: null,
+              deptId: null,
+              deptName: '',
+              ext: '',
+              size: 0,
+              mtimeMs: Number(row.created_at ?? 0) || 0,
+              sourceRef: `registered_staff:${id}`,
+              route: `#/staff?id=${id}`,
+              isLatest,
+              versionLabel: str(row.version_label),
+            },
+            extra,
+          ),
+        )
+      }
+    } catch {
+      /* ignore */
     }
-  } catch {
-    /* ignore */
   }
 
   if (hasFeature(user, 'can_view_finance')) {
@@ -1132,11 +1162,19 @@ export function registerSearchRoutes(router: Router, _appCtx: AppContext): void 
 
     const items: SearchItem[] = []
     const allowedSpaceIds = getSpaceScope(ctx.db, user)
+    const allowedDeptIds =
+      Number(user.is_admin) === 1 && !isDefaultMemberUser(user)
+        ? null
+        : getAccessibleDepartmentIds(ctx.db, user)
     if (allowedSpaceIds.length > 0) {
-      addKbDocs(ctx, query, includeHistorical, allowedSpaceIds, items)
+      addKbDocs(ctx, query, includeHistorical, allowedSpaceIds, allowedDeptIds, items)
     }
-    addCompanyCerts(ctx, query, includeHistorical, items)
-    addRegisteredStaff(ctx, query, includeHistorical, items)
+    if (hasDepartmentPlugin(ctx.db, user, 'company_certs')) {
+      addCompanyCerts(ctx, query, includeHistorical, items)
+    }
+    if (hasDepartmentPlugin(ctx.db, user, 'registered_staff')) {
+      addRegisteredStaff(ctx, query, includeHistorical, items)
+    }
     if (hasFeature(user, 'can_view_finance')) {
       addContracts(ctx, query, includeHistorical, items)
     }

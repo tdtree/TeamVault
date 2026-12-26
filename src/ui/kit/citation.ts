@@ -86,9 +86,9 @@ function render(c){
   }
   if(ref){
     html += '<div class="tv-row" style="margin-top:12px">'
-      + '<a class="tv-btn tv-btn-primary" href="' + esc(previewUrl(ref, false)) + '" target="_blank" rel="noopener">查看原件</a>'
-      + '<a class="tv-btn tv-btn-ghost" href="' + esc(previewUrl(ref, true)) + '" target="_blank" rel="noopener" download>下载原件</a>'
+      + '<button type="button" class="tv-btn tv-btn-primary" data-cit-preview="1">查看原件</button>'
       + '<button type="button" class="tv-btn tv-btn-ghost" data-cit-copy="1">复制局域网路径</button>'
+      + '<a class="tv-btn tv-btn-ghost tv-btn-sm" href="' + esc(previewUrl(ref, true)) + '" target="_blank" rel="noopener" download>下载原件</a>'
       + '</div>';
     if(String(ref).indexOf('nas:') === 0){
       var lp = lanPathFor(ref);
@@ -109,6 +109,10 @@ function render(c){
     html += '</div>';
   }
   body.innerHTML = html;
+  var pvBtn = body.querySelector('[data-cit-preview]');
+  if(pvBtn) pvBtn.onclick = function(){
+    if(TV.previewFile) TV.previewFile(ref, title, lanPathFor(ref));
+  };
   var copyBtn = body.querySelector('[data-cit-copy]');
   if(copyBtn) copyBtn.onclick = function(){ copyLanPath(ref); };
   var jumps = body.querySelectorAll('[data-cit-jump]');

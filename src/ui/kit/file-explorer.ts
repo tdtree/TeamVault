@@ -48,11 +48,10 @@ function attrs(it){
 }
 function rowActions(it){
   if (it.kind === 'dir') {
-    return '<button type="button" class="tv-btn tv-btn-ghost" data-fx-act="open">打开</button>';
+    return '<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-fx-act="open">打开</button>';
   }
-  var dl = X.previewUrl(it.ref, true);
-  return '<button type="button" class="tv-btn tv-btn-ghost" data-fx-act="preview">预览</button>'
-    + '<a class="tv-btn tv-btn-ghost" href="' + esc(dl) + '" target="_blank" rel="noopener" download>下载</a>';
+  return (F && typeof F.onPick === 'function' ? '<button type="button" class="tv-btn tv-btn-primary tv-btn-sm" data-fx-act="pick">选取</button> ' : '')
+    + '<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-fx-act="preview">预览</button>';
 }
 function listHtml(list){
   var html = '<div style="padding:6px">';
@@ -192,6 +191,18 @@ function onContentClick(ev){
     if (act === 'dir') { load(btn.getAttribute('data-fx-path') || ''); return; }
     if (act === 'view') { F.view = btn.getAttribute('data-fx-view') === 'grid' ? 'grid' : 'list'; render(); return; }
     if (act === 'close') { TV.closeModal(); return; }
+    if (act === 'pick') {
+      var prow = btn.closest('[data-fx-row]');
+      if (prow && F.onPick) {
+        var pref = prow.getAttribute('data-fx-ref') || '';
+        var pname = prow.getAttribute('data-fx-name') || '';
+        var plan = lanFor(prow.getAttribute('data-fx-path') || '');
+        var fn = F.onPick;
+        TV.closeModal();
+        try { fn(pref, pname, plan); } catch (e) {}
+      }
+      return;
+    }
     var host = btn.closest('[data-fx-row]');
     if (host) { select(host); openRow(host); }
     return;
@@ -244,7 +255,7 @@ TV.openFileExplorer = function(spaceId, opts){
   if (modal) modal.classList.add('tv-explorer-modal');
   content.style.padding = '0';
   F = { sid: sid, prefix: String(o.lanPathPrefix || ''), path: initPath, view: 'list', filter: '',
-    selected: '', highlight: highlight, dirs: [], files: [], el: content };
+    selected: '', highlight: highlight, dirs: [], files: [], el: content, onPick: (typeof o.onPick === 'function' ? o.onPick : null) };
   content.onclick = onContentClick;
   content.ondblclick = onContentDblClick;
   content.onkeydown = onContentKey;

@@ -34,7 +34,7 @@ function ctInvoiceHtml(inv){
     html+='<button type="button" class="tv-btn tv-btn-ghost" data-inv="'+esc(inv.id)+'" data-inv-status="voided">作废</button>';
     html+='<button type="button" class="tv-btn tv-btn-ghost" data-inv="'+esc(inv.id)+'" data-inv-status="red_offset">红冲</button>';
   }
-  if(inv.source_ref)html+='<a href="/api/files/preview?source_ref='+encodeURIComponent(inv.source_ref)+'" target="_blank" rel="noopener">查看原件</a>';
+  if(inv.source_ref)html+='<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-preview-open="'+esc(inv.source_ref)+'" data-preview-title="'+esc(inv.invoice_no||'发票原件')+'">预览</button>';
   return html+'</div>';
 }
 function ctPaymentHtml(p){
@@ -42,7 +42,7 @@ function ctPaymentHtml(p){
   html+='<b>'+money(p.amount)+'</b><span class="tv-muted">'+esc(p.pay_date||'')+'</span>';
   html+='<span>'+esc(p.payer_name||'付款方未填写')+'</span>';
   html+='<span class="tv-muted">收款主体：'+esc(p.receiver_entity||'未填写')+'</span>';
-  if(p.source_ref)html+='<a href="/api/files/preview?source_ref='+encodeURIComponent(p.source_ref)+'" target="_blank" rel="noopener">查看原件</a>';
+  if(p.source_ref)html+='<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-preview-open="'+esc(p.source_ref)+'" data-preview-title="收款回单">预览</button>';
   return html+'</div>';
 }
 

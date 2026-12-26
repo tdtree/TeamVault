@@ -996,6 +996,8 @@ async function processBlobImport(
       {
         space_id: spaceId,
         indexed_file_id: null,
+        department_id: asId(job.department_id) ?? asId((space as any).department_id) ?? null,
+        doc_source: 'upload',
         title,
         category,
         source_path: relPath,

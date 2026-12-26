@@ -49,6 +49,7 @@ export interface MountSpaceRow {
   last_scan_at: number
   created_at: number
   source_type?: 'local' | 'smb' | string
+  department_id?: number | null
   remote_host?: string
   remote_share?: string
   remote_subpath?: string
@@ -89,6 +90,8 @@ export interface KbDocumentRow {
   id: number
   space_id: number
   indexed_file_id: number | null
+  department_id?: number | null
+  doc_source?: 'nas' | 'web' | 'upload' | string
   title: string
   category: string
   source_path: string

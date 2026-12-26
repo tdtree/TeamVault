@@ -31,7 +31,7 @@ import { extractEntryToBuffer } from '../ingest-fs/archive.js'
 import { canAccessDepartment } from '../departments/service.js'
 import { getOutputFile, resolveStoredOutputPath } from '../ledger/workspace-outputs.js'
 import { buildArchiveTree, buildStructuredPreview, extractArchiveEntryBuffer, resolvePreviewSource } from './file-preview-ext.js'
-import { getPdfPageCount, renderPdfPagePng } from './pdf-preview.js'
+import { getPdfPageInfo, renderPdfPagePng } from './pdf-preview.js'
 import { registerAuthRoutes } from './routes/auth.js'
 import { registerCertsRoutes } from './routes/certs.js'
 import { registerChatRoutes } from './routes/chat.js'
@@ -46,6 +46,8 @@ import { registerSpacesRoutes } from './routes/spaces.js'
 import { registerSystemRoutes } from './routes/system.js'
 import { registerTemplatesRoutes } from './routes/templates.js'
 import { registerVersionsRoutes } from './routes/versions.js'
+import { registerWorkbookRoutes } from './routes/workbook.js'
+import { registerDesignHubRoutes } from './routes/design-hub.js'
 
 export interface AppContext {
   db: Database.Database
@@ -344,6 +346,13 @@ const MIME_BY_EXT: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
   '.htm': 'text/html; charset=utf-8',
   '.xml': 'application/xml; charset=utf-8',
+  '.yaml': 'text/yaml; charset=utf-8',
+  '.yml': 'text/yaml; charset=utf-8',
+  '.log': 'text/plain; charset=utf-8',
+  '.sql': 'text/plain; charset=utf-8',
+  '.ofd': 'application/ofd',
+  '.dwg': 'application/acad',
+  '.dxf': 'application/dxf',
   '.doc': 'application/msword',
   '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
   '.xls': 'application/vnd.ms-excel',
@@ -461,12 +470,14 @@ async function handleFilePreview(ctx: ApiContext): Promise<void> {
     } catch {
       blobMeta = undefined
     }
+    const deptId = Number(blobMeta?.department_id ?? 0)
     const canRead =
       Number(user.is_admin) === 1 ||
-      hasFeature(user, 'can_view_finance') ||
-      hasFeature(user, 'can_edit_ledger') ||
-      Boolean(blobMeta?.space_id && canAccessSpace(ctx.db, user, Number(blobMeta.space_id))) ||
-      Boolean(blobMeta?.department_id && canAccessDepartment(ctx.db, user, Number(blobMeta.department_id)))
+      (Number.isInteger(deptId) && deptId > 0
+        ? canAccessDepartment(ctx.db, user, deptId)
+        : hasFeature(user, 'can_view_finance') ||
+          hasFeature(user, 'can_edit_ledger') ||
+          Boolean(blobMeta?.space_id && canAccessSpace(ctx.db, user, Number(blobMeta.space_id))))
     if (!canRead) throw ctx.fail(403, PERMISSION_DENIED_ERROR)
     let filePath: string
     try {
@@ -664,6 +675,8 @@ export function createApp(ctx: AppContext): { server: Server; handler: (req: Inc
   registerTemplatesRoutes(router, appCtx)
   registerOutputsRoutes(router, appCtx)
   registerVersionsRoutes(router, appCtx)
+  registerWorkbookRoutes(router, appCtx)
+  registerDesignHubRoutes(router, appCtx)
   registerSearchRoutes(router, appCtx)
   registerSpacesRoutes(router, appCtx)
   registerSystemRoutes(router, appCtx)
@@ -701,8 +714,8 @@ export function createApp(ctx: AppContext): { server: Server; handler: (req: Inc
     try {
       const source = await resolvePreviewSource(ctx.db, ctx.dataDir, user, sourceRef)
       if (!source.physicalPath) throw ctx.fail(400, '请先解压或下载该压缩包内 PDF 后查看')
-      const pageCount = await getPdfPageCount(source.physicalPath)
-      ctx.ok({ sourceRef, pageCount })
+      const info = await getPdfPageInfo(source.physicalPath)
+      ctx.ok({ sourceRef, pageCount: info.pageCount, available: info.available })
     } catch (err: any) {
       const status = Number(err?.status)
       if (status >= 400 && status < 600) throw ctx.fail(status, String(err?.message ?? '读取 PDF 页数失败'))

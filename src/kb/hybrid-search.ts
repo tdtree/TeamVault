@@ -12,6 +12,8 @@ export type Db = Database.Database
 export interface HybridSearchOptions {
   query: string
   allowedSpaceIds: number[]
+  /** 可访问部门 id 列表；null/undefined 为不额外限部门，数组则只返回公共或授权部门文档 */
+  allowedDeptIds?: number[] | null
   limit?: number
   ftsLimit?: number
   vectorLimit?: number
@@ -145,10 +147,27 @@ function blobToFloat32(blob: Uint8Array, embedDim: number): Float32Array {
   return out
 }
 
-function loadSpaceVectors(db: Db, spaceIds: number[], includeHistorical: boolean): CachedVector[] {
-  // 写操作纪元（而非 total_changes）作缓存 key：任何 KB 写入/空间变动即失效
+function deptFilterClause(allowedDeptIds: number[] | null | undefined, alias = 'd'): { sql: string; params: number[]; key: string } {
+  if (!Array.isArray(allowedDeptIds)) return { sql: '', params: [], key: 'all' }
+  const ids = normalizeSpaceIds(allowedDeptIds)
+  if (ids.length === 0) return { sql: ` AND ${alias}.department_id IS NULL`, params: [], key: 'pub' }
+  return {
+    sql: ` AND (${alias}.department_id IS NULL OR ${alias}.department_id IN (${ids.map(() => '?').join(', ')}))`,
+    params: ids,
+    key: ids.join(','),
+  }
+}
+
+function loadSpaceVectors(
+  db: Db,
+  spaceIds: number[],
+  includeHistorical: boolean,
+  allowedDeptIds?: number[] | null,
+): CachedVector[] {
+  // 写操作纪元 + 部门范围作缓存 key：任何 KB 写入/空间或部门变动即失效，且不同部门视角绝不串缓存
   const version = getKbVectorEpoch(db)
-  const cacheKey = `${version}:${includeHistorical ? 1 : 0}:${spaceIds.join(',')}`
+  const dept = deptFilterClause(allowedDeptIds, 'd')
+  const cacheKey = `${version}:${includeHistorical ? 1 : 0}:${spaceIds.join(',')}:${dept.key}`
   const cached = vectorCache.get(cacheKey)
   if (cached) {
     // 命中后刷新为新的 15 分钟闲置（滑动过期）
@@ -162,8 +181,8 @@ function loadSpaceVectors(db: Db, spaceIds: number[], includeHistorical: boolean
                JOIN kb_documents d ON d.id = c.doc_id
                WHERE c.space_id IN (${spaceIds.map(() => '?').join(', ')})
                  AND c.embedding IS NOT NULL
-                 AND c.embed_dim > 0${latestSql}`
-  const rows = cachedStatement(db, sql).all(...spaceIds) as Array<{
+                 AND c.embed_dim > 0${latestSql}${dept.sql}`
+  const rows = cachedStatement(db, sql).all(...spaceIds, ...dept.params) as Array<{
     chunk_id: number
     space_id: number
     embedding: Buffer | Uint8Array
@@ -264,10 +283,10 @@ function collectCandidates(
   const rrfK = clampInt(opts?.rrfK, DEFAULT_RRF_K, 1, 10000)
   const includeHistorical = opts?.includeHistorical === true
 
-  // 1) FTS5 召回（SQL 内已前置 space_id IN 过滤）
-  const ftsHits = query ? searchFts(db, query, spaceIds, ftsLimit, includeHistorical) : []
+  // 1) FTS5 召回（SQL 内已前置 space_id 与部门隔离过滤）
+  const ftsHits = query ? searchFts(db, query, spaceIds, ftsLimit, includeHistorical, opts?.allowedDeptIds) : []
 
-  // 2) 向量召回（内存点积，按空间缓存 embeddings）
+  // 2) 向量召回（内存点积，按空间+部门缓存 embeddings）
   let vecHits: Array<{ chunk_id: number; score: number }> = []
   if (opts?.queryVector && opts.queryVector.length > 0) {
     const queryVec = toFloat32Normalized(opts.queryVector)
@@ -288,7 +307,7 @@ function collectCandidates(
           console.warn(`[检索] ${dimCheck.message}`)
         }
       } else {
-        const vectors = loadSpaceVectors(db, spaceIds, includeHistorical)
+        const vectors = loadSpaceVectors(db, spaceIds, includeHistorical, opts?.allowedDeptIds)
         vecHits = vectorRecall(queryVec, vectors, vectorLimit)
       }
     }
@@ -330,15 +349,16 @@ function collectCandidates(
     .slice(0, poolLimit)
   if (rankedIds.length === 0) return []
 
-  // 4) 批量取命中块 + 文档元信息（再次带空间过滤兜底）
+  // 4) 批量取命中块 + 文档元信息（再次带空间与部门过滤兜底）
   const latestSql = includeHistorical ? '' : ' AND d.is_latest = 1'
+  const dept = deptFilterClause(opts?.allowedDeptIds, 'd')
   const metaSql = `SELECT c.id AS chunk_id, c.doc_id, c.space_id, c.chunk_index, c.heading_path,
                           c.page_hint, c.content, d.source_path, d.file_mtime_date
                    FROM kb_chunks c
                    JOIN kb_documents d ON d.id = c.doc_id
                    WHERE c.id IN (${rankedIds.map(() => '?').join(', ')})
-                     AND c.space_id IN (${spaceIds.map(() => '?').join(', ')})${latestSql}`
-  const metaRows = cachedStatement(db, metaSql).all(...rankedIds, ...spaceIds) as ChunkMetaRow[]
+                     AND c.space_id IN (${spaceIds.map(() => '?').join(', ')})${latestSql}${dept.sql}`
+  const metaRows = cachedStatement(db, metaSql).all(...rankedIds, ...spaceIds, ...dept.params) as ChunkMetaRow[]
   const metaById = new Map<number, ChunkMetaRow>()
   for (const row of metaRows) metaById.set(Number(row.chunk_id), row)
 

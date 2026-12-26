@@ -2,8 +2,11 @@
 import type { Db } from '../ledger/db.js'
 import {
   PERMISSION_DENIED_ERROR,
+  getAccessibleDepartmentIds,
   getSpaceScope,
+  hasDepartmentPlugin,
   hasFeature,
+  isDefaultMemberUser,
   type AuthUser,
 } from '../auth/permissions.js'
 import {
@@ -710,9 +713,14 @@ export async function executeTool(
         const notices: string[] = []
         // 异步混合检索：已开启「检索精排模型」时先精排，失败/超时自动回退原排序
         const includeHistorical = argBool(safeArgs, ['includeHistorical', 'include_historical']) === true || /(旧版|老版|历史|历年|换证前|上一版|以往|201[89]|202[0-5])/.test(query)
+        const allowedDeptIds =
+          Number(user.is_admin) === 1 && !isDefaultMemberUser(user)
+            ? null
+            : getAccessibleDepartmentIds(db, user)
         const hits = await hybridSearchAsync(db, {
           query,
           allowedSpaceIds,
+          allowedDeptIds,
           limit,
           queryVector,
           includeHistorical,
@@ -1074,23 +1082,30 @@ export async function executeTool(
         const withinDays = argInt(safeArgs, ['withinDays', 'within_days'], 0, 3650) ?? 60
         const limit = argInt(safeArgs, ['limit'], 1, 200) ?? 50
 
-        const staffRows = db
-          .prepare(
-            `SELECT id, person_name, specialty, contract_end FROM registered_staff
-             WHERE status IN ('active','renewing') AND contract_end != ''
-               AND julianday(contract_end) - julianday(?) <= ?
-             ORDER BY contract_end ASC, id ASC LIMIT ?`,
-          )
-          .all(today, withinDays, limit) as Array<Record<string, any>>
-        const certRows = db
-          .prepare(
-            `SELECT id, cert_name, cert_category, holder_entity, expire_date FROM company_certs
-             WHERE status IN ('active','renewing') AND expire_date != ''
-               AND julianday(expire_date) - julianday(?) <= ?
-             ORDER BY expire_date ASC, id ASC LIMIT ?`,
-          )
-          .all(today, withinDays, limit) as Array<Record<string, any>>
-        const employeeRows = canUseEmployeeData
+        const canSeeStaff = hasDepartmentPlugin(db, user, 'registered_staff')
+        const canSeeCerts = hasDepartmentPlugin(db, user, 'company_certs')
+        const canSeeEmp = canUseEmployeeData && hasDepartmentPlugin(db, user, 'employees')
+        const staffRows = canSeeStaff
+          ? (db
+              .prepare(
+                `SELECT id, person_name, specialty, contract_end FROM registered_staff
+                 WHERE status IN ('active','renewing') AND contract_end != ''
+                   AND julianday(contract_end) - julianday(?) <= ?
+                 ORDER BY contract_end ASC, id ASC LIMIT ?`,
+              )
+              .all(today, withinDays, limit) as Array<Record<string, any>>)
+          : []
+        const certRows = canSeeCerts
+          ? (db
+              .prepare(
+                `SELECT id, cert_name, cert_category, holder_entity, expire_date FROM company_certs
+                 WHERE status IN ('active','renewing') AND expire_date != ''
+                   AND julianday(expire_date) - julianday(?) <= ?
+                 ORDER BY expire_date ASC, id ASC LIMIT ?`,
+              )
+              .all(today, withinDays, limit) as Array<Record<string, any>>)
+          : []
+        const employeeRows = canSeeEmp
           ? (db
               .prepare(
                 `SELECT id, emp_name, department_code, contract_end FROM employees
