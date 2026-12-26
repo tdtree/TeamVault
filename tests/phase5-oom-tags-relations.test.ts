@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { openDatabase } from '../src/ledger/db.js'
 import { collectArchiveEntries } from '../src/ingest-fs/archive.js'
-import { scanSpace } from '../src/ingest-fs/scanner.js'
+import { getScanProgress, scanSpace } from '../src/ingest-fs/scanner.js'
 import { enqueueIngestJob, resetStuckRunningJobs } from '../src/ingest-fs/job-queue.js'
 import {
   autoTagFiles,
@@ -120,6 +120,32 @@ describe('Phase 5: OOM 防护 + 性能缓存 + 多标签虚拟分类 + 文件反
     const row = db.prepare(`SELECT status, error_msg FROM indexed_files WHERE space_id = ? AND rel_path = 'huge.zip'`).get(spId) as any
     expect(row.status).toBe('skipped')
     expect(String(row.error_msg)).toContain('跳过压缩包扫描')
+    db.close()
+  })
+
+  it('并发调用 scanSpace 同一空间时自动合并为单次执行，进度不会翻倍超过 total', async () => {
+    const dir = makeTmpDir('tv-p5-mutex-')
+    for (let i = 0; i < 4; i++) {
+      const p = join(dir, `f${i}.txt`)
+      writeFileSync(p, `文档内容 ${i}`, 'utf8')
+      tempFiles.push(p)
+    }
+    const db = openDatabase(':memory:')
+    const spId = Number(
+      db
+        .prepare(
+          `INSERT INTO mount_spaces (code, name, host_mount_path, lan_path_prefix, ingest_mode, inbox_hints, allow_cloud_ocr, enabled, last_scan_at, created_at)
+           VALUES ('s_mtx', '并发测试空间', ?, '', 'kb_only', '', 0, 1, 0, ?)`,
+        )
+        .run(dir, Date.now()).lastInsertRowid,
+    )
+    const [r1, r2] = await Promise.all([scanSpace(db, spId), scanSpace(db, spId)])
+    expect(r1).toEqual(r2)
+    expect(r1.processed).toBe(4)
+    const prog = getScanProgress()
+    expect(prog.processed).toBeLessThanOrEqual(prog.total)
+    expect(prog.processed).toBe(4)
+    expect(prog.total).toBe(4)
     db.close()
   })
 

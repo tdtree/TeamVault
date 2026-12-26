@@ -37,6 +37,10 @@ export interface ScanProgress {
 }
 
 const MAX_PROGRESS_ERRORS = 50
+let nextProgressOwner = 1
+let currentProgressOwner = 0
+// 按 (db 实例, spaceId) 防重并发：防止定时扫描、入库队列与手动同步同时重扫同一空间导致双倍 I/O 与进度翻倍
+const activeSpaceScans = new WeakMap<object, Map<number, Promise<ScanSpaceResult>>>()
 
 const progressState: ScanProgress = {
   scanning: false,
@@ -582,12 +586,39 @@ export async function scanSpace(
   spaceId: number,
   opts: ScanOptions = {},
 ): Promise<ScanSpaceResult> {
+  const onlyRelRaw = String(opts.onlyRelPath ?? '').trim().replace(/\\/g, '/')
+  if (!onlyRelRaw) {
+    let bySpace = activeSpaceScans.get(db as object)
+    if (!bySpace) {
+      bySpace = new Map<number, Promise<ScanSpaceResult>>()
+      activeSpaceScans.set(db as object, bySpace)
+    }
+    const existing = bySpace.get(spaceId)
+    if (existing) return existing
+    const run = runScanSpace(db, spaceId, opts).finally(() => {
+      const m = activeSpaceScans.get(db as object)
+      if (m && m.get(spaceId) === run) m.delete(spaceId)
+    })
+    bySpace.set(spaceId, run)
+    return run
+  }
+  return runScanSpace(db, spaceId, opts)
+}
+
+async function runScanSpace(
+  db: Database.Database,
+  spaceId: number,
+  opts: ScanOptions = {},
+): Promise<ScanSpaceResult> {
   const space = db.prepare(`SELECT * FROM mount_spaces WHERE id = ?`).get(spaceId) as MountSpaceRow | undefined
   if (!space) throw new Error(`挂载空间不存在：${spaceId}`)
   if (Number(space.enabled) !== 1) return { ...EMPTY_RESULT }
   const hostPath = String(space.host_mount_path ?? '').trim()
   if (!hostPath) return { ...EMPTY_RESULT }
 
+  const myOwner = nextProgressOwner++
+  currentProgressOwner = myOwner
+  let localProcessed = 0
   progressState.scanning = true
   progressState.spaceId = Number(space.id)
   progressState.spaceName = space.name
@@ -622,7 +653,9 @@ export async function scanSpace(
       ? items.filter((it) => it.relPath.replace(/\\/g, '/') === onlyRelRaw)
       : items
 
-    progressState.total = scopedItems.length
+    if (currentProgressOwner === myOwner) {
+      progressState.total = scopedItems.length
+    }
 
     const existingRows = db
       .prepare(`SELECT id, rel_path, mtime_ms, file_size FROM indexed_files WHERE space_id = ?`)
@@ -670,7 +703,10 @@ export async function scanSpace(
     }
 
     for (const item of scopedItems) {
-      progressState.processed++
+      localProcessed++
+      if (currentProgressOwner === myOwner) {
+        progressState.processed = Math.min(localProcessed, scopedItems.length)
+      }
       result.processed++
       if (seenPaths.has(item.relPath)) continue
       seenPaths.add(item.relPath)
@@ -1048,7 +1084,9 @@ export async function scanSpace(
     }
     return result
   } finally {
-    progressState.scanning = false
+    if (currentProgressOwner === myOwner) {
+      progressState.scanning = false
+    }
   }
 }
 
