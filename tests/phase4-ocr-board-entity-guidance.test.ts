@@ -14,6 +14,9 @@ import {
 import { createDepartment, setDepartmentUsers } from '../src/departments/service.js'
 import { insertDocumentWithChunks } from '../src/kb/db.js'
 import { createSubcontract } from '../src/ledger/workbook.js'
+import { enqueueIngestJob, processNextIngestJob } from '../src/ingest-fs/job-queue.js'
+import { saveBlobStream } from '../src/perf/stream-blob.js'
+import { Readable } from 'node:stream'
 import { createApp } from '../src/server/http.js'
 import { createSession, SESSION_COOKIE_NAME } from '../src/auth/session.js'
 import { hashPassword } from '../src/auth/password.js'
@@ -250,10 +253,91 @@ describe('Phase 4: 手动识字单文件重扫 + 部门资料看板 + 单位关�
 
       const pdfOnly = await reqJson(server, 'GET', `/api/departments/${dept.id}/board?ext=pdf&q=GB50016`, member.cookie)
       expect(pdfOnly.json.data.total).toBe(1)
+
+      // 写入与 NAS 源文件相同 content_hash(h1) 的重复上传文档与第二条 NAS 记录，验证默认跨来源去重
+      insertDocumentWithChunks(db, {
+        space_id: spaceId,
+        department_id: dept.id,
+        doc_source: 'upload',
+        title: 'GB50016重复上传.pdf',
+        category: '规范',
+        source_path: 'blob:dup001',
+        file_mtime_date: '2026-12-26',
+        content_md: 'dup',
+        content_hash: 'h1',
+        created_by: 'member_in',
+        chunks: [],
+      })
+      db.prepare(
+        `INSERT INTO indexed_files (space_id, rel_path, archive_parent, file_ext, mtime_ms, file_size, content_hash, ocr_pages_used, status, error_msg, updated_at)
+         VALUES (?, '规范副本/GB50016-2014.pdf', '', 'pdf', ?, 2048, 'h1', 0, 'indexed', '', ?)`,
+      ).run(spaceId, now, now - 10)
+
+      const deduped = await reqJson(server, 'GET', `/api/departments/${dept.id}/board`, member.cookie)
+      expect(deduped.status).toBe(200)
+      expect(deduped.json.data.total).toBe(4)
+      expect(deduped.json.data.duplicateCount).toBe(2)
+      const canonical = deduped.json.data.items.find((x: any) => x.contentHash === 'h1')
+      expect(canonical.source).toBe('nas')
+      expect(canonical.dupCount).toBe(2)
+
+      const rawAll = await reqJson(server, 'GET', `/api/departments/${dept.id}/board?dedup=0`, member.cookie)
+      expect(rawAll.json.data.total).toBe(6)
     } finally {
       server.close()
       db.close()
     }
+  })
+
+  it('blob_import 对同空间同部门重复内容自动去重复用，不产生重复知识文档', async () => {
+    const db = openDatabase(':memory:')
+    const dataDir = makeTmpDir('tv-p4-dedup-job-')
+    const now = Date.now()
+    const dept = createDepartment(db, { code: 'p4_dedup', name: '去重测试部', enabledPlugins: ['kb_docs'] }, now)
+    const spInfo = db
+      .prepare(
+        `INSERT INTO mount_spaces (code, name, department_id, host_mount_path, lan_path_prefix, ingest_mode, inbox_hints, allow_cloud_ocr, enabled, last_scan_at, created_at)
+         VALUES ('nas_dd', '上传测试空间', ?, '', '', 'kb_only', '', 0, 1, 0, ?)`,
+      )
+      .run(dept.id, now)
+    const spaceId = Number(spInfo.lastInsertRowid)
+    const content = Buffer.from('这是一份用于验证上传去重的标准说明文档正文。', 'utf8')
+    const saved = await saveBlobStream(Readable.from([content]), dataDir)
+
+    const job1 = enqueueIngestJob(db, {
+      job_type: 'blob_import',
+      space_id: spaceId,
+      department_id: dept.id,
+      blob_hash: saved.hash,
+      rel_path: 'doc-a.txt',
+      original_name: 'doc-a.txt',
+      ingest_mode: 'kb_only',
+      created_by: 'u1',
+      nowMs: now,
+    })
+    const job2 = enqueueIngestJob(db, {
+      job_type: 'blob_import',
+      space_id: spaceId,
+      department_id: dept.id,
+      blob_hash: saved.hash,
+      rel_path: 'doc-b.txt',
+      original_name: 'doc-b.txt',
+      ingest_mode: 'kb_only',
+      created_by: 'u1',
+      nowMs: now + 10,
+    })
+
+    await processNextIngestJob(db, { dataDir })
+    await processNextIngestJob(db, { dataDir })
+
+    const r1 = db.prepare(`SELECT status, result_doc_id FROM ingest_jobs WHERE id = ?`).get(job1.id) as any
+    const r2 = db.prepare(`SELECT status, result_doc_id, error_msg FROM ingest_jobs WHERE id = ?`).get(job2.id) as any
+    expect(r1.status).toBe('done')
+    expect(r2.status).toBe('done')
+    expect(r2.result_doc_id).toBe(r1.result_doc_id)
+    expect(String(r2.error_msg)).toContain('自动去重复用')
+    expect(db.prepare(`SELECT COUNT(*) AS c FROM kb_documents WHERE space_id = ?`).get(spaceId)).toEqual({ c: 1 })
+    db.close()
   })
 
   it('单位关系自动判断 + 离线白话文引导解析 + LLM 解析回退 + 批量重分类证照', async () => {

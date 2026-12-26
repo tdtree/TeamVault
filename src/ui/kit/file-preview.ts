@@ -9,6 +9,7 @@ function ico(n,s){return (typeof TV.icon==='function')?TV.icon(n,s||15):''}
 var SHELL='<div class="tv-modal" role="dialog" aria-modal="true">'
   +'<div class="tv-modal-head"><div class="tv-modal-title" id="fpTitle"></div>'
   +'<a class="tv-preview-dl-icon" id="fpDl" target="_blank" rel="noopener" download title="下载源文件" aria-label="下载源文件"></a>'
+  +'<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-fp-act="relations" title="查看关联业务记录与所属标签">关联/标签</button>'
   +'<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-fp-act="copy" title="复制局域网路径">复制路径</button>'
   +'<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-fp-act="close" aria-label="关闭">×</button></div>'
   +'<div class="tv-preview-toolbar" id="fpBar"></div>'
@@ -194,6 +195,7 @@ function onClick(ev){
   if(act==='close'){closePreview();return}
   if(!S)return;
   if(act==='copy'){copyLan();return}
+  if(act==='relations'){if(typeof TV.openFileRelations==='function')TV.openFileRelations(S.ref,S.title);return}
   if(act==='prev'){step(-1);return}
   if(act==='next'){step(1);return}
   if(act==='zoomin'){setZoom(S.zoom+25);return}

@@ -163,7 +163,7 @@ function open(){
     + '<label class="tv-row" style="display:flex;gap:6px;align-items:center"><input type="checkbox" id="tvSearchHist"'
     + (ST.historyOn ? ' checked' : '') + '><span>包含历史旧版</span></label>'
     + '</div>'
-    + '<div class="tv-search-hint" style="border:1px solid var(--border);border-radius:6px;margin-bottom:8px">空格多词 · ext:pdf 或 *.xlsx · dept:财务部 或 路径/ · Tab 切模式 · Ctrl+Enter 定位文件夹</div>'
+    + '<div class="tv-search-hint" style="border:1px solid var(--border);border-radius:6px;margin-bottom:8px">单击选中 · 双击/回车打开 · 空格多词 · ext:pdf · dept:财务部 · Tab 切模式 · Ctrl+Enter 定位文件夹</div>'
     + '<div id="tvSearchResults" class="tv-list" style="max-height:50vh;overflow:auto;padding-top:6px"></div>'
     + '<div class="tv-search-meta" id="tvSearchMeta" style="padding:8px 2px 0;white-space:normal;word-break:break-all"></div>'
     + '</div>';
@@ -198,14 +198,23 @@ function open(){
     var b = t && t.closest ? t.closest('[data-smode]') : null;
     if(b) setMode(b.getAttribute('data-smode'));
   };
-  if(box) box.onclick = function(ev){
-    var t = ev.target;
-    if(!t || !t.closest) return;
-    var row = t.closest('[data-si]');
-    if(!row) return;
-    setActive(Number(row.getAttribute('data-si')) || 0);
-    openActive();
-  };
+  if(box){
+    box.onclick = function(ev){
+      var t = ev.target;
+      if(!t || !t.closest) return;
+      var row = t.closest('[data-si]');
+      if(!row) return;
+      setActive(Number(row.getAttribute('data-si')) || 0);
+    };
+    box.ondblclick = function(ev){
+      var t = ev.target;
+      if(!t || !t.closest) return;
+      var row = t.closest('[data-si]');
+      if(!row) return;
+      setActive(Number(row.getAttribute('data-si')) || 0);
+      openActive();
+    };
+  }
   runSearch();
 }
 function bind(){

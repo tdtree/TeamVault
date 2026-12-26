@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto'
 import { readdirSync, realpathSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import type Database from 'better-sqlite3'
-import { isInsideRoot } from '../auth/permissions.js'
+import { assertSafeArchiveEntryPath, isInsideRoot } from '../auth/permissions.js'
 import { createSemaphore } from '../perf/concurrency.js'
 import type { IndexedFileRow, MountSpaceRow } from '../ledger/types.js'
 import {
@@ -13,7 +13,7 @@ import {
 } from '../kb/db.js'
 import { chunkMarkdown } from '../kb/chunker.js'
 import { base64ToFloat32 } from '../kb/vector.js'
-import { collectArchiveEntries, isArchivePath } from './archive.js'
+import { isArchivePath, listArchiveEntries } from './archive.js'
 import { isIgnored, loadIgnoreRules, type IgnoreRules } from './ignore.js'
 import {
   parseBufferToMarkdown,
@@ -125,6 +125,7 @@ interface ScanItem {
   mtimeMs: number
   size: number
   extract?: () => Promise<Buffer>
+  archiveListingMd?: string
   forcedStatus?: ForcedStatus
   forcedReason?: string
 }
@@ -158,6 +159,28 @@ function titleOf(relPath: string): string {
 // ==================== CAD 图纸元数据索引（.dwg / .dxf 绝不二进制解析或 OCR） ====================
 
 const CAD_METADATA_EXTS = new Set(['dwg', 'dxf'])
+// 后台扫描内存保护红线：超大压缩包/超大普通文件仅登记元数据，防 GB 级文件撑爆容器内存
+const DEFAULT_MAX_SCAN_ARCHIVE_BYTES = 100 * 1024 * 1024
+const DEFAULT_MAX_SCAN_FILE_BYTES = 50 * 1024 * 1024
+const DEFAULT_MAX_SCAN_ARCHIVE_ENTRY_BYTES = 10 * 1024 * 1024
+const DEFAULT_MAX_SCAN_ARCHIVE_TOTAL_BYTES = 80 * 1024 * 1024
+const DEFAULT_MAX_SCAN_ARCHIVE_ENTRIES = 500
+
+function maxScanArchiveBytes(): number {
+  const mb = Number(process.env.TV_MAX_ARCHIVE_SCAN_MB)
+  if (Number.isFinite(mb) && mb > 0) return Math.floor(mb * 1024 * 1024)
+  return DEFAULT_MAX_SCAN_ARCHIVE_BYTES
+}
+
+function maxScanFileBytes(): number {
+  const mb = Number(process.env.TV_MAX_FILE_SCAN_MB)
+  if (Number.isFinite(mb) && mb > 0) return Math.floor(mb * 1024 * 1024)
+  return DEFAULT_MAX_SCAN_FILE_BYTES
+}
+
+function shouldSkipArchiveScan(): boolean {
+  return process.env.TV_SKIP_ARCHIVE_SCAN === '1'
+}
 
 function formatByteSize(bytes: number): string {
   const n = Number(bytes)
@@ -185,6 +208,42 @@ export function buildCadMetadataMarkdown(input: {
     '',
     '> 本条目为 CAD 工程图纸的元数据索引（不解析二进制内容），可通过原始文件下载或预览。',
   ].join('\n')
+}
+
+// ==================== 压缩包纯目录索引（绝不解压内容，防 GB 级压缩包 OOM） ====================
+
+const MAX_ARCHIVE_LIST_ENTRIES = 500
+const MAX_ARCHIVE_MD_ENTRIES = 300
+
+function buildArchiveListingMarkdown(input: {
+  title: string
+  relPath: string
+  format: string
+  size: number
+  mtimeDate: string
+  entries: Array<{ innerPath: string; size: number }>
+  truncated: boolean
+}): string {
+  const shown = input.entries.slice(0, MAX_ARCHIVE_MD_ENTRIES)
+  const lines = [
+    `# 压缩包：${input.title}`,
+    '',
+    `路径：${input.relPath}`,
+    `格式：${(input.format || 'archive').toUpperCase()}`,
+    `压缩包大小：${input.size} 字节（${formatByteSize(input.size)}）`,
+    `更新日期：${input.mtimeDate}`,
+    `有效文件数：${input.entries.length}${input.truncated ? '+' : ''} 个`,
+    '',
+    '## 目录清单（仅读取目录，未解压内容）',
+    '',
+    ...shown.map((e) => `- ${e.innerPath}（${formatByteSize(e.size)}）`),
+  ]
+  const rest = input.entries.length - shown.length
+  if (rest > 0 || input.truncated) {
+    lines.push('', `> 其余 ${rest > 0 ? `${rest} 个` : '部分'}条目已省略，可通过文件浏览器按需直读浏览。`)
+  }
+  lines.push('', '> 本条目仅索引压缩包目录信息（后台不做解压），可在文件浏览器按需预览或下载单个文件。')
+  return lines.join('\n')
 }
 
 export function isCadMetadataExt(ext: string): boolean {
@@ -285,9 +344,24 @@ async function collectItems(
     const size = Number(st.size)
 
     if (isArchivePath(rel)) {
-      let collected
+      if (shouldSkipArchiveScan()) {
+        items.push({
+          relPath: rel,
+          physicalPath: abs,
+          isArchiveInner: false,
+          archiveParent: '',
+          fileExt: extOf(rel),
+          mtimeMs,
+          size,
+          forcedStatus: 'skipped',
+          forcedReason: '已开启跳过压缩包扫描（TV_SKIP_ARCHIVE_SCAN=1），未纳入知识库',
+        })
+        continue
+      }
+      // 仅使用 yauzl / 7z -l 读取压缩包目录清单，绝不解压文件内容（支持 GB 级包零内存风险）
+      let listing
       try {
-        collected = await collectArchiveEntries(abs, rel)
+        listing = await listArchiveEntries(abs, { maxEntries: MAX_ARCHIVE_LIST_ENTRIES })
       } catch (err: any) {
         items.push({
           relPath: rel,
@@ -298,14 +372,11 @@ async function collectItems(
           mtimeMs,
           size,
           forcedStatus: 'skipped',
-          forcedReason: `压缩包解析失败：${String(err?.message ?? err)}`,
+          forcedReason: `压缩包目录读取失败，未纳入知识库：${String(err?.message ?? err)}`,
         })
         continue
       }
-      if (collected.skippedReasons.length > 0) {
-        for (const reason of collected.skippedReasons) pushProgressError(`${rel}: ${reason}`)
-      }
-      if (collected.encrypted) {
+      if (listing.encrypted || listing.error === 'ENCRYPTED') {
         items.push({
           relPath: rel,
           physicalPath: abs,
@@ -315,9 +386,15 @@ async function collectItems(
           mtimeMs,
           size,
           forcedStatus: 'encrypted_skipped',
-          forcedReason: '加密压缩包，已跳过',
+          forcedReason: '加密压缩包，已跳过（未纳入知识库）',
         })
-      } else if (collected.files.length === 0 && collected.skippedReasons.length > 0) {
+        continue
+      }
+      if (listing.error) {
+        const msg =
+          listing.error === '7Z_UNAVAILABLE'
+            ? '服务端未安装 7z，无法读取该压缩包目录，未纳入知识库'
+            : `无法读取压缩包目录，未纳入知识库：${listing.error}`
         items.push({
           relPath: rel,
           physicalPath: abs,
@@ -327,22 +404,52 @@ async function collectItems(
           mtimeMs,
           size,
           forcedStatus: 'skipped',
-          forcedReason: collected.skippedReasons[0],
+          forcedReason: msg,
         })
         continue
       }
-      for (const file of collected.files) {
-        items.push({
-          relPath: file.virtualPath,
-          physicalPath: null,
-          isArchiveInner: true,
-          archiveParent: rel,
-          fileExt: extOf(file.innerPath),
-          mtimeMs,
-          size: file.size,
-          extract: file.extract,
-        })
+      const safeFiles: Array<{ innerPath: string; size: number }> = []
+      for (const entry of listing.entries) {
+        if (entry.isDirectory) continue
+        try {
+          const safeInner = assertSafeArchiveEntryPath(entry.innerPath)
+          safeFiles.push({ innerPath: safeInner, size: Number(entry.size) || 0 })
+        } catch {
+          pushProgressError(`${rel}: 跳过不安全条目 ${entry.innerPath}`)
+        }
       }
+      if (safeFiles.length === 0) {
+        items.push({
+          relPath: rel,
+          physicalPath: abs,
+          isArchiveInner: false,
+          archiveParent: '',
+          fileExt: extOf(rel),
+          mtimeMs,
+          size,
+          forcedStatus: 'skipped',
+          forcedReason: '压缩包内无有效可读文件条目，未纳入知识库',
+        })
+        continue
+      }
+      items.push({
+        relPath: rel,
+        physicalPath: abs,
+        isArchiveInner: false,
+        archiveParent: '',
+        fileExt: extOf(rel),
+        mtimeMs,
+        size,
+        archiveListingMd: buildArchiveListingMarkdown({
+          title: titleOf(rel),
+          relPath: rel,
+          format: listing.format,
+          size,
+          mtimeDate: formatLocalDate(mtimeMs),
+          entries: safeFiles,
+          truncated: listing.entries.length >= MAX_ARCHIVE_LIST_ENTRIES,
+        }),
+      })
       continue
     }
 
@@ -518,9 +625,9 @@ export async function scanSpace(
     progressState.total = scopedItems.length
 
     const existingRows = db
-      .prepare(`SELECT * FROM indexed_files WHERE space_id = ?`)
-      .all(spaceId) as IndexedFileRow[]
-    const existingByPath = new Map<string, IndexedFileRow>()
+      .prepare(`SELECT id, rel_path, mtime_ms, file_size FROM indexed_files WHERE space_id = ?`)
+      .all(spaceId) as Array<{ id: number; rel_path: string; mtime_ms: number; file_size: number }>
+    const existingByPath = new Map<string, { id: number; rel_path: string; mtime_ms: number; file_size: number }>()
     for (const row of existingRows) existingByPath.set(row.rel_path, row)
     const seenPaths = new Set<string>()
 
@@ -528,6 +635,9 @@ export async function scanSpace(
     const baseAllowCloudOcr = opts.parserOptions?.allowCloudOcr ?? Number(space.allow_cloud_ocr) === 1
     const limits = readScanLimits(db, opts)
     const parseSlots = createSemaphore(limits.ocrConcurrency)
+    // 压缩包内条目强制单并发解压，避免多份大 Buffer 同时驻留导致 RSS 飙升
+    const archiveExtractSlots = createSemaphore(1)
+    const regularFileLimit = maxScanFileBytes()
 
     interface ScanJob {
       item: ScanItem
@@ -579,7 +689,7 @@ export async function scanSpace(
       }
 
       try {
-        // 强制跳过项（加密包 / 无法列举的压缩包）
+        // 强制跳过项（加密包 / 无法列举的压缩包 / 超大压缩包）
         if (item.forcedStatus) {
           const id = upsertIndexedFile(db, {
             space_id: spaceId,
@@ -600,8 +710,84 @@ export async function scanSpace(
           continue
         }
 
+        // 超大常规文件保护（避免 anydoc/pdf-inspector 整包加载撑爆内存）
+        if (!item.isArchiveInner && !isCadMetadataExt(item.fileExt) && item.size > regularFileLimit) {
+          const skipId = upsertIndexedFile(db, {
+            space_id: spaceId,
+            rel_path: item.relPath,
+            archive_parent: item.archiveParent,
+            file_ext: item.fileExt,
+            mtime_ms: item.mtimeMs,
+            file_size: item.size,
+            content_hash: '',
+            ocr_pages_used: 0,
+            status: 'skipped',
+            error_msg: `文件超过 ${formatByteSize(regularFileLimit)} 自动解析上限，已跳过正文解析防内存溢出，可在文件浏览器按需预览或下载`,
+            updated_at: nowMs,
+          })
+          result.skipped++
+          deleteKbDocsForFile(db, skipId > 0 ? skipId : null, spaceId, item.relPath)
+          continue
+        }
+
         const mtimeDate = formatLocalDate(item.mtimeMs)
         const docTitle = titleOf(item.relPath)
+
+        // 压缩包目录索引（仅用目录信息入库，绝不解压文件内容，也不调用高耗向量接口）
+        if (item.archiveListingMd) {
+          const markdown = item.archiveListingMd
+          const contentHash = createHash('sha256').update(markdown, 'utf8').digest('hex')
+          const indexedFileId = upsertIndexedFile(db, {
+            space_id: spaceId,
+            rel_path: item.relPath,
+            archive_parent: '',
+            file_ext: item.fileExt,
+            mtime_ms: item.mtimeMs,
+            file_size: item.size,
+            content_hash: contentHash,
+            ocr_pages_used: 0,
+            status: 'indexed',
+            error_msg: '',
+            updated_at: nowMs,
+          })
+          if (mode === 'kb_only' || mode === 'both') {
+            const existingDoc = db
+              .prepare(
+                `SELECT id FROM kb_documents
+                 WHERE indexed_file_id = ? OR (space_id = ? AND source_path = ?)
+                 ORDER BY id ASC LIMIT 1`,
+              )
+              .get(indexedFileId, spaceId, item.relPath) as { id: number } | undefined
+            const listChunks = chunkMarkdown({
+              title: docTitle,
+              contentMd: markdown,
+              relPath: item.relPath,
+              mtimeDate,
+              category: '压缩包目录',
+            })
+            const docInput = {
+              space_id: spaceId,
+              indexed_file_id: indexedFileId > 0 ? indexedFileId : null,
+              department_id: (space as any).department_id ?? null,
+              doc_source: 'nas' as const,
+              title: docTitle,
+              category: '压缩包目录',
+              source_path: item.relPath,
+              file_mtime_date: mtimeDate,
+              content_md: markdown,
+              content_hash: contentHash,
+              created_by: 'system',
+              enabled: 1,
+              chunks: listChunks,
+            }
+            if (existingDoc) updateDocumentWithChunks(db, Number(existingDoc.id), docInput, nowMs)
+            else insertDocumentWithChunks(db, docInput, nowMs)
+          } else {
+            deleteKbDocsForFile(db, indexedFileId > 0 ? indexedFileId : null, spaceId, item.relPath)
+          }
+          result.indexed++
+          continue
+        }
 
         // CAD 图纸（.dwg/.dxf）：仅登记元数据目录条目，绝不读取二进制内容 / OCR
         if (isCadMetadataExt(item.fileExt)) {
@@ -682,8 +868,13 @@ export async function scanSpace(
             parseSlots.run(async (): Promise<ParseResult> => {
               try {
                 if (item.isArchiveInner && typeof item.extract === 'function') {
-                  const buffer = await item.extract()
-                  return await parseBufferToMarkdown(buffer, parseOpts)
+                  const extractFn = item.extract
+                  item.extract = undefined
+                  return await archiveExtractSlots.run(async () => {
+                    const buffer = await extractFn()
+                    const res = await parseBufferToMarkdown(buffer, parseOpts)
+                    return res
+                  })
                 }
                 if (item.physicalPath) {
                   return await parseFileToMarkdown(item.physicalPath, parseOpts)
@@ -815,7 +1006,8 @@ export async function scanSpace(
       }
     }
 
-    // 解析调度：并发度来自 app_settings.ocr_concurrency（1..10）；在途结果不超过并发度，按原顺序落库
+    // 解析调度：并发度来自 app_settings.ocr_concurrency（1..10），压缩包内条目单并发；
+    // 完成后立刻释放 job 引用并定期让出事件循环，让 GC 及时回收 Buffer
     const inFlight = new Map<number, Promise<ParseResult>>()
     let nextToStart = 0
     let nextToFinish = 0
@@ -831,6 +1023,7 @@ export async function scanSpace(
       const job = jobs[nextToFinish]
       const parsed = await (inFlight.get(nextToFinish) as Promise<ParseResult>)
       inFlight.delete(nextToFinish)
+      jobs[nextToFinish] = undefined as unknown as ScanJob
       try {
         await job.finish(parsed)
       } catch (err: any) {
@@ -838,6 +1031,9 @@ export async function scanSpace(
       }
       nextToFinish++
       pump()
+      if (nextToFinish % 20 === 0) {
+        await new Promise<void>((resolve) => setImmediate(resolve))
+      }
     }
 
     // 清理已消失文件：仅全量扫描时删除 kb 文档（含 FTS）与索引行

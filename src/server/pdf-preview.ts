@@ -8,7 +8,23 @@ import { promisify } from 'node:util'
 
 const execFileAsync = promisify(execFile)
 const MAX_PDF_PAGE_CACHE = 40
+const MAX_PDF_CACHE_BYTES = 16 * 1024 * 1024
+const MAX_SINGLE_PNG_CACHE_BYTES = 2 * 1024 * 1024
 const pageCache = new Map<string, Buffer>()
+let pageCacheBytes = 0
+
+function evictPdfCacheFor(addBytes: number): void {
+  while (
+    (pageCache.size >= MAX_PDF_PAGE_CACHE || pageCacheBytes + addBytes > MAX_PDF_CACHE_BYTES) &&
+    pageCache.size > 0
+  ) {
+    const oldest = pageCache.keys().next().value as string | undefined
+    if (!oldest) break
+    const oldBuf = pageCache.get(oldest)
+    pageCache.delete(oldest)
+    if (oldBuf) pageCacheBytes = Math.max(0, pageCacheBytes - oldBuf.length)
+  }
+}
 
 function ensureTempRoot(): string {
   const dir = join(tmpdir(), 'teamvault')
@@ -48,7 +64,12 @@ export async function renderPdfPagePng(
   const safePage = Math.max(1, Math.min(500, Math.floor(Number(page) || 1)))
   const key = `${cacheKey}:p${safePage}`
   const hit = pageCache.get(key)
-  if (hit) return hit
+  if (hit) {
+    // 命中刷新 LRU 顺序
+    pageCache.delete(key)
+    pageCache.set(key, hit)
+    return hit
+  }
 
   const root = ensureTempRoot()
   const prefix = `tv-pdf-${randomUUID()}`
@@ -62,11 +83,11 @@ export async function renderPdfPagePng(
     const pngPath = `${outPrefix}.png`
     const buf = readFileSync(pngPath)
     safeUnlink(pngPath)
-    if (pageCache.size >= MAX_PDF_PAGE_CACHE) {
-      const oldest = pageCache.keys().next().value
-      if (oldest) pageCache.delete(oldest)
+    if (buf.length <= MAX_SINGLE_PNG_CACHE_BYTES) {
+      evictPdfCacheFor(buf.length)
+      pageCache.set(key, buf)
+      pageCacheBytes += buf.length
     }
-    pageCache.set(key, buf)
     return buf
   } catch (err: any) {
     // 清理可能残留的同前缀临时文件（逐个 unlink，不用递归删除）

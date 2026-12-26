@@ -98,6 +98,11 @@ function schedulePanel(container,dept){
   var add=$('#dtAdd',container);if(add)add.onclick=function(){taskModal(dept,null,load)};
   container.onclick=function(ev){
     var b=ev.target&&ev.target.closest?ev.target.closest('[data-dt-bar]'):null;if(!b)return;
+    $$('[data-dt-bar]',container).forEach(function(el){el.style.outline=''});
+    b.style.outline='2px solid var(--primary)';
+  };
+  container.ondblclick=function(ev){
+    var b=ev.target&&ev.target.closest?ev.target.closest('[data-dt-bar]'):null;if(!b)return;
     var r=rows.filter(function(x){return Number(x.id)===Number(b.getAttribute('data-dt-bar'))})[0];
     if(!r)return;
     if(writable)taskModal(dept,r,load);

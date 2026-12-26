@@ -755,6 +755,36 @@ CREATE TABLE IF NOT EXISTS design_tasks (
   updated_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_design_tasks_dept ON design_tasks(department_id, assignee, start_date);
+
+-- ==================== 11. 多标签虚拟分类（同一文件可身兼多标签，不复制物理文件） ====================
+CREATE TABLE IF NOT EXISTS custom_tags (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  code TEXT NOT NULL UNIQUE,
+  name TEXT NOT NULL,
+  description TEXT NOT NULL DEFAULT '',
+  created_by TEXT NOT NULL DEFAULT 'system',
+  created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS file_tags (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  source_ref TEXT NOT NULL,
+  title TEXT NOT NULL DEFAULT '',
+  space_id INTEGER,
+  department_id INTEGER,
+  tag_code TEXT NOT NULL,
+  source TEXT NOT NULL DEFAULT 'auto' CHECK(source IN ('auto','manual','user_confirmed')),
+  confidence REAL NOT NULL DEFAULT 0.8,
+  reason TEXT NOT NULL DEFAULT '',
+  needs_review INTEGER NOT NULL DEFAULT 0,
+  updated_by TEXT NOT NULL DEFAULT 'system',
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  UNIQUE(source_ref, tag_code)
+);
+CREATE INDEX IF NOT EXISTS idx_file_tags_ref ON file_tags(source_ref);
+CREATE INDEX IF NOT EXISTS idx_file_tags_tag ON file_tags(tag_code, needs_review);
+CREATE INDEX IF NOT EXISTS idx_file_tags_dept ON file_tags(department_id, tag_code);
 `
 
 // 旧库缺列清单（幂等 ALTER TABLE 迁移；chat_base_url 用空默认值以便从旧列复制）
@@ -811,6 +841,10 @@ const KB_DOCUMENTS_MIGRATE_COLUMNS: Array<[string, string]> = [
 
 const USER_DEPARTMENTS_MIGRATE_COLUMNS: Array<[string, string]> = [
   ['role', `TEXT NOT NULL DEFAULT ''`],
+]
+
+const INGEST_JOBS_MIGRATE_COLUMNS: Array<[string, string]> = [
+  ['crash_retries', `INTEGER NOT NULL DEFAULT 0`],
 ]
 
 const VERSION_CHAIN_MIGRATE_COLUMNS: Array<[string, string]> = [
@@ -960,6 +994,7 @@ export function initSchema(db: Db, now: number = Date.now()): void {
   ensureColumns(db, 'chat_sessions', CHAT_SESSIONS_MIGRATE_COLUMNS)
   ensureColumns(db, 'mount_spaces', MOUNT_SPACES_MIGRATE_COLUMNS)
   ensureColumns(db, 'user_departments', USER_DEPARTMENTS_MIGRATE_COLUMNS)
+  ensureColumns(db, 'ingest_jobs', INGEST_JOBS_MIGRATE_COLUMNS)
   ensureColumns(db, 'kb_documents', VERSION_CHAIN_MIGRATE_COLUMNS)
   ensureColumns(db, 'kb_documents', KB_DOCUMENTS_MIGRATE_COLUMNS)
   ensureColumns(db, 'company_certs', VERSION_CHAIN_MIGRATE_COLUMNS)
@@ -988,6 +1023,10 @@ export function initSchema(db: Db, now: number = Date.now()): void {
   migrateDocSourceAndSpaceDept(db)
   db.exec(
     `CREATE INDEX IF NOT EXISTS idx_kb_docs_dept_source ON kb_documents(department_id, doc_source);
+     CREATE INDEX IF NOT EXISTS idx_kb_docs_space_hash ON kb_documents(space_id, content_hash);
+     CREATE INDEX IF NOT EXISTS idx_kb_docs_space_dept_src ON kb_documents(space_id, department_id, enabled, doc_source);
+     CREATE INDEX IF NOT EXISTS idx_indexed_files_hash ON indexed_files(content_hash);
+     CREATE INDEX IF NOT EXISTS idx_company_certs_rel_review ON company_certs(is_latest, entity_relation, needs_review);
      CREATE INDEX IF NOT EXISTS idx_mount_spaces_dept ON mount_spaces(department_id);`,
   )
   seedDefaults(db, now)

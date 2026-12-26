@@ -596,10 +596,39 @@ export function cancelIngestJob(db: any, jobId: number): IngestJobRow | null {
 }
 
 export function resetStuckRunningJobs(db: any): number {
-  const info = db
-    .prepare(`UPDATE ingest_jobs SET status = 'queued', error_msg = '', updated_at = ? WHERE status = 'running'`)
-    .run(Date.now())
-  return Number(info?.changes ?? 0)
+  const now = Date.now()
+  let total = 0
+  try {
+    // 毒丸任务熔断：同一任务连续异常中断（如 OOM）超过 1 次则自动标记失败，终止无限重启循环
+    const halted = db
+      .prepare(
+        `UPDATE ingest_jobs
+            SET status = 'failed',
+                error_msg = '任务连续异常中断（可能因大压缩包或内存不足），已自动中止防止重启循环；请检查对应空间后手动重试',
+                updated_at = ?
+          WHERE status = 'running' AND COALESCE(crash_retries, 0) >= 1`,
+      )
+      .run(now)
+    total += Number(halted?.changes ?? 0)
+    const retried = db
+      .prepare(
+        `UPDATE ingest_jobs
+            SET status = 'queued',
+                crash_retries = COALESCE(crash_retries, 0) + 1,
+                error_msg = '',
+                updated_at = ?
+          WHERE status = 'running' AND COALESCE(crash_retries, 0) < 1`,
+      )
+      .run(now)
+    total += Number(retried?.changes ?? 0)
+    return total
+  } catch {
+    // 兼容无 crash_retries 列的旧单元测试库
+    const info = db
+      .prepare(`UPDATE ingest_jobs SET status = 'queued', error_msg = '', updated_at = ? WHERE status = 'running'`)
+      .run(now)
+    return Number(info?.changes ?? 0)
+  }
 }
 
 export function recoverStaleRunningJobs(db: any): number {
@@ -984,6 +1013,29 @@ async function processBlobImport(
     return { ...chunk, embedding: null, embed_dim: 0 }
   })
 
+  // 上传前内容哈希去重：非显式换版且同空间同部门已有完全一致文档时，直接复用，避免重复切片与向量费用
+  const targetDeptId = asId(job.department_id) ?? asId((space as any).department_id) ?? null
+  if (!groupId && contentHash) {
+    const dupRow = db
+      .prepare(
+        `SELECT id FROM kb_documents
+          WHERE space_id = ? AND content_hash = ? AND enabled = 1 AND is_latest = 1
+            AND ((? IS NULL AND department_id IS NULL) OR department_id = ?)
+          ORDER BY id ASC LIMIT 1`,
+      )
+      .get(spaceId, contentHash, targetDeptId, targetDeptId) as { id: number } | undefined
+    if (dupRow) {
+      const reusedDocId = Number(dupRow.id)
+      db.prepare(
+        `UPDATE ingest_jobs
+            SET status = 'done', result_doc_id = ?, result_draft_id = ?, error_msg = ?, updated_at = ?
+          WHERE id = ?`,
+      ).run(reusedDocId, draftId, '已检测到相同内容文档，已自动去重复用', Date.now(), jobId)
+      cancelSupersededQueuedJobs(db, targetKey, jobId)
+      return 'done'
+    }
+  }
+
   const docId = db.transaction(() => {
     if (groupId) {
       db.prepare(
@@ -996,7 +1048,7 @@ async function processBlobImport(
       {
         space_id: spaceId,
         indexed_file_id: null,
-        department_id: asId(job.department_id) ?? asId((space as any).department_id) ?? null,
+        department_id: targetDeptId,
         doc_source: 'upload',
         title,
         category,

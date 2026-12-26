@@ -1,5 +1,6 @@
 import { canAccessSpace, PERMISSION_DENIED_ERROR } from '../../auth/permissions.js'
 import { canAccessDepartment, listDepartments } from '../../departments/service.js'
+import { getFileTagsMap, listAllTags } from '../../ledger/file-tagger.js'
 import type { ApiContext, AppContext, Router } from '../http.js'
 
 export interface BoardItem {
@@ -19,6 +20,11 @@ export interface BoardItem {
   outputId?: number
   category?: string
   status?: string
+  contentHash?: string
+  dupCount?: number
+  dupLocations?: string[]
+  tags?: Array<{ code: string; name: string; reason: string; source: string }>
+  needsTagReview?: boolean
 }
 
 function asText(value: unknown): string {
@@ -69,6 +75,8 @@ export function registerDeptBoardRoutes(router: Router, _appCtx: AppContext): vo
     const q = asText(ctx.query.get('q') ?? ctx.query.get('search')).toLowerCase()
     const sourceFilter = asText(ctx.query.get('source')).toLowerCase()
     const extFilter = asText(ctx.query.get('ext')).toLowerCase().replace(/^\./, '')
+    const tagFilter = asText(ctx.query.get('tag'))
+    const dedup = ctx.query.get('dedup') !== '0'
     const rawLimit = Number(ctx.query.get('limit') ?? '150')
     const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(300, Math.floor(rawLimit))) : 150
 
@@ -123,7 +131,7 @@ export function registerDeptBoardRoutes(router: Router, _appCtx: AppContext): vo
       const ph = idList.map(() => '?').join(',')
       const nasRows = ctx.db
         .prepare(
-          `SELECT id, space_id, rel_path, file_ext, file_size, status, updated_at
+          `SELECT id, space_id, rel_path, file_ext, file_size, content_hash, status, updated_at
            FROM indexed_files
            WHERE space_id IN (${ph}) AND status IN ('indexed','ocr_capped')
            ORDER BY updated_at DESC, id DESC LIMIT 400`,
@@ -134,6 +142,7 @@ export function registerDeptBoardRoutes(router: Router, _appCtx: AppContext): vo
         rel_path: string
         file_ext: string
         file_size: number
+        content_hash: string
         status: string
         updated_at: number
       }>
@@ -154,6 +163,7 @@ export function registerDeptBoardRoutes(router: Router, _appCtx: AppContext): vo
           spaceId: Number(r.space_id),
           spaceName: sp?.name ?? '',
           status: r.status,
+          contentHash: asText(r.content_hash),
         })
       }
     }
@@ -161,7 +171,7 @@ export function registerDeptBoardRoutes(router: Router, _appCtx: AppContext): vo
     // 2. 部门站内知识文档与零星上传（严格排除已由 NAS 列表呈现的 nas 来源）
     const docRows = ctx.db
       .prepare(
-        `SELECT id, title, category, source_path, doc_source, length(content_md) AS body_len, updated_at
+        `SELECT id, title, category, source_path, doc_source, content_hash, length(content_md) AS body_len, updated_at
          FROM kb_documents
          WHERE department_id = ? AND enabled = 1 AND doc_source IN ('web','upload')
          ORDER BY updated_at DESC, id DESC LIMIT 200`,
@@ -172,6 +182,7 @@ export function registerDeptBoardRoutes(router: Router, _appCtx: AppContext): vo
       category: string
       source_path: string
       doc_source: 'web' | 'upload'
+      content_hash: string
       body_len: number
       updated_at: number
     }>
@@ -192,6 +203,7 @@ export function registerDeptBoardRoutes(router: Router, _appCtx: AppContext): vo
         lanPath: '',
         docId: Number(d.id),
         category: d.category || '通用',
+        contentHash: asText(d.content_hash),
       })
     }
 
@@ -232,13 +244,66 @@ export function registerDeptBoardRoutes(router: Router, _appCtx: AppContext): vo
       /* ignore */
     }
 
+    // 跨来源内容哈希去重（优先级：部门成果 > NAS 源文件 > 站内文档 > 零星上传）
+    let duplicateCount = 0
+    let dedupedItems = allItems
+    if (dedup) {
+      const rank: Record<BoardItem['source'], number> = { output: 4, nas: 3, web: 2, upload: 1 }
+      const ordered = [...allItems].sort((a, b) => rank[b.source] - rank[a.source] || b.updatedAt - a.updatedAt)
+      const seen = new Map<string, BoardItem>()
+      const kept: BoardItem[] = []
+      const locLabel = (x: BoardItem): string =>
+        x.kind === 'nas' ? `${x.spaceName || 'NAS'}/${x.relPath}` : (x.relPath || x.title)
+      for (const it of ordered) {
+        const sig = it.contentHash
+          ? `h:${it.contentHash}`
+          : (it.size > 0 ? `m:${it.source}:${it.title.trim().toLowerCase()}:${it.ext}:${it.size}` : '')
+        if (!sig) {
+          kept.push(it)
+          continue
+        }
+        const prev = seen.get(sig)
+        if (!prev) {
+          seen.set(sig, it)
+          kept.push(it)
+        } else {
+          duplicateCount++
+          prev.dupCount = (prev.dupCount ?? 0) + 1
+          if (!prev.dupLocations) prev.dupLocations = []
+          if (prev.dupLocations.length < 5) prev.dupLocations.push(locLabel(it))
+        }
+      }
+      dedupedItems = kept
+    }
+
+    // 附加虚拟多标签与待确认状态（同一文件可身兼多标签）
+    const refs = dedupedItems.map((it) => it.sourceRef || (it.docId ? `doc:${it.docId}` : '')).filter(Boolean)
+    const tagMap = getFileTagsMap(ctx.db, refs)
+    const tagCounts = new Map<string, number>()
+    let pendingTagCount = 0
+    for (const it of dedupedItems) {
+      const ref = it.sourceRef || (it.docId ? `doc:${it.docId}` : '')
+      const info = tagMap.get(ref)
+      it.tags = info ? info.tags : []
+      it.needsTagReview = info ? info.needsReview : false
+      if (it.needsTagReview) pendingTagCount++
+      for (const tg of it.tags) {
+        tagCounts.set(tg.code, (tagCounts.get(tg.code) ?? 0) + 1)
+      }
+    }
+    const tagFacets = listAllTags(ctx.db)
+      .map((t) => ({ code: t.code, name: t.name, count: tagCounts.get(t.code) ?? 0 }))
+      .filter((t) => t.count > 0)
+      .sort((a, b) => b.count - a.count)
+
     // 统计全部来源与后缀 facets（在关键词过滤之后统计）
     const kwFiltered = q
-      ? allItems.filter((it) => {
-          const hay = `${it.title} ${it.relPath} ${it.spaceName ?? ''} ${it.category ?? ''}`.toLowerCase()
+      ? dedupedItems.filter((it) => {
+          const tagNames = (it.tags ?? []).map((x) => x.name).join(' ')
+          const hay = `${it.title} ${it.relPath} ${it.spaceName ?? ''} ${it.category ?? ''} ${tagNames}`.toLowerCase()
           return hay.includes(q)
         })
-      : allItems
+      : dedupedItems
 
     const counts = { all: kwFiltered.length, nas: 0, web: 0, upload: 0, output: 0 }
     const extCount = new Map<string, number>()
@@ -250,6 +315,11 @@ export function registerDeptBoardRoutes(router: Router, _appCtx: AppContext): vo
     const filtered = kwFiltered
       .filter((it) => !sourceFilter || sourceFilter === 'all' || it.source === sourceFilter)
       .filter((it) => !extFilter || it.ext === extFilter)
+      .filter((it) => {
+        if (!tagFilter) return true
+        if (tagFilter === '_pending') return Boolean(it.needsTagReview)
+        return (it.tags ?? []).some((x) => x.code === tagFilter)
+      })
       .sort((a, b) => b.updatedAt - a.updatedAt)
 
     const exts = Array.from(extCount.entries())
@@ -261,6 +331,9 @@ export function registerDeptBoardRoutes(router: Router, _appCtx: AppContext): vo
       department: { id: dept.id, code: dept.code, name: dept.name },
       items: filtered.slice(0, limit),
       total: filtered.length,
+      duplicateCount,
+      pendingTagCount,
+      tags: tagFacets,
       counts,
       exts,
       spaces: accessibleSpaces.map((s) => ({

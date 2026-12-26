@@ -1,6 +1,6 @@
 import { execFile, spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { existsSync, mkdirSync, unlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { delimiter, extname, join } from 'node:path'
 import { promisify, TextDecoder } from 'node:util'
@@ -11,7 +11,10 @@ const execFileAsync = promisify(execFile)
 
 const MAX_ENTRY_BYTES_DEFAULT = 20 * 1024 * 1024
 const MAX_TOTAL_BYTES_DEFAULT = 200 * 1024 * 1024
+const MAX_OUTER_ARCHIVE_BYTES_DEFAULT = 100 * 1024 * 1024
+const MAX_ENTRIES_DEFAULT = 100000
 const MAX_DEPTH_DEFAULT = 2
+const SEVEN_ZIP_TIMEOUT_MS = 25_000
 
 export const ARCHIVE_EXTS = ['.zip', '.rar', '.7z', '.tar.gz', '.tgz']
 
@@ -56,6 +59,8 @@ export interface ExtractToTempOptions extends ExtractEntryOptions {
 export interface CollectArchiveOptions extends ExtractEntryOptions {
   maxDepth?: number
   maxTotalBytes?: number
+  maxOuterBytes?: number
+  maxEntries?: number
   currentDepth?: number
 }
 
@@ -296,7 +301,8 @@ async function listSevenZipEntries(archivePath: string, format: string): Promise
   if (!bin) return { entries: [], encrypted: false, format, error: '7Z_UNAVAILABLE' }
   try {
     const { stdout } = await execFileAsync(bin, ['l', '-slt', archivePath], {
-      maxBuffer: 16 * 1024 * 1024,
+      maxBuffer: 8 * 1024 * 1024,
+      timeout: SEVEN_ZIP_TIMEOUT_MS,
       windowsHide: true,
     })
     return { ...parse7zListOutput(String(stdout)), format }
@@ -321,9 +327,20 @@ function extractSevenZipEntry(archivePath: string, innerPath: string, maxEntryBy
     let total = 0
     let stderr = ''
     let settled = false
+    const timer = setTimeout(() => {
+      if (settled) return
+      try {
+        child.kill('SIGKILL')
+      } catch {
+        /* ignore */
+      }
+      fail(new Error(`7z 提取超时：${innerPath}`))
+    }, SEVEN_ZIP_TIMEOUT_MS)
+    if (typeof timer.unref === 'function') timer.unref()
     const fail = (error: Error): void => {
       if (settled) return
       settled = true
+      clearTimeout(timer)
       reject(error)
     }
     child.stdout.on('data', (chunk: Buffer) => {
@@ -331,7 +348,7 @@ function extractSevenZipEntry(archivePath: string, innerPath: string, maxEntryBy
       total += chunk.length
       if (total > maxEntryBytes) {
         try {
-          child.kill()
+          child.kill('SIGKILL')
         } catch {
           /* ignore */
         }
@@ -341,10 +358,11 @@ function extractSevenZipEntry(archivePath: string, innerPath: string, maxEntryBy
       chunks.push(chunk)
     })
     child.stderr.on('data', (chunk: Buffer) => {
-      stderr += chunk.toString('utf8')
+      if (stderr.length < 4096) stderr += chunk.toString('utf8')
     })
     child.on('error', (error) => fail(error))
     child.on('close', (code) => {
+      clearTimeout(timer)
       if (settled) return
       if (code === 0) {
         settled = true
@@ -436,6 +454,7 @@ interface CollectState {
   totalBytes: number
   maxTotalBytes: number
   maxEntryBytes: number
+  maxEntries: number
   maxDepth: number
   skippedReasons: string[]
   encrypted: boolean
@@ -450,7 +469,7 @@ async function collectFromArchive(
   depth: number,
   state: CollectState,
 ): Promise<void> {
-  const listing = await listArchiveEntries(currentArchivePath)
+  const listing = await listArchiveEntries(currentArchivePath, { maxEntries: state.maxEntries })
   if (listing.error) {
     state.skippedReasons.push(`${listing.error}:${relPathForVirtual}`)
     if (listing.encrypted) state.encrypted = true
@@ -482,6 +501,10 @@ async function collectFromArchive(
     }
     state.totalBytes += entry.size
 
+    if (state.files.length >= state.maxEntries) {
+      state.skippedReasons.push(`ENTRY_COUNT_LIMIT:${relPathForVirtual}`)
+      break
+    }
     const fileChain = [...chainToCurrent, safeInner]
     const virtualPath = `${relPathForVirtual}::${safeInner}`
     const entryDepth = depth + 1
@@ -534,10 +557,28 @@ export async function collectArchiveEntries(
   relPath: string,
   opts: CollectArchiveOptions = {},
 ): Promise<CollectArchiveResult> {
+  const maxOuterBytes = opts.maxOuterBytes ?? MAX_OUTER_ARCHIVE_BYTES_DEFAULT
+  try {
+    const outerSize = statSync(archivePath).size
+    if (maxOuterBytes > 0 && outerSize > maxOuterBytes) {
+      return {
+        files: [],
+        encrypted: false,
+        skippedReasons: [`ARCHIVE_TOO_LARGE:${relPath}:${outerSize}`],
+      }
+    }
+  } catch (err: any) {
+    return {
+      files: [],
+      encrypted: false,
+      skippedReasons: [`ARCHIVE_STAT_FAILED:${relPath}:${String(err?.message ?? err)}`],
+    }
+  }
   const state: CollectState = {
     totalBytes: 0,
     maxTotalBytes: opts.maxTotalBytes ?? MAX_TOTAL_BYTES_DEFAULT,
     maxEntryBytes: opts.maxEntryBytes ?? MAX_ENTRY_BYTES_DEFAULT,
+    maxEntries: opts.maxEntries && opts.maxEntries > 0 ? opts.maxEntries : MAX_ENTRIES_DEFAULT,
     maxDepth: opts.maxDepth ?? MAX_DEPTH_DEFAULT,
     skippedReasons: [],
     encrypted: false,

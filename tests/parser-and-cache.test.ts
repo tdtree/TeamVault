@@ -887,11 +887,11 @@ describe('NAS 扫描器', () => {
 
     const res1 = await scanSpace(db, spaceId, { parserOptions, nowMs })
     expect(res1.errors).toBe(0)
-    expect(res1.indexed).toBe(3) // a.md + sub/b.txt + pack.zip::in.txt
+    expect(res1.indexed).toBe(3) // a.md + sub/b.txt + pack.zip（纯目录清单索引，不做解压）
     expect(res1.encrypted).toBe(1) // enc.zip
     expect(res1.processed).toBe(4)
     expect(res1.skipped).toBeGreaterThanOrEqual(3) // .vaultignore / ignored.md / ~$temp.docx / node_modules
-    expect(embedCalls).toBe(3)
+    expect(embedCalls).toBe(2) // 压缩包目录仅走全文索引，不重复调用向量接口
 
     // 挂载目录严格只读：扫描前后目录树完全一致
     expect(listTree(mount)).toEqual(beforeTree)
@@ -902,8 +902,8 @@ describe('NAS 扫描器', () => {
     expect(byPath.get('a.md').status).toBe('indexed')
     expect(byPath.get('a.md').content_hash).toMatch(/^[0-9a-f]{64}$/)
     expect(byPath.get('sub/b.txt').status).toBe('indexed')
-    expect(byPath.get('pack.zip::in.txt').status).toBe('indexed')
-    expect(byPath.get('pack.zip::in.txt').archive_parent).toBe('pack.zip')
+    expect(byPath.get('pack.zip').status).toBe('indexed')
+    expect(byPath.get('pack.zip::in.txt')).toBeUndefined()
     expect(byPath.get('enc.zip').status).toBe('encrypted_skipped')
     expect(byPath.get('ignored.md')).toBeUndefined()
     expect(byPath.get('node_modules/x.md')).toBeUndefined()
@@ -912,15 +912,15 @@ describe('NAS 扫描器', () => {
     // kb_documents + 向量 BLOB + FTS
     const docs1 = listDocuments(db, { space_id: spaceId })
     expect(docs1.length).toBe(3)
-    const packDocMeta = docs1.find((d) => d.source_path === 'pack.zip::in.txt')
+    const packDocMeta = docs1.find((d) => d.source_path === 'pack.zip')
     expect(packDocMeta).toBeTruthy()
     const packDoc = getDocument(db, packDocMeta!.id) as any
-    expect(packDoc.doc.content_md).toContain('压缩包内说明')
-    expect(packDoc.doc.indexed_file_id).toBe(byPath.get('pack.zip::in.txt').id)
+    expect(packDoc.doc.content_md).toContain('in.txt')
+    expect(packDoc.doc.content_md).not.toContain('evil.txt')
+    expect(packDoc.doc.content_md).toContain('未解压内容')
+    expect(packDoc.doc.indexed_file_id).toBe(byPath.get('pack.zip').id)
     expect(packDoc.doc.file_mtime_date).toMatch(/^\d{4}-\d{2}-\d{2}$/)
     expect(packDoc.chunks.length).toBeGreaterThan(0)
-    expect(Buffer.isBuffer(packDoc.chunks[0].embedding)).toBe(true)
-    expect(packDoc.chunks[0].embed_dim).toBe(4)
     const hits = searchFts(db, '报销流程', [spaceId])
     expect(hits.length).toBeGreaterThan(0)
 

@@ -127,7 +127,7 @@ export async function start(): Promise<RunningApp> {
       }),
     )
     stopTimers.push(startReminderLoop(db, { dataDir, secretKey }))
-    stopTimers.push(startBackupLoop(db, dataDir))
+    stopTimers.push(startBackupLoop(db, dataDir, { compress: true }))
     stopTimers.push(
       startIngestJobLoop(db, {
         dataDir,

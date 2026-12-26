@@ -12,6 +12,7 @@ import { deptPrivateLedgerJs } from './dept-private-ledger.js'
 import { deptDesignNasJs } from './dept-design-nas.js'
 import { deptDesignKbJs } from './dept-design-kb.js'
 import { deptDesignGanttJs } from './dept-design-gantt.js'
+import { deptBoardTagsJs } from './dept-board-tags.js'
 import { deptBoardJs } from './dept-board.js'
 
 const deptCoreJs = String.raw`
@@ -186,4 +187,4 @@ async function loadDept(root){
 TV.registerView('dept',{render:function(root){return loadDept(root)}});
 })();
 `
-export const deptViewJs = [deptMemoryJs, deptFinanceJs, deptCertsGuideJs, deptCertsJs, deptDrafterJs, deptOutputsJs, deptPrivateLedgerJs, deptDesignNasJs, deptDesignKbJs, deptDesignGanttJs, deptBoardJs, deptCoreJs].join('\n')
+export const deptViewJs = [deptMemoryJs, deptFinanceJs, deptCertsGuideJs, deptCertsJs, deptDrafterJs, deptOutputsJs, deptPrivateLedgerJs, deptDesignNasJs, deptDesignKbJs, deptDesignGanttJs, deptBoardTagsJs, deptBoardJs, deptCoreJs].join('\n')
