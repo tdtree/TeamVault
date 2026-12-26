@@ -538,7 +538,14 @@ export interface FileBlobRow {
 }
 
 export type IngestJobType = 'blob_import' | 'space_scan' | 'file_reindex'
-export type IngestJobStatus = 'queued' | 'running' | 'done' | 'ocr_held' | 'failed' | 'cancelled'
+export type IngestJobStatus =
+  | 'queued'
+  | 'running'
+  | 'done'
+  | 'ocr_held'
+  | 'failed'
+  | 'cancelled'
+  | 'skipped_poison'
 
 export interface IngestJobRow {
   id: number
@@ -554,6 +561,9 @@ export interface IngestJobRow {
   status: IngestJobStatus
   priority: number
   est_ocr_pages: number
+  crash_retries?: number
+  retry_count?: number
+  next_retry_at?: number
   error_msg: string
   result_doc_id: number | null
   result_draft_id: number | null

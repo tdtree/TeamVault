@@ -16,6 +16,13 @@ import { base64ToFloat32 } from '../kb/vector.js'
 import { isArchivePath, listArchiveEntries } from './archive.js'
 import { isIgnored, loadIgnoreRules, type IgnoreRules } from './ignore.js'
 import {
+  clearPoisonFileRecord,
+  getPoisonFileRecord,
+  listPoisonFileRecords,
+  recordPoisonFileFailure,
+  shouldSkipPoisonFile,
+} from './job-queue.js'
+import {
   parseBufferToMarkdown,
   parseFileToMarkdown,
   type CachedChunk,
@@ -629,6 +636,18 @@ async function runScanSpace(
 
   const result: ScanSpaceResult = { ...EMPTY_RESULT }
   const nowMs = opts.nowMs ?? Date.now()
+  const onlyRelRaw = String(opts.onlyRelPath ?? '').trim().replace(/\\/g, '/')
+  let lastScanUpdated = false
+  const markLastScanAt = (): void => {
+    if (onlyRelRaw || lastScanUpdated) return
+    lastScanUpdated = true
+    try {
+      db.prepare(`UPDATE mount_spaces SET last_scan_at = ? WHERE id = ?`).run(nowMs, spaceId)
+      progressState.lastScanAt = nowMs
+    } catch {
+      /* ignore */
+    }
+  }
 
   try {
     let rootReal: string
@@ -637,8 +656,7 @@ async function runScanSpace(
     } catch (err: any) {
       pushProgressError(`挂载目录不可访问：${hostPath}（${String(err?.message ?? err)}）`)
       result.errors++
-      db.prepare(`UPDATE mount_spaces SET last_scan_at = ? WHERE id = ?`).run(nowMs, spaceId)
-      progressState.lastScanAt = nowMs
+      markLastScanAt()
       return result
     }
 
@@ -648,7 +666,6 @@ async function runScanSpace(
     await collectItems(rootReal, rootReal, '', rules, items, counters)
     result.skipped += counters.ignored
 
-    const onlyRelRaw = String(opts.onlyRelPath ?? '').trim().replace(/\\/g, '/')
     const scopedItems = onlyRelRaw
       ? items.filter((it) => it.relPath.replace(/\\/g, '/') === onlyRelRaw)
       : items
@@ -663,6 +680,13 @@ async function runScanSpace(
     const existingByPath = new Map<string, { id: number; rel_path: string; mtime_ms: number; file_size: number }>()
     for (const row of existingRows) existingByPath.set(row.rel_path, row)
     const seenPaths = new Set<string>()
+    const poisonBatch = !onlyRelRaw ? listPoisonFileRecords(db, spaceId, 1000) : null
+    const findPoisonRow = (relPath: string) => {
+      if (!poisonBatch) return null
+      const hit = poisonBatch.records.get(relPath)
+      if (hit) return hit
+      return poisonBatch.truncated ? getPoisonFileRecord(db, spaceId, relPath) : null
+    }
 
     const mode = space.ingest_mode
     const baseAllowCloudOcr = opts.parserOptions?.allowCloudOcr ?? Number(space.allow_cloud_ocr) === 1
@@ -700,6 +724,13 @@ async function runScanSpace(
       } catch {
         /* ignore */
       }
+      recordPoisonFileFailure(db, {
+        spaceId,
+        relPath: item.relPath,
+        errorMsg: String(err?.message ?? err),
+        nowMs,
+        createdBy: 'system',
+      })
     }
 
     for (const item of scopedItems) {
@@ -712,13 +743,25 @@ async function runScanSpace(
       seenPaths.add(item.relPath)
 
       const existing = existingByPath.get(item.relPath)
-      if (
-        !onlyRelRaw &&
-        existing &&
-        !item.forcedStatus &&
-        Number(existing.mtime_ms) === item.mtimeMs &&
-        Number(existing.file_size) === item.size
-      ) {
+      const poisonRow = !onlyRelRaw ? findPoisonRow(item.relPath) : null
+      const fileChanged =
+        !existing ||
+        Number(existing.mtime_ms) !== item.mtimeMs ||
+        Number(existing.file_size) !== item.size
+
+      if (!onlyRelRaw && poisonRow) {
+        if (!existing || !fileChanged) {
+          if (shouldSkipPoisonFile(poisonRow, nowMs)) {
+            result.skipped++
+            continue
+          }
+          // 退避期已过，放行重试
+        } else {
+          // 文件已在磁盘更新（mtime/size 变更），重置毒丸熔断并允许重新解析
+          clearPoisonFileRecord(db, spaceId, item.relPath, nowMs)
+          poisonBatch?.records.delete(item.relPath)
+        }
+      } else if (!onlyRelRaw && existing && !item.forcedStatus && !fileChanged) {
         // 未变更：0 读取跳过
         result.skipped++
         continue
@@ -963,8 +1006,19 @@ async function runScanSpace(
             if (status === 'error') {
               result.errors++
               if (parseResult.errorMsg) pushProgressError(`${item.relPath}: ${parseResult.errorMsg}`)
+              recordPoisonFileFailure(db, {
+                spaceId,
+                relPath: item.relPath,
+                errorMsg: parseResult.errorMsg || '文件解析失败',
+                nowMs,
+                createdBy: 'system',
+              })
               deleteKbDocsForFile(db, indexedFileId > 0 ? indexedFileId : null, spaceId, item.relPath)
               return
+            }
+            if (onlyRelRaw || findPoisonRow(item.relPath)) {
+              clearPoisonFileRecord(db, spaceId, item.relPath, nowMs)
+              poisonBatch?.records.delete(item.relPath)
             }
             if (status === 'ocr_capped') result.capped++
 
@@ -1078,12 +1132,17 @@ async function runScanSpace(
         if (seenPaths.has(row.rel_path)) continue
         deleteKbDocsForFile(db, Number(row.id), spaceId, row.rel_path)
         db.prepare(`DELETE FROM indexed_files WHERE id = ?`).run(Number(row.id))
+        if (findPoisonRow(row.rel_path)) {
+          clearPoisonFileRecord(db, spaceId, row.rel_path, nowMs)
+          poisonBatch?.records.delete(row.rel_path)
+        }
       }
-      db.prepare(`UPDATE mount_spaces SET last_scan_at = ? WHERE id = ?`).run(nowMs, spaceId)
-      progressState.lastScanAt = nowMs
+      markLastScanAt()
     }
     return result
   } finally {
+    // 即使部分文件熔断或中途异常，全量扫描也推进 last_scan_at，防止空间死循环重扫
+    markLastScanAt()
     if (currentProgressOwner === myOwner) {
       progressState.scanning = false
     }

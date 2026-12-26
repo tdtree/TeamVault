@@ -1,6 +1,14 @@
+import { randomUUID } from 'node:crypto'
+import { createWriteStream, mkdirSync } from 'node:fs'
+import { unlink } from 'node:fs/promises'
 import type { IncomingMessage } from 'node:http'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import busboy from 'busboy'
 
-// 流式 multipart/form-data 解析：边读边按 boundary 切分，超限立即中止（不整包缓冲超大请求）
+// 流式 multipart/form-data 解析（基于 busboy）：
+// - parseMultipartToFiles：文件直接流式落盘至临时目录（默认 /tmp/teamvault），避免大文件进 V8 堆
+// - parseMultipart：向后兼容的内存版本（适合小文件/对话单附件），同样由 busboy 流式切分
 export interface MultipartFile {
   field: string
   filename: string
@@ -13,10 +21,25 @@ export interface MultipartResult {
   files: MultipartFile[]
 }
 
+export interface MultipartDiskFile {
+  field: string
+  filename: string
+  mimeType: string
+  tmpPath: string
+  size: number
+}
+
+export interface MultipartDiskResult {
+  fields: Record<string, string>
+  files: MultipartDiskFile[]
+  cleanup: () => Promise<void>
+}
+
 export interface ParseMultipartOptions {
   maxFileBytes?: number
   maxTotalBytes?: number
   maxFieldBytes?: number
+  tmpDir?: string
 }
 
 export class MultipartError extends Error {
@@ -35,7 +58,7 @@ const DEFAULT_MAX_TOTAL_BYTES = 64 * 1024 * 1024
 const DEFAULT_MAX_FIELD_BYTES = 1024 * 1024
 const CRLF = Buffer.from('\r\n')
 
-function getBoundary(contentType: string | undefined): string {
+function assertMultipartHeader(contentType: string | undefined): void {
   if (!contentType || typeof contentType !== 'string') {
     throw new MultipartError('缺少 multipart/form-data 请求头', 400)
   }
@@ -45,71 +68,286 @@ function getBoundary(contentType: string | undefined): string {
   const match = /boundary\s*=\s*(?:"([^"]+)"|([^;\s]+))/i.exec(contentType)
   const boundary = (match?.[1] ?? match?.[2] ?? '').trim()
   if (!boundary) throw new MultipartError('缺少 multipart boundary', 400)
-  return boundary
 }
 
-function parseContentDisposition(value: string): { name: string; filename?: string } {
-  const nameMatch = /(?:^|;)\s*name\s*=\s*(?:"([^"]*)"|([^;\s]+))/i.exec(value)
-  const name = (nameMatch?.[1] ?? nameMatch?.[2] ?? '').trim()
+function defaultTmpDir(): string {
+  return join(tmpdir(), 'teamvault')
+}
 
-  let filename: string | undefined
-  const starMatch = /(?:^|;)\s*filename\*\s*=\s*([^;\s]+)/i.exec(value)
-  if (starMatch?.[1]) {
-    const raw = starMatch[1].trim().replace(/^"|"$/g, '')
-    const m = /^[^']*'[^']*'(.*)$/.exec(raw)
+async function unlinkSingleFiles(paths: string[]): Promise<void> {
+  for (const p of paths) {
+    if (!p) continue
     try {
-      filename = decodeURIComponent(m ? m[1] : raw)
-    } catch {
-      filename = m ? m[1] : raw
+      await unlink(p)
+    } catch (err: any) {
+      if (err?.code === 'EBUSY' || err?.code === 'EPERM') {
+        await new Promise((r) => setTimeout(r, 30))
+        await unlink(p).catch(() => {})
+      }
     }
   }
-  if (filename === undefined) {
-    const normal = /(?:^|;)\s*filename\s*=\s*(?:"((?:\\.|[^"])*)"|([^;\s]+))/i.exec(value)
-    if (normal) {
-      const raw = normal[1] !== undefined ? normal[1].replace(/\\(.)/g, '$1') : (normal[2] ?? '')
-      filename = raw
-    }
-  }
-  return { name, filename }
 }
 
-interface PartState {
-  field: string
-  filename?: string
-  mimeType: string
-  chunks: Buffer[]
-  size: number
+function makeCleanup(paths: string[]): () => Promise<void> {
+  const pending = new Set(paths)
+  return async () => {
+    if (pending.size === 0) return
+    const list = [...pending]
+    pending.clear()
+    await unlinkSingleFiles(list)
+  }
+}
+
+export async function parseMultipartToFiles(
+  req: IncomingMessage,
+  opts: ParseMultipartOptions = {},
+): Promise<MultipartDiskResult> {
+  assertMultipartHeader(req.headers['content-type'])
+  const maxFileBytes = opts.maxFileBytes ?? DEFAULT_MAX_FILE_BYTES
+  const maxTotalBytes = opts.maxTotalBytes ?? DEFAULT_MAX_TOTAL_BYTES
+  const maxFieldBytes = opts.maxFieldBytes ?? DEFAULT_MAX_FIELD_BYTES
+  const tmpRoot = opts.tmpDir ?? defaultTmpDir()
+  mkdirSync(tmpRoot, { recursive: true })
+
+  return new Promise<MultipartDiskResult>((resolve, reject) => {
+    let settled = false
+    let totalBytes = 0
+    let parserFinished = false
+    let inFlightWrites = 0
+    let failureErr: Error | null = null
+    const fields: Record<string, string> = {}
+    const files: MultipartDiskFile[] = []
+    const createdPaths: string[] = []
+    const activeWriteStreams = new Set<ReturnType<typeof createWriteStream>>()
+    const writeClosePromises: Array<Promise<void>> = []
+
+    let bb: ReturnType<typeof busboy>
+    try {
+      bb = busboy({
+        headers: req.headers,
+        defCharset: 'utf8',
+        defParamCharset: 'utf8',
+        limits: {
+          fileSize: maxFileBytes,
+          fieldSize: maxFieldBytes,
+        },
+      })
+    } catch (err: any) {
+      reject(new MultipartError(String(err?.message ?? 'multipart 请求头非法'), 400))
+      return
+    }
+
+    const detach = (): void => {
+      try {
+        req.unpipe(bb)
+      } catch {
+        /* ignore */
+      }
+      req.removeListener('error', onReqError)
+      req.removeListener('aborted', onReqAborted)
+      req.removeListener('close', onReqClose)
+    }
+
+    const fail = (err: Error): void => {
+      if (failureErr) return
+      failureErr = err
+      if (settled) return
+      settled = true
+      detach()
+      for (const ws of activeWriteStreams) {
+        try {
+          ws.destroy()
+        } catch {
+          /* ignore */
+        }
+      }
+      activeWriteStreams.clear()
+      try {
+        req.resume()
+      } catch {
+        /* ignore */
+      }
+      void Promise.allSettled(writeClosePromises)
+        .then(() => unlinkSingleFiles(createdPaths))
+        .finally(() => reject(err))
+    }
+
+    const tryResolve = (): void => {
+      if (settled || failureErr) return
+      if (!parserFinished || inFlightWrites > 0) return
+      settled = true
+      detach()
+      const cleanup = makeCleanup(createdPaths)
+      resolve({ fields, files, cleanup })
+    }
+
+    const onReqError = (err: Error): void => {
+      fail(err)
+    }
+    const onReqAborted = (): void => {
+      fail(new MultipartError('上传请求已中断', 400, 'MULTIPART_ABORTED'))
+    }
+    const onReqClose = (): void => {
+      if (!parserFinished && !settled) {
+        fail(new MultipartError('multipart 请求体不完整', 400))
+      }
+    }
+
+    bb.on('field', (name, value, info) => {
+      if (failureErr) return
+      if (info.valueTruncated) {
+        fail(new MultipartError(`表单字段超过大小上限（${maxFieldBytes} 字节）`, 413, 'PAYLOAD_TOO_LARGE'))
+        return
+      }
+      totalBytes += Buffer.byteLength(value, 'utf8')
+      if (totalBytes > maxTotalBytes) {
+        fail(new MultipartError(`上传内容总大小超过上限（${maxTotalBytes} 字节）`, 413, 'PAYLOAD_TOO_LARGE'))
+        return
+      }
+      fields[name] = value
+    })
+
+    bb.on('file', (fieldName, stream, info) => {
+      if (failureErr) {
+        stream.resume()
+        return
+      }
+      const tmpPath = join(tmpRoot, `tv-up-${process.pid}-${randomUUID()}.part`)
+      createdPaths.push(tmpPath)
+      const ws = createWriteStream(tmpPath)
+      activeWriteStreams.add(ws)
+      writeClosePromises.push(
+        new Promise<void>((resClose) => {
+          ws.once('close', () => resClose())
+        }),
+      )
+      inFlightWrites++
+
+      let fileSize = 0
+      let writeClosed = false
+
+      const finishWrite = (err?: Error | null): void => {
+        if (writeClosed) return
+        writeClosed = true
+        activeWriteStreams.delete(ws)
+        inFlightWrites--
+        if (err) {
+          fail(err)
+          return
+        }
+        tryResolve()
+      }
+
+      stream.on('data', (chunk: Buffer) => {
+        if (failureErr) return
+        fileSize += chunk.length
+        totalBytes += chunk.length
+        if (totalBytes > maxTotalBytes) {
+          stream.destroy()
+          ws.destroy()
+          fail(new MultipartError(`上传内容总大小超过上限（${maxTotalBytes} 字节）`, 413, 'PAYLOAD_TOO_LARGE'))
+        }
+      })
+
+      stream.on('limit', () => {
+        stream.destroy()
+        ws.destroy()
+        fail(new MultipartError(`单个文件超过大小上限（${maxFileBytes} 字节）`, 413, 'PAYLOAD_TOO_LARGE'))
+      })
+
+      stream.on('error', (err) => {
+        ws.destroy()
+        finishWrite(err instanceof Error ? err : new Error(String(err)))
+      })
+
+      ws.on('error', (err) => {
+        stream.destroy()
+        finishWrite(err instanceof Error ? err : new Error(String(err)))
+      })
+
+      ws.on('close', () => {
+        if (!failureErr) {
+          files.push({
+            field: fieldName,
+            filename: info.filename || 'upload.bin',
+            mimeType: info.mimeType || 'application/octet-stream',
+            tmpPath,
+            size: fileSize,
+          })
+        }
+        finishWrite(null)
+      })
+
+      stream.pipe(ws)
+    })
+
+    bb.on('error', (err) => {
+      fail(new MultipartError(String(err?.message ?? 'multipart 解析失败'), 400))
+    })
+
+    bb.on('close', () => {
+      parserFinished = true
+      tryResolve()
+    })
+
+    req.on('error', onReqError)
+    req.on('aborted', onReqAborted)
+    req.on('close', onReqClose)
+    req.pipe(bb)
+  })
 }
 
 export async function parseMultipart(
   req: IncomingMessage,
   opts: ParseMultipartOptions = {},
 ): Promise<MultipartResult> {
-  const boundary = getBoundary(req.headers['content-type'])
+  assertMultipartHeader(req.headers['content-type'])
   const maxFileBytes = opts.maxFileBytes ?? DEFAULT_MAX_FILE_BYTES
   const maxTotalBytes = opts.maxTotalBytes ?? DEFAULT_MAX_TOTAL_BYTES
   const maxFieldBytes = opts.maxFieldBytes ?? DEFAULT_MAX_FIELD_BYTES
 
-  const boundaryBuf = Buffer.from(`--${boundary}`, 'latin1')
-  const sepBuf = Buffer.from(`\r\n--${boundary}`, 'latin1')
-
   return new Promise<MultipartResult>((resolve, reject) => {
     let settled = false
-    let pending: Buffer = Buffer.alloc(0)
     let totalBytes = 0
-    let state: 'preamble' | 'headers' | 'data' | 'afterBoundary' | 'done' = 'preamble'
-    let current: PartState | null = null
+    let parserFinished = false
+    let inFlightFiles = 0
+    let failureErr: Error | null = null
     const fields: Record<string, string> = {}
     const files: MultipartFile[] = []
-    let afterBoundaryNeed = 0
 
-    const finishReject = (err: Error): void => {
+    let bb: ReturnType<typeof busboy>
+    try {
+      bb = busboy({
+        headers: req.headers,
+        defCharset: 'utf8',
+        defParamCharset: 'utf8',
+        limits: {
+          fileSize: maxFileBytes,
+          fieldSize: maxFieldBytes,
+        },
+      })
+    } catch (err: any) {
+      reject(new MultipartError(String(err?.message ?? 'multipart 请求头非法'), 400))
+      return
+    }
+
+    const detach = (): void => {
+      try {
+        req.unpipe(bb)
+      } catch {
+        /* ignore */
+      }
+      req.removeListener('error', onReqError)
+      req.removeListener('aborted', onReqAborted)
+      req.removeListener('close', onReqClose)
+    }
+
+    const fail = (err: Error): void => {
+      if (failureErr) return
+      failureErr = err
       if (settled) return
       settled = true
-      req.removeListener('data', onData)
-      req.removeListener('end', onEnd)
-      req.removeListener('error', onError)
-      // 继续排空剩余请求体，避免连接挂起
+      detach()
       try {
         req.resume()
       } catch {
@@ -118,198 +356,103 @@ export async function parseMultipart(
       reject(err)
     }
 
-    const finishResolve = (): void => {
-      if (settled) return
+    const tryResolve = (): void => {
+      if (settled || failureErr) return
+      if (!parserFinished || inFlightFiles > 0) return
       settled = true
-      req.removeListener('data', onData)
-      req.removeListener('end', onEnd)
-      req.removeListener('error', onError)
+      detach()
       resolve({ fields, files })
     }
 
-    const finalizePart = (): void => {
-      if (!current) return
-      const data = current.chunks.length === 1 ? current.chunks[0] : Buffer.concat(current.chunks, current.size)
-      if (current.filename !== undefined) {
-        files.push({
-          field: current.field,
-          filename: current.filename,
-          mimeType: current.mimeType || 'application/octet-stream',
-          buffer: data,
-        })
-      } else {
-        fields[current.field] = data.toString('utf8')
-      }
-      current = null
+    const onReqError = (err: Error): void => fail(err)
+    const onReqAborted = (): void => fail(new MultipartError('上传请求已中断', 400, 'MULTIPART_ABORTED'))
+    const onReqClose = (): void => {
+      if (!parserFinished && !settled) fail(new MultipartError('multipart 请求体不完整', 400))
     }
 
-    const appendToPart = (chunk: Buffer): void => {
-      if (!current || chunk.length === 0) return
-      current.size += chunk.length
-      if (current.filename !== undefined) {
-        if (current.size > maxFileBytes) {
-          throw new MultipartError(`单个文件超过大小上限（${maxFileBytes} 字节）`, 413, 'PAYLOAD_TOO_LARGE')
-        }
-      } else if (current.size > maxFieldBytes) {
-        throw new MultipartError(`表单字段超过大小上限（${maxFieldBytes} 字节）`, 413, 'PAYLOAD_TOO_LARGE')
+    bb.on('field', (name, value, info) => {
+      if (failureErr) return
+      if (info.valueTruncated) {
+        fail(new MultipartError(`表单字段超过大小上限（${maxFieldBytes} 字节）`, 413, 'PAYLOAD_TOO_LARGE'))
+        return
       }
-      current.chunks.push(chunk)
-    }
-
-    const parseHeaders = (headerBuf: Buffer): void => {
-      const text = headerBuf.toString('utf8')
-      let disposition = ''
-      let mimeType = 'application/octet-stream'
-      for (const rawLine of text.split('\r\n')) {
-        const idx = rawLine.indexOf(':')
-        if (idx <= 0) continue
-        const key = rawLine.slice(0, idx).trim().toLowerCase()
-        const val = rawLine.slice(idx + 1).trim()
-        if (key === 'content-disposition') disposition = val
-        else if (key === 'content-type') mimeType = val || mimeType
+      totalBytes += Buffer.byteLength(value, 'utf8')
+      if (totalBytes > maxTotalBytes) {
+        fail(new MultipartError(`上传内容总大小超过上限（${maxTotalBytes} 字节）`, 413, 'PAYLOAD_TOO_LARGE'))
+        return
       }
-      if (!disposition) throw new MultipartError('表单分片缺少 Content-Disposition', 400)
-      const parsed = parseContentDisposition(disposition)
-      if (!parsed.name) throw new MultipartError('表单分片缺少字段名', 400)
-      current = {
-        field: parsed.name,
-        filename: parsed.filename,
-        mimeType,
-        chunks: [],
-        size: 0,
+      fields[name] = value
+    })
+
+    bb.on('file', (fieldName, stream, info) => {
+      if (failureErr) {
+        stream.resume()
+        return
       }
-    }
+      inFlightFiles++
+      const chunks: Buffer[] = []
+      let size = 0
+      let done = false
 
-    const process = (): void => {
-      for (;;) {
-        if (state === 'preamble') {
-          const idx = pending.indexOf(boundaryBuf)
-          if (idx < 0) {
-            // 保留可能被截断的 boundary 片段
-            if (pending.length > boundaryBuf.length) {
-              pending = pending.subarray(pending.length - boundaryBuf.length)
-            }
-            return
-          }
-          if (idx > 0) {
-            // 首个 boundary 前的 preamble 可含 \r\n
-          }
-          const after = idx + boundaryBuf.length
-          if (pending.length < after + 2) {
-            pending = pending.subarray(idx)
-            return
-          }
-          const next = pending.subarray(after, after + 2).toString('latin1')
-          if (next === '--') {
-            state = 'done'
-            finishResolve()
-            return
-          }
-          if (next === '\r\n') {
-            pending = pending.subarray(after + 2)
-            state = 'headers'
-            continue
-          }
-          throw new MultipartError('multipart boundary 格式错误', 400)
-        }
-
-        if (state === 'headers') {
-          const idx = pending.indexOf(Buffer.from('\r\n\r\n'))
-          if (idx < 0) {
-            if (pending.length > 64 * 1024) throw new MultipartError('表单分片请求头过大', 400)
-            return
-          }
-          const headerBuf = pending.subarray(0, idx)
-          pending = pending.subarray(idx + 4)
-          parseHeaders(headerBuf)
-          state = 'data'
-          continue
-        }
-
-        if (state === 'data') {
-          const idx = pending.indexOf(sepBuf)
-          if (idx < 0) {
-            const keep = sepBuf.length + 1
-            const flushLen = pending.length > keep ? pending.length - keep : 0
-            if (flushLen > 0) {
-              appendToPart(pending.subarray(0, flushLen))
-              pending = pending.subarray(flushLen)
-            }
-            return
-          }
-          if (idx > 0) appendToPart(pending.subarray(0, idx))
-          finalizePart()
-          pending = pending.subarray(idx + sepBuf.length)
-          state = 'afterBoundary'
-          afterBoundaryNeed = 2
-          continue
-        }
-
-        if (state === 'afterBoundary') {
-          if (pending.length < afterBoundaryNeed) return
-          const next = pending.subarray(0, 2).toString('latin1')
-          if (next === '--') {
-            state = 'done'
-            finishResolve()
-            return
-          }
-          if (next === '\r\n') {
-            pending = pending.subarray(2)
-            state = 'headers'
-            continue
-          }
-          throw new MultipartError('multipart 结束边界格式错误', 400)
-        }
-
-        if (state === 'done') {
-          finishResolve()
+      const finishFile = (err?: Error | null): void => {
+        if (done) return
+        done = true
+        inFlightFiles--
+        if (err) {
+          fail(err)
           return
         }
+        tryResolve()
       }
-    }
 
-    const onData = (chunk: Buffer | string): void => {
-      if (settled) return
-      const buf = typeof chunk === 'string' ? Buffer.from(chunk) : chunk
-      totalBytes += buf.length
-      if (totalBytes > maxTotalBytes) {
-        finishReject(new MultipartError(`上传内容总大小超过上限（${maxTotalBytes} 字节）`, 413, 'PAYLOAD_TOO_LARGE'))
-        return
-      }
-      pending = pending.length === 0 ? buf : Buffer.concat([pending, buf])
-      try {
-        process()
-      } catch (err) {
-        finishReject(err instanceof Error ? err : new Error(String(err)))
-      }
-    }
+      stream.on('data', (chunk: Buffer) => {
+        if (failureErr) return
+        size += chunk.length
+        totalBytes += chunk.length
+        if (totalBytes > maxTotalBytes) {
+          stream.destroy()
+          fail(new MultipartError(`上传内容总大小超过上限（${maxTotalBytes} 字节）`, 413, 'PAYLOAD_TOO_LARGE'))
+          return
+        }
+        chunks.push(chunk)
+      })
 
-    const onEnd = (): void => {
-      if (settled) return
-      if (state === 'done') {
-        finishResolve()
-        return
-      }
-      try {
-        process()
-      } catch (err) {
-        finishReject(err instanceof Error ? err : new Error(String(err)))
-        return
-      }
-      if ((state as string) === 'done') {
-        finishResolve()
-        return
-      }
-      finishReject(new MultipartError('multipart 请求体不完整', 400))
-    }
+      stream.on('limit', () => {
+        stream.destroy()
+        fail(new MultipartError(`单个文件超过大小上限（${maxFileBytes} 字节）`, 413, 'PAYLOAD_TOO_LARGE'))
+      })
 
-    const onError = (err: Error): void => {
-      finishReject(err)
-    }
+      stream.on('error', (err) => {
+        finishFile(err instanceof Error ? err : new Error(String(err)))
+      })
 
-    req.on('data', onData)
-    req.on('end', onEnd)
-    req.on('error', onError)
+      stream.on('end', () => {
+        if (!failureErr) {
+          const buffer = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, size)
+          files.push({
+            field: fieldName,
+            filename: info.filename || 'upload.bin',
+            mimeType: info.mimeType || 'application/octet-stream',
+            buffer,
+          })
+        }
+        finishFile(null)
+      })
+    })
+
+    bb.on('error', (err) => {
+      fail(new MultipartError(String(err?.message ?? 'multipart 解析失败'), 400))
+    })
+
+    bb.on('close', () => {
+      parserFinished = true
+      tryResolve()
+    })
+
+    req.on('error', onReqError)
+    req.on('aborted', onReqAborted)
+    req.on('close', onReqClose)
+    req.pipe(bb)
   })
 }
 

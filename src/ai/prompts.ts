@@ -54,6 +54,15 @@ export interface ExtractionPromptInput {
   existingCategories?: string[]
 }
 
+export const MAX_PROMPT_TEXT_CHARS = 80_000
+const PROMPT_TRUNCATED_SUFFIX = '\n\n…（原文过长，已截断至前 80000 字符）'
+
+function truncatePromptText(raw: unknown): string {
+  const s = String(raw ?? '').trim()
+  if (s.length <= MAX_PROMPT_TEXT_CHARS) return s
+  return `${s.slice(0, MAX_PROMPT_TEXT_CHARS)}${PROMPT_TRUNCATED_SUFFIX}`
+}
+
 export function buildExtractionMessages(input: ExtractionPromptInput): PromptMessage[] {
   const today = resolveToday(input.today)
   const hints = Array.isArray(input.hints)
@@ -68,7 +77,7 @@ export function buildExtractionMessages(input: ExtractionPromptInput): PromptMes
   if (hints.length > 0) lines.push(`提示类型=${hints.join(', ')}`)
   if (existingCats.length > 0) lines.push(`已有自定义分类=${existingCats.join('、')}`)
   lines.push('--- 原文开始 ---')
-  lines.push(String(input.text ?? '').trim())
+  lines.push(truncatePromptText(input.text))
   lines.push('--- 原文结束 ---')
   lines.push('请只输出规定的一个 JSON 对象，保留全部明细项（line_items）、扩展项次（extra_fields）和重要备注（note），未出现的金额或日期设为 null。')
   return [

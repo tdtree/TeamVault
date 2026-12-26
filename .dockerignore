@@ -5,3 +5,5 @@ data
 .env
 *.log
 tests
+crates/*/target
+crates/tv-worker/target

@@ -586,9 +586,12 @@ CREATE TABLE IF NOT EXISTS ingest_jobs (
   ingest_mode TEXT NOT NULL DEFAULT 'kb_only',
   version_group_id TEXT NOT NULL DEFAULT '',
   version_label TEXT NOT NULL DEFAULT '',
-  status TEXT NOT NULL DEFAULT 'queued' CHECK(status IN ('queued','running','done','ocr_held','failed','cancelled')),
+  status TEXT NOT NULL DEFAULT 'queued' CHECK(status IN ('queued','running','done','ocr_held','failed','cancelled','skipped_poison')),
   priority INTEGER NOT NULL DEFAULT 10,
   est_ocr_pages INTEGER NOT NULL DEFAULT 0,
+  crash_retries INTEGER NOT NULL DEFAULT 0,
+  retry_count INTEGER NOT NULL DEFAULT 0,
+  next_retry_at INTEGER NOT NULL DEFAULT 0,
   error_msg TEXT NOT NULL DEFAULT '',
   result_doc_id INTEGER,
   result_draft_id INTEGER,
@@ -845,6 +848,8 @@ const USER_DEPARTMENTS_MIGRATE_COLUMNS: Array<[string, string]> = [
 
 const INGEST_JOBS_MIGRATE_COLUMNS: Array<[string, string]> = [
   ['crash_retries', `INTEGER NOT NULL DEFAULT 0`],
+  ['retry_count', `INTEGER NOT NULL DEFAULT 0`],
+  ['next_retry_at', `INTEGER NOT NULL DEFAULT 0`],
 ]
 
 const VERSION_CHAIN_MIGRATE_COLUMNS: Array<[string, string]> = [
@@ -908,6 +913,64 @@ function ensurePendingDraftsAllowsCustom(db: Db): void {
         DROP TABLE pending_drafts;
         ALTER TABLE pending_drafts_v2 RENAME TO pending_drafts;
         CREATE INDEX IF NOT EXISTS idx_drafts_status ON pending_drafts(status, created_at DESC);
+      `)
+    })()
+  } finally {
+    db.pragma('foreign_keys = ON')
+  }
+}
+
+// 旧库 ingest_jobs CHECK 约束升级：允许 skipped_poison 状态（幂等）
+function ensureIngestJobsAllowsSkippedPoison(db: Db): void {
+  const row = db
+    .prepare(`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'ingest_jobs'`)
+    .get() as { sql?: string } | undefined
+  if (!row?.sql || row.sql.includes("'skipped_poison'")) return
+  db.pragma('foreign_keys = OFF')
+  try {
+    db.transaction(() => {
+      db.exec(`
+        DROP TABLE IF EXISTS ingest_jobs_v2;
+        CREATE TABLE ingest_jobs_v2 (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          job_type TEXT NOT NULL CHECK(job_type IN ('blob_import','space_scan','file_reindex')),
+          space_id INTEGER REFERENCES mount_spaces(id) ON DELETE CASCADE,
+          department_id INTEGER REFERENCES departments(id) ON DELETE SET NULL,
+          blob_hash TEXT NOT NULL DEFAULT '',
+          rel_path TEXT NOT NULL DEFAULT '',
+          original_name TEXT NOT NULL DEFAULT '',
+          ingest_mode TEXT NOT NULL DEFAULT 'kb_only',
+          version_group_id TEXT NOT NULL DEFAULT '',
+          version_label TEXT NOT NULL DEFAULT '',
+          status TEXT NOT NULL DEFAULT 'queued' CHECK(status IN ('queued','running','done','ocr_held','failed','cancelled','skipped_poison')),
+          priority INTEGER NOT NULL DEFAULT 10,
+          est_ocr_pages INTEGER NOT NULL DEFAULT 0,
+          crash_retries INTEGER NOT NULL DEFAULT 0,
+          retry_count INTEGER NOT NULL DEFAULT 0,
+          next_retry_at INTEGER NOT NULL DEFAULT 0,
+          error_msg TEXT NOT NULL DEFAULT '',
+          result_doc_id INTEGER,
+          result_draft_id INTEGER,
+          created_by TEXT NOT NULL,
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL
+        );
+        INSERT INTO ingest_jobs_v2 (
+          id, job_type, space_id, department_id, blob_hash, rel_path, original_name, ingest_mode,
+          version_group_id, version_label, status, priority, est_ocr_pages,
+          crash_retries, retry_count, next_retry_at, error_msg,
+          result_doc_id, result_draft_id, created_by, created_at, updated_at
+        ) SELECT
+          id, job_type, space_id, department_id, blob_hash, rel_path, original_name, ingest_mode,
+          version_group_id, version_label, status, priority, est_ocr_pages,
+          COALESCE(crash_retries, 0), COALESCE(retry_count, 0), COALESCE(next_retry_at, 0), error_msg,
+          result_doc_id, result_draft_id, created_by, created_at, updated_at
+        FROM ingest_jobs;
+        DROP TABLE ingest_jobs;
+        ALTER TABLE ingest_jobs_v2 RENAME TO ingest_jobs;
+        CREATE INDEX IF NOT EXISTS idx_ingest_jobs_queue ON ingest_jobs(status, priority DESC, id ASC);
+        CREATE INDEX IF NOT EXISTS idx_ingest_jobs_retry ON ingest_jobs(status, next_retry_at);
+        CREATE INDEX IF NOT EXISTS idx_ingest_jobs_poison_path ON ingest_jobs(space_id, rel_path, status);
       `)
     })()
   } finally {
@@ -995,6 +1058,7 @@ export function initSchema(db: Db, now: number = Date.now()): void {
   ensureColumns(db, 'mount_spaces', MOUNT_SPACES_MIGRATE_COLUMNS)
   ensureColumns(db, 'user_departments', USER_DEPARTMENTS_MIGRATE_COLUMNS)
   ensureColumns(db, 'ingest_jobs', INGEST_JOBS_MIGRATE_COLUMNS)
+  ensureIngestJobsAllowsSkippedPoison(db)
   ensureColumns(db, 'kb_documents', VERSION_CHAIN_MIGRATE_COLUMNS)
   ensureColumns(db, 'kb_documents', KB_DOCUMENTS_MIGRATE_COLUMNS)
   ensureColumns(db, 'company_certs', VERSION_CHAIN_MIGRATE_COLUMNS)
@@ -1027,7 +1091,9 @@ export function initSchema(db: Db, now: number = Date.now()): void {
      CREATE INDEX IF NOT EXISTS idx_kb_docs_space_dept_src ON kb_documents(space_id, department_id, enabled, doc_source);
      CREATE INDEX IF NOT EXISTS idx_indexed_files_hash ON indexed_files(content_hash);
      CREATE INDEX IF NOT EXISTS idx_company_certs_rel_review ON company_certs(is_latest, entity_relation, needs_review);
-     CREATE INDEX IF NOT EXISTS idx_mount_spaces_dept ON mount_spaces(department_id);`,
+     CREATE INDEX IF NOT EXISTS idx_mount_spaces_dept ON mount_spaces(department_id);
+     CREATE INDEX IF NOT EXISTS idx_ingest_jobs_retry ON ingest_jobs(status, next_retry_at);
+     CREATE INDEX IF NOT EXISTS idx_ingest_jobs_poison_path ON ingest_jobs(space_id, rel_path, status);`,
   )
   seedDefaults(db, now)
   migrateLegacySettings(db)

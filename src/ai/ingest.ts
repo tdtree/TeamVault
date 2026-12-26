@@ -285,10 +285,14 @@ export async function extractLedgerFromText(
       : typeof opts?.allowIncomplete === 'boolean'
         ? opts.allowIncomplete
         : input.source_origin !== 'nas_auto'
-  const text = typeof input.text === 'string' ? input.text.trim() : ''
-  if (!text) {
+  const rawText = typeof input.text === 'string' ? input.text.trim() : ''
+  if (!rawText) {
     return { draft: null, skipped: true, reason: '待识别文本为空' }
   }
+  const text =
+    rawText.length > MAX_PROMPT_TEXT_CHARS
+      ? `${rawText.slice(0, MAX_PROMPT_TEXT_CHARS)}\n\n…（原文过长，已截断至前 ${MAX_PROMPT_TEXT_CHARS} 字符）`
+      : rawText
 
   const { llm, ready } = resolveLlm(db, opts)
   if (!ready) {
@@ -619,22 +623,42 @@ export const ingestTextToDraft = extractLedgerFromText
 
 // ==================== 文件缓冲区入口（上传 / 聊天回形针） ====================
 
+export const MAX_INGEST_FILE_BYTES = 20 * 1024 * 1024
+export const MAX_INGEST_IMAGE_BYTES = 8 * 1024 * 1024
+export const MAX_PROMPT_TEXT_CHARS = 80_000
+const INGEST_IMAGE_EXTS = new Set(['jpg', 'jpeg', 'png', 'webp', 'gif'])
+
+function extOfIngestFilename(name: string): string {
+  const base = String(name ?? '').replace(/\\/g, '/').split('/').pop() ?? ''
+  const idx = base.lastIndexOf('.')
+  return idx > 0 ? base.slice(idx + 1).toLowerCase() : ''
+}
+
 export async function ingestFileBuffer(
   db: Db,
   input: IngestFileInput,
   opts?: IngestOptions & { parse?: ParseOptions },
 ): Promise<IngestFileResult> {
-  const buffer = input.buffer
+  let buffer: Buffer | null = input.buffer
   if (!buffer || !Buffer.isBuffer(buffer) || buffer.length === 0) {
     return { draft: null, skipped: true, reason: '上传文件内容为空' }
   }
   const filename = textOf(input.filename) || '未命名文件'
+  const ext = extOfIngestFilename(opts?.parse?.fileExt ? `a.${opts.parse.fileExt}` : filename)
+  if (INGEST_IMAGE_EXTS.has(ext) && buffer.length > MAX_INGEST_IMAGE_BYTES) {
+    return { draft: null, skipped: true, reason: '图片超过大小上限（8MB），已跳过自动识别' }
+  }
+  if (buffer.length > MAX_INGEST_FILE_BYTES) {
+    return { draft: null, skipped: true, reason: '文件超过大小上限（20MB），已跳过自动识别' }
+  }
 
   // 1) 按 sha256 分桶落盘 data/blobs（同内容去重复用）
   const dataDir = resolveDataDir(input.dataDir)
   let hash: string
   try {
-    const saved = await saveBlobStream(Readable.from([buffer]), dataDir)
+    const saved = await saveBlobStream(Readable.from([buffer]), dataDir, {
+      maxBytes: MAX_INGEST_FILE_BYTES,
+    })
     hash = saved.hash
   } catch (err: any) {
     // 落盘失败时仍以内容哈希继续，不阻断解析，但记录错误原因
@@ -662,6 +686,8 @@ export async function ingestFileBuffer(
   const parseOptions: ParseOptions = {
     db,
     ...(opts?.parse ?? {}),
+    maxFileBytes: Math.min(opts?.parse?.maxFileBytes ?? MAX_INGEST_FILE_BYTES, MAX_INGEST_FILE_BYTES),
+    maxImageBytes: Math.min(opts?.parse?.maxImageBytes ?? MAX_INGEST_IMAGE_BYTES, MAX_INGEST_IMAGE_BYTES),
   }
   // 扫描件/图片 OCR：接入注入的 LLM 视觉能力（未配置时保持优雅降级）
   const visionLlm = opts?.llm
@@ -678,6 +704,9 @@ export async function ingestFileBuffer(
   } catch (err: any) {
     const msg = String(err?.message ?? err)
     return { draft: null, skipped: true, reason: `文件解析失败：${msg}`, error: msg }
+  } finally {
+    // 尽早释放原始 Buffer 引用，避免与 markdown/prompt/JSON 序列化同时驻留堆内
+    buffer = null
   }
 
   if (parsed.status === 'error' || !parsed.markdown || !parsed.markdown.trim()) {
@@ -691,11 +720,15 @@ export async function ingestFileBuffer(
     }
   }
 
-  // 3) 走统一文本提取流程（file_hash 使用内容哈希）
+  // 3) 走统一文本提取流程（file_hash 使用内容哈希，prompt 文本截断 ≤ 80,000 字符）
+  const extractText =
+    parsed.markdown.length > MAX_PROMPT_TEXT_CHARS
+      ? `${parsed.markdown.slice(0, MAX_PROMPT_TEXT_CHARS)}\n\n…（原文过长，已截断至前 ${MAX_PROMPT_TEXT_CHARS} 字符）`
+      : parsed.markdown
   const result = await extractLedgerFromText(
     db,
     {
-      text: parsed.markdown,
+      text: extractText,
       source_origin: sourceOrigin,
       space_id: input.space_id ?? null,
       source_ref: sourceRef,

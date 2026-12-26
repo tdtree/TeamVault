@@ -1,0 +1,24 @@
+[package]
+name = "tv-worker"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+jwalk = "0.8"
+globset = "0.4"
+calamine = { version = "0.26", features = ["dates"] }
+zip = { version = ">=2.1, <2.3", default-features = false, features = ["deflate"] }
+sha2 = "0.10"
+encoding_rs = "0.8"
+chardetng = "0.1"
+anyhow = "1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = true

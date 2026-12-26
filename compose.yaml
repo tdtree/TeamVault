@@ -6,20 +6,39 @@ services:
     image: teamvault:local
     container_name: teamvault
     restart: unless-stopped
+    # 容器级硬上限：防止堆外 Buffer / 子进程异常拖垮宿主机 NAS
+    mem_limit: 1024m
+    memswap_limit: 1536m
+    cpus: "2.0"
+    init: true
     ports:
       - "3800:3800"
     environment:
-      # 低内存红线：空闲 ≤ 60MB，解析峰值 ≤ 150MB
+      # 低内存红线：V8 堆 ≤ 192MB，容器 RSS 硬上限 1024m（常态目标 < 300MB）
+      NODE_ENV: "production"
       NODE_OPTIONS: "--max-old-space-size=192 --dns-result-order=ipv4first"
+      MALLOC_ARENA_MAX: "2"
       TZ: "Asia/Shanghai"
       DATA_DIR: "/app/data"
       PORT: "3800"
+      # 混合架构运行参数（tv-worker 二进制由 Dockerfile rust-builder 阶段产出于 /usr/local/bin/tv-worker）
+      TV_WORKER_BIN: "/usr/local/bin/tv-worker"
+      TV_WORKER_MAX_CONCURRENCY: "2"
+      TV_TMP_DIR: "/tmp/tv-work"
+      # 让 os.tmpdir()/teamvault 复用同一块 256m 内存盘，避免重复占用 tmpfs 配额
+      TMPDIR: "/tmp/tv-work"
+      TV_SCAN_MIN_AGE_MS: "3000"
+      TV_MAX_PDF_SCAN_MB: "20"
+      TV_MAX_PREVIEW_BYTES: "33554432"
       # 首次启动时创建的管理员账号（仅在数据库中不存在该用户时生效）
       INIT_ADMIN_USER: "${INIT_ADMIN_USER:-admin}"
       INIT_ADMIN_PASS: "${INIT_ADMIN_PASS:-admin123456}"
       HELP_MD_PATH: "/app/docs/HELP.md"
       # 配置加密主密钥（可选）；留空则首次启动自动生成 data/.secret.key
       APP_SECRET: "${APP_SECRET:-}"
+    tmpfs:
+      # 上传流式落盘、单条压缩包解压、PDF 单页渲染等临时文件走内存盘，零磁盘碎片与磨损
+      - /tmp/tv-work:rw,noexec,nosuid,size=256m
     volumes:
       # 主数据目录：SQLite 库、blobs、backups、.secret.key 全部落在这里，务必持久化
       - ./data:/app/data

@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto'
 import { createReadStream, realpathSync, statSync } from 'node:fs'
+import { unlink } from 'node:fs/promises'
 import { isAbsolute, relative, resolve } from 'node:path'
 import { Readable } from 'node:stream'
 import { createLlmClient, loadLlmConfig } from '../../ai/llm-client.js'
@@ -36,7 +37,7 @@ import {
 } from '../../ingest-fs/nas-connector.js'
 import { getScanProgress, scanSpace } from '../../ingest-fs/scanner.js'
 import type { ParseOptions } from '../../ingest-fs/parser.js'
-import { parseMultipart } from '../multipart.js'
+import { parseMultipartToFiles, type MultipartDiskFile } from '../multipart.js'
 import { saveBlobStream } from '../../perf/stream-blob.js'
 import { chunkMarkdown } from '../../kb/chunker.js'
 import {
@@ -1737,231 +1738,242 @@ export function registerSpacesRoutes(router: Router, _appCtx: AppContext): void 
     const canManageKb = hasFeature(user, 'can_manage_kb')
     const contentType = String(ctx.req.headers['content-type'] ?? '')
     let fields: Record<string, string> = {}
-    let uploads: Array<{ field: string; filename: string; mimeType: string; buffer: Buffer }> = []
+    let uploads: MultipartDiskFile[] = []
+    let cleanupMultipart: (() => Promise<void>) | null = null
     let jsonFiles: any[] = []
     let body: any = {}
-    if (/multipart\/form-data/i.test(contentType)) {
-      try {
-        const parsed = await parseMultipart(ctx.req, {
-          maxFileBytes: 64 * 1024 * 1024,
-          maxTotalBytes: 192 * 1024 * 1024,
-        })
-        fields = parsed.fields ?? {}
-        uploads = parsed.files ?? []
-      } catch (err: any) {
-        throw ctx.fail(Number(err?.status) || 400, String(err?.message ?? '上传表单解析失败'))
-      }
-    } else {
-      body = await ctx.readJson()
-      jsonFiles = Array.isArray(body?.files)
-        ? body.files
-        : Array.isArray(body?.items)
-          ? body.items
-          : []
-    }
-
-    const parseOptionalId = (raw: unknown, label: string): number | null => {
-      if (raw === undefined || raw === null || raw === '') return null
-      const n = Number(raw)
-      if (!Number.isInteger(n) || n <= 0) throw ctx.fail(400, `无效的${label}`)
-      return n
-    }
-    const defaultDeptId = parseOptionalId(
-      fields.departmentId ?? fields.department_id ?? body?.departmentId ?? body?.department_id,
-      '部门编号',
-    )
-    const defaultMode =
-      asText(fields.ingestMode ?? fields.ingest_mode ?? body?.ingestMode ?? body?.ingest_mode) ||
-      'kb_only'
-    if (!INGEST_MODES.includes(defaultMode)) {
-      throw ctx.fail(400, '入库模式只能为 kb_only、ledger_inbox 或 both')
-    }
-    const defaultVersionGroup = asText(
-      fields.versionGroupId ??
-        fields.version_group_id ??
-        body?.versionGroupId ??
-        body?.version_group_id,
-    )
-    const defaultVersionLabel = asText(
-      fields.versionLabel ?? fields.version_label ?? body?.versionLabel ?? body?.version_label,
-    )
-
-    const assertDeptWritable = (deptId: number | null): void => {
-      if (canManageKb) return
-      if (deptId === null || !canWriteDepartment(ctx.db, user, deptId)) {
-        throw ctx.fail(403, PERMISSION_DENIED_ERROR)
-      }
-    }
-    assertDeptWritable(defaultDeptId)
-
-    const defaultSpaceId =
-      parseOptionalId(
-        fields.spaceId ?? fields.space_id ?? body?.spaceId ?? body?.space_id,
-        '空间编号',
-      ) ?? Number(getManualPublicSpace(ctx.db).id)
-    loadSpace(ctx, defaultSpaceId)
-    if (!canAccessSpace(ctx.db, user, defaultSpaceId)) {
-      throw ctx.fail(403, PERMISSION_DENIED_ERROR)
-    }
-
-    if (uploads.length === 0 && jsonFiles.length === 0) {
-      throw ctx.fail(400, '请至少上传一个文件')
-    }
-
-    const now = ctx.nowMs()
-    const jobs: any[] = []
-
-    for (const upload of uploads) {
-      const rawName = String(upload.filename ?? '').replace(/\\/g, '/')
-      const originalName = rawName.split('/').pop()?.trim() || 'upload.bin'
-      const ext = extOfName(originalName)
-      const mime =
-        upload.mimeType && upload.mimeType !== 'application/octet-stream'
-          ? upload.mimeType
-          : mimeOfExt(ext)
-      const saved = await saveBlobStream(Readable.from([upload.buffer]), ctx.dataDir, {
-        maxBytes: 64 * 1024 * 1024,
-      })
-      ctx.db
-        .prepare(
-          `INSERT INTO file_blobs
-             (hash, original_name, file_ext, mime_type, byte_size, space_id, department_id, origin, created_by, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, 'upload', ?, ?)
-           ON CONFLICT(hash) DO UPDATE SET
-             original_name = excluded.original_name,
-             file_ext = excluded.file_ext,
-             mime_type = excluded.mime_type,
-             byte_size = excluded.byte_size,
-             space_id = excluded.space_id,
-             department_id = excluded.department_id,
-             origin = 'upload'`,
-        )
-        .run(
-          saved.hash,
-          originalName,
-          ext,
-          mime,
-          upload.buffer.length,
-          defaultSpaceId,
-          defaultDeptId,
-          user.username,
-          now,
-        )
-      jobs.push(
-        enqueueIngestJob(ctx.db, {
-          job_type: 'blob_import',
-          space_id: defaultSpaceId,
-          department_id: defaultDeptId,
-          blob_hash: saved.hash,
-          rel_path: originalName,
-          original_name: originalName,
-          ingest_mode: defaultMode,
-          version_group_id: defaultVersionGroup,
-          version_label: defaultVersionLabel,
-          priority: 10,
-          created_by: user.username,
-          nowMs: now,
-        }),
-      )
-    }
-
-    for (let i = 0; i < jsonFiles.length; i++) {
-      const item = jsonFiles[i] ?? {}
-      const itemSpaceId =
-        parseOptionalId(item.spaceId ?? item.space_id, '空间编号') ?? defaultSpaceId
-      loadSpace(ctx, itemSpaceId)
-      if (!canAccessSpace(ctx.db, user, itemSpaceId)) {
-        throw ctx.fail(403, PERMISSION_DENIED_ERROR)
-      }
-      const itemDeptId =
-        parseOptionalId(item.departmentId ?? item.department_id, '部门编号') ?? defaultDeptId
-      assertDeptWritable(itemDeptId)
-      const itemName =
-        asText(item.originalName ?? item.original_name ?? item.name ?? item.filename) ||
-        `upload-${i + 1}`
-      const ext = extOfName(itemName)
-      const mime =
-        asText(item.mimeType ?? item.mime_type) ||
-        mimeOfExt(ext)
-      let hash = asText(item.blobHash ?? item.blob_hash ?? item.hash ?? item.sha256)
-      let byteSize = Math.max(
-        0,
-        Math.floor(Number(item.byteSize ?? item.byte_size ?? item.size) || 0),
-      )
-      if (!hash) {
-        let contentBuf: Buffer | null = null
-        if (typeof item.contentBase64 === 'string' || typeof item.content_base64 === 'string') {
-          contentBuf = Buffer.from(
-            String(item.contentBase64 ?? item.content_base64),
-            'base64',
-          )
-        } else if (typeof item.content === 'string') {
-          contentBuf =
-            asText(item.encoding).toLowerCase() === 'base64'
-              ? Buffer.from(item.content, 'base64')
-              : Buffer.from(item.content, 'utf8')
+    try {
+      if (/multipart\/form-data/i.test(contentType)) {
+        try {
+          const parsed = await parseMultipartToFiles(ctx.req, {
+            maxFileBytes: 64 * 1024 * 1024,
+            maxTotalBytes: 192 * 1024 * 1024,
+          })
+          fields = parsed.fields ?? {}
+          uploads = parsed.files ?? []
+          cleanupMultipart = parsed.cleanup
+        } catch (err: any) {
+          throw ctx.fail(Number(err?.status) || 400, String(err?.message ?? '上传表单解析失败'))
         }
-        if (!contentBuf) throw ctx.fail(400, `第 ${i + 1} 个文件缺少 blobHash 或内容`)
-        const saved = await saveBlobStream(Readable.from([contentBuf]), ctx.dataDir)
-        hash = saved.hash
-        byteSize = contentBuf.length
       } else {
-        if (!/^[0-9a-fA-F]{64}$/.test(hash)) {
-          throw ctx.fail(400, `第 ${i + 1} 个文件的 blobHash 非法`)
-        }
-        hash = hash.toLowerCase()
+        body = await ctx.readJson()
+        jsonFiles = Array.isArray(body?.files)
+          ? body.files
+          : Array.isArray(body?.items)
+            ? body.items
+            : []
       }
-      const itemMode =
-        asText(item.ingestMode ?? item.ingest_mode) || defaultMode
-      if (!INGEST_MODES.includes(itemMode)) {
+
+      const parseOptionalId = (raw: unknown, label: string): number | null => {
+        if (raw === undefined || raw === null || raw === '') return null
+        const n = Number(raw)
+        if (!Number.isInteger(n) || n <= 0) throw ctx.fail(400, `无效的${label}`)
+        return n
+      }
+      const defaultDeptId = parseOptionalId(
+        fields.departmentId ?? fields.department_id ?? body?.departmentId ?? body?.department_id,
+        '部门编号',
+      )
+      const defaultMode =
+        asText(fields.ingestMode ?? fields.ingest_mode ?? body?.ingestMode ?? body?.ingest_mode) ||
+        'kb_only'
+      if (!INGEST_MODES.includes(defaultMode)) {
         throw ctx.fail(400, '入库模式只能为 kb_only、ledger_inbox 或 both')
       }
-      ctx.db
-        .prepare(
-          `INSERT INTO file_blobs
-             (hash, original_name, file_ext, mime_type, byte_size, space_id, department_id, origin, created_by, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, 'upload', ?, ?)
-           ON CONFLICT(hash) DO UPDATE SET
-             original_name = excluded.original_name,
-             file_ext = excluded.file_ext,
-             mime_type = excluded.mime_type,
-             byte_size = excluded.byte_size,
-             space_id = excluded.space_id,
-             department_id = excluded.department_id,
-             origin = 'upload'`,
-        )
-        .run(
-          hash,
-          itemName,
-          ext,
-          mime,
-          byteSize,
-          itemSpaceId,
-          itemDeptId,
-          user.username,
-          now,
-        )
-      jobs.push(
-        enqueueIngestJob(ctx.db, {
-          job_type: 'blob_import',
-          space_id: itemSpaceId,
-          department_id: itemDeptId,
-          blob_hash: hash,
-          rel_path: itemName,
-          original_name: itemName,
-          ingest_mode: itemMode,
-          version_group_id:
-            asText(item.versionGroupId ?? item.version_group_id) || defaultVersionGroup,
-          version_label:
-            asText(item.versionLabel ?? item.version_label) || defaultVersionLabel,
-          priority: Math.floor(Number(item.priority ?? 10)) || 10,
-          created_by: user.username,
-          nowMs: now,
-        }),
+      const defaultVersionGroup = asText(
+        fields.versionGroupId ??
+          fields.version_group_id ??
+          body?.versionGroupId ??
+          body?.version_group_id,
       )
-    }
+      const defaultVersionLabel = asText(
+        fields.versionLabel ?? fields.version_label ?? body?.versionLabel ?? body?.version_label,
+      )
 
-    ctx.ok({ queued: jobs.length, jobs })
+      const assertDeptWritable = (deptId: number | null): void => {
+        if (canManageKb) return
+        if (deptId === null || !canWriteDepartment(ctx.db, user, deptId)) {
+          throw ctx.fail(403, PERMISSION_DENIED_ERROR)
+        }
+      }
+      assertDeptWritable(defaultDeptId)
+
+      const defaultSpaceId =
+        parseOptionalId(
+          fields.spaceId ?? fields.space_id ?? body?.spaceId ?? body?.space_id,
+          '空间编号',
+        ) ?? Number(getManualPublicSpace(ctx.db).id)
+      loadSpace(ctx, defaultSpaceId)
+      if (!canAccessSpace(ctx.db, user, defaultSpaceId)) {
+        throw ctx.fail(403, PERMISSION_DENIED_ERROR)
+      }
+
+      if (uploads.length === 0 && jsonFiles.length === 0) {
+        throw ctx.fail(400, '请至少上传一个文件')
+      }
+
+      const now = ctx.nowMs()
+      const jobs: any[] = []
+
+      for (const upload of uploads) {
+        const rawName = String(upload.filename ?? '').replace(/\\/g, '/')
+        const originalName = rawName.split('/').pop()?.trim() || 'upload.bin'
+        const ext = extOfName(originalName)
+        const mime =
+          upload.mimeType && upload.mimeType !== 'application/octet-stream'
+            ? upload.mimeType
+            : mimeOfExt(ext)
+        let saved: { hash: string }
+        try {
+          saved = await saveBlobStream(createReadStream(upload.tmpPath), ctx.dataDir, {
+            maxBytes: 64 * 1024 * 1024,
+          })
+        } finally {
+          await unlink(upload.tmpPath).catch(() => {})
+        }
+        ctx.db
+          .prepare(
+            `INSERT INTO file_blobs
+               (hash, original_name, file_ext, mime_type, byte_size, space_id, department_id, origin, created_by, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, 'upload', ?, ?)
+             ON CONFLICT(hash) DO UPDATE SET
+               original_name = excluded.original_name,
+               file_ext = excluded.file_ext,
+               mime_type = excluded.mime_type,
+               byte_size = excluded.byte_size,
+               space_id = excluded.space_id,
+               department_id = excluded.department_id,
+               origin = 'upload'`,
+          )
+          .run(
+            saved.hash,
+            originalName,
+            ext,
+            mime,
+            upload.size,
+            defaultSpaceId,
+            defaultDeptId,
+            user.username,
+            now,
+          )
+        jobs.push(
+          enqueueIngestJob(ctx.db, {
+            job_type: 'blob_import',
+            space_id: defaultSpaceId,
+            department_id: defaultDeptId,
+            blob_hash: saved.hash,
+            rel_path: originalName,
+            original_name: originalName,
+            ingest_mode: defaultMode,
+            version_group_id: defaultVersionGroup,
+            version_label: defaultVersionLabel,
+            priority: 10,
+            created_by: user.username,
+            nowMs: now,
+          }),
+        )
+      }
+
+      for (let i = 0; i < jsonFiles.length; i++) {
+        const item = jsonFiles[i] ?? {}
+        const itemSpaceId =
+          parseOptionalId(item.spaceId ?? item.space_id, '空间编号') ?? defaultSpaceId
+        loadSpace(ctx, itemSpaceId)
+        if (!canAccessSpace(ctx.db, user, itemSpaceId)) {
+          throw ctx.fail(403, PERMISSION_DENIED_ERROR)
+        }
+        const itemDeptId =
+          parseOptionalId(item.departmentId ?? item.department_id, '部门编号') ?? defaultDeptId
+        assertDeptWritable(itemDeptId)
+        const itemName =
+          asText(item.originalName ?? item.original_name ?? item.name ?? item.filename) ||
+          `upload-${i + 1}`
+        const ext = extOfName(itemName)
+        const mime =
+          asText(item.mimeType ?? item.mime_type) ||
+          mimeOfExt(ext)
+        let hash = asText(item.blobHash ?? item.blob_hash ?? item.hash ?? item.sha256)
+        let byteSize = Math.max(
+          0,
+          Math.floor(Number(item.byteSize ?? item.byte_size ?? item.size) || 0),
+        )
+        if (!hash) {
+          let contentBuf: Buffer | null = null
+          if (typeof item.contentBase64 === 'string' || typeof item.content_base64 === 'string') {
+            contentBuf = Buffer.from(
+              String(item.contentBase64 ?? item.content_base64),
+              'base64',
+            )
+          } else if (typeof item.content === 'string') {
+            contentBuf =
+              asText(item.encoding).toLowerCase() === 'base64'
+                ? Buffer.from(item.content, 'base64')
+                : Buffer.from(item.content, 'utf8')
+          }
+          if (!contentBuf) throw ctx.fail(400, `第 ${i + 1} 个文件缺少 blobHash 或内容`)
+          const saved = await saveBlobStream(Readable.from([contentBuf]), ctx.dataDir)
+          hash = saved.hash
+          byteSize = contentBuf.length
+        } else {
+          if (!/^[0-9a-fA-F]{64}$/.test(hash)) {
+            throw ctx.fail(400, `第 ${i + 1} 个文件的 blobHash 非法`)
+          }
+          hash = hash.toLowerCase()
+        }
+        const itemMode =
+          asText(item.ingestMode ?? item.ingest_mode) || defaultMode
+        if (!INGEST_MODES.includes(itemMode)) {
+          throw ctx.fail(400, '入库模式只能为 kb_only、ledger_inbox 或 both')
+        }
+        ctx.db
+          .prepare(
+            `INSERT INTO file_blobs
+               (hash, original_name, file_ext, mime_type, byte_size, space_id, department_id, origin, created_by, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, 'upload', ?, ?)
+             ON CONFLICT(hash) DO UPDATE SET
+               original_name = excluded.original_name,
+               file_ext = excluded.file_ext,
+               mime_type = excluded.mime_type,
+               byte_size = excluded.byte_size,
+               space_id = excluded.space_id,
+               department_id = excluded.department_id,
+               origin = 'upload'`,
+          )
+          .run(
+            hash,
+            itemName,
+            ext,
+            mime,
+            byteSize,
+            itemSpaceId,
+            itemDeptId,
+            user.username,
+            now,
+          )
+        jobs.push(
+          enqueueIngestJob(ctx.db, {
+            job_type: 'blob_import',
+            space_id: itemSpaceId,
+            department_id: itemDeptId,
+            blob_hash: hash,
+            rel_path: itemName,
+            original_name: itemName,
+            ingest_mode: itemMode,
+            version_group_id:
+              asText(item.versionGroupId ?? item.version_group_id) || defaultVersionGroup,
+            version_label:
+              asText(item.versionLabel ?? item.version_label) || defaultVersionLabel,
+            priority: Math.floor(Number(item.priority ?? 10)) || 10,
+            created_by: user.username,
+            nowMs: now,
+          }),
+        )
+      }
+
+      ctx.ok({ queued: jobs.length, jobs })
+    } finally {
+      if (cleanupMultipart) await cleanupMultipart()
+    }
   })
 
   // ==================== 后台慢解析任务队列 ====================
@@ -1997,10 +2009,13 @@ export function registerSpacesRoutes(router: Router, _appCtx: AppContext): void 
         ocr_held: 0,
         failed: 0,
         cancelled: 0,
+        skipped_poison: 0,
         total: jobs.length,
       }
       for (const job of jobs) {
-        counts[job.status as 'queued' | 'running' | 'done' | 'ocr_held' | 'failed' | 'cancelled'] += 1
+        if (job.status in counts) {
+          counts[job.status as keyof Omit<IngestJobStats, 'total'>] += 1
+        }
       }
       stats = counts
     }

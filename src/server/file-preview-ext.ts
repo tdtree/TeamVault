@@ -28,6 +28,16 @@ export class PreviewError extends Error {
   }
 }
 
+export class PreviewTooLargeError extends PreviewError {
+  maxBytes: number
+  constructor(maxBytes: number) {
+    const mb = Math.max(1, Math.round(maxBytes / (1024 * 1024)))
+    super(413, `文件过大（超过 ${mb}MB），请下载查看`)
+    this.name = 'PreviewTooLargeError'
+    this.maxBytes = maxBytes
+  }
+}
+
 export interface PreviewSheet {
   name: string
   columns: string[]
@@ -72,8 +82,53 @@ export interface ArchiveTreeResult {
 const MAX_SHEET_ROWS = 500
 const MAX_SHEET_COLUMNS = 256
 const MAX_TEXT_CHARS = 60000
+const MAX_TEXT_HEAD_BYTES = 256 * 1024
 const MAX_ARCHIVE_ENTRY_BYTES = 20 * 1024 * 1024
+const DEFAULT_MAX_PREVIEW_BYTES = 32 * 1024 * 1024
 export const OFD_UNSUPPORTED_NOTE = '该 OFD 文件暂不支持完整版式渲染，请下载源文件查看'
+
+function maxPreviewBytes(): number {
+  const raw = Number(process.env.TV_MAX_PREVIEW_BYTES)
+  if (Number.isFinite(raw) && raw > 0) return Math.floor(raw)
+  return DEFAULT_MAX_PREVIEW_BYTES
+}
+
+async function readFileHead(
+  filePath: string,
+  maxBytes = MAX_TEXT_HEAD_BYTES,
+): Promise<{ buffer: Buffer; size: number; truncated: boolean }> {
+  const fh = await open(filePath, 'r')
+  try {
+    const st = await fh.stat()
+    const size = st.size
+    const toRead = Math.min(size, maxBytes)
+    if (toRead <= 0) return { buffer: Buffer.alloc(0), size, truncated: false }
+    const buf = Buffer.allocUnsafe(toRead)
+    const { bytesRead } = await fh.read(buf, 0, toRead, 0)
+    let slice = buf.subarray(0, bytesRead)
+    const truncated = size > maxBytes
+    if (truncated && slice.length > 0) {
+      // 裁掉截断处可能残缺的 UTF-8 尾字节，避免误触发 decodeTextBuffer 的 GBK 回退
+      let end = slice.length
+      let cont = 0
+      while (end > 0 && cont < 3 && (slice[end - 1] & 0xc0) === 0x80) {
+        end--
+        cont++
+      }
+      if (end > 0) {
+        const lead = slice[end - 1]
+        const need =
+          (lead & 0xe0) === 0xc0 ? 2 : (lead & 0xf0) === 0xe0 ? 3 : (lead & 0xf8) === 0xf0 ? 4 : 1
+        if (need > 1 && slice.length - (end - 1) < need) {
+          slice = slice.subarray(0, end - 1)
+        }
+      }
+    }
+    return { buffer: slice, size, truncated }
+  } finally {
+    await fh.close()
+  }
+}
 
 const MIME_BY_EXT: Record<string, string> = {
   '.pdf': 'application/pdf',
@@ -686,19 +741,27 @@ export async function resolvePreviewSource(
 
 export async function readPreviewSourceBuffer(
   source: ResolvedPreviewSource,
-  opts: { maxEntryBytes?: number } = {},
+  opts: { maxEntryBytes?: number; maxBytes?: number } = {},
 ): Promise<Buffer> {
+  const limitBytes = opts.maxBytes ?? maxPreviewBytes()
   try {
     if (source.innerPath && source.archivePath) {
       return await extractArchiveEntryBuffer(
         source.archivePath,
         source.innerPath,
         source.archiveFileName ?? '',
-        opts.maxEntryBytes ?? MAX_ARCHIVE_ENTRY_BYTES,
+        opts.maxEntryBytes ?? Math.min(MAX_ARCHIVE_ENTRY_BYTES, limitBytes),
       )
     }
-    if (source.physicalPath) return await readFile(source.physicalPath)
+    if (source.physicalPath) {
+      const st = await stat(source.physicalPath)
+      if (st.size > limitBytes) {
+        throw new PreviewTooLargeError(limitBytes)
+      }
+      return await readFile(source.physicalPath)
+    }
   } catch (err: any) {
+    if (err instanceof PreviewError) throw err
     const msg = String(err?.message ?? err)
     if (err?.code === 'ENOENT') throw new PreviewError(404, '文件不存在或已清理')
     if (/加密|password|encrypt/i.test(msg)) throw new PreviewError(400, '压缩包条目已加密，无法读取')
@@ -738,21 +801,39 @@ export async function buildStructuredPreview(
   const ext = source.ext
 
   try {
+    const limitBytes = maxPreviewBytes()
+
     if (ext === 'csv') {
-      const buffer = await readPreviewSourceBuffer(source)
       const sheetName = basename(source.fileName, extname(source.fileName)) || 'CSV'
+      if (!source.innerPath && source.physicalPath) {
+        const head = await readFileHead(source.physicalPath, MAX_TEXT_HEAD_BYTES)
+        let text = decodeTextBuffer(head.buffer)
+        if (head.truncated) {
+          const lastNl = text.lastIndexOf('\n')
+          if (lastNl > 0) text = text.slice(0, lastNl)
+        }
+        const sheet = sheetFromRows(sheetName, parseCsvText(text))
+        const resp = tableResponse(source, [sheet])
+        if (head.truncated) resp.truncated = true
+        return resp
+      }
+      const buffer = await readPreviewSourceBuffer(source, { maxBytes: limitBytes })
       const sheet = sheetFromRows(sheetName, parseCsvText(decodeTextBuffer(buffer)))
       return tableResponse(source, [sheet])
     }
 
     if (ext === 'xlsx') {
-      const buffer = await readPreviewSourceBuffer(source)
+      const buffer = await readPreviewSourceBuffer(source, { maxBytes: limitBytes })
       const sheets = await parseXlsxSheets(buffer)
       return tableResponse(source, sheets)
     }
 
     if (ext === 'xls') {
       if (!source.innerPath) {
+        if (source.physicalPath) {
+          const st = await stat(source.physicalPath)
+          if (st.size > limitBytes) throw new PreviewTooLargeError(limitBytes)
+        }
         const tbl = await readTableFromSourceRef(db, dataDir, user, sourceRef)
         const sheet = sheetFromRows(
           basename(source.fileName, extname(source.fileName)) || 'Sheet1',
@@ -760,7 +841,7 @@ export async function buildStructuredPreview(
         )
         return tableResponse(source, [sheet])
       }
-      const buffer = await readPreviewSourceBuffer(source)
+      const buffer = await readPreviewSourceBuffer(source, { maxBytes: limitBytes })
       const fmt = formatFromExtension('xls')
       const md = String(await toMarkdownBytes(buffer, fmt ?? null))
       const sheet = sheetFromRows(
@@ -771,13 +852,33 @@ export async function buildStructuredPreview(
     }
 
     if (TEXT_EXTS.has(ext)) {
-      const buffer = await readPreviewSourceBuffer(source)
-      let text = decodeTextBuffer(buffer)
-      if (ext === 'json') {
+      let text = ''
+      let truncated = false
+      if (!source.innerPath && source.physicalPath) {
+        const head = await readFileHead(source.physicalPath, MAX_TEXT_HEAD_BYTES)
+        text = decodeTextBuffer(head.buffer)
+        truncated = head.truncated
+      } else {
+        const buffer = await readPreviewSourceBuffer(source, { maxBytes: limitBytes })
+        text = decodeTextBuffer(buffer)
+      }
+      if (ext === 'json' && !truncated) {
         try {
           text = JSON.stringify(JSON.parse(text), null, 2)
         } catch {
           /* 保留原始文本 */
+        }
+      }
+      const sliced = text.slice(0, MAX_TEXT_CHARS)
+      if (truncated) {
+        return {
+          kind: 'text',
+          sourceRef: source.sourceRef,
+          fileName: source.fileName,
+          format: ext || 'txt',
+          mimeType: source.mimeType,
+          text: `${sliced}\n\n…（文件较大，仅预览前部内容，请下载查看完整文件）`,
+          truncated: true,
         }
       }
       return {
@@ -786,12 +887,12 @@ export async function buildStructuredPreview(
         fileName: source.fileName,
         format: ext || 'txt',
         mimeType: source.mimeType,
-        text: text.slice(0, MAX_TEXT_CHARS),
+        text: sliced,
       }
     }
 
     if (OFFICE_EXTS.has(ext)) {
-      const buffer = await readPreviewSourceBuffer(source)
+      const buffer = await readPreviewSourceBuffer(source, { maxBytes: limitBytes })
       const fmt = formatFromExtension(ext)
       let text = ''
       try {
@@ -810,7 +911,7 @@ export async function buildStructuredPreview(
     }
 
     if (ext === 'ofd') {
-      const buffer = await readPreviewSourceBuffer(source)
+      const buffer = await readPreviewSourceBuffer(source, { maxBytes: limitBytes })
       const text = await extractOfdText(buffer)
       if (text) {
         return {
@@ -858,6 +959,16 @@ export async function buildStructuredPreview(
       mimeType: source.mimeType,
     }
   } catch (err: any) {
+    if (err instanceof PreviewTooLargeError) {
+      return {
+        kind: 'binary',
+        sourceRef: source.sourceRef,
+        fileName: source.fileName,
+        format: ext || 'bin',
+        mimeType: source.mimeType,
+        note: err.message,
+      }
+    }
     if (err instanceof PreviewError) throw err
     if (err && typeof err.status === 'number') throw new PreviewError(Number(err.status), String(err.message ?? '预览失败'))
     throw new PreviewError(400, String(err?.message ?? '预览失败'))

@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, unlinkSync, writeFileSync } from 'node:fs'
-import { readFile } from 'node:fs/promises'
+import { readFile, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, delimiter, join } from 'node:path'
 import { promisify } from 'node:util'
@@ -42,6 +42,7 @@ export interface ParseOptions {
   dailyOcrBudget?: number
   today?: string
   nowMs?: number
+  maxFileBytes?: number
   maxImageBytes?: number
 }
 
@@ -67,6 +68,8 @@ const PDF_EXTS = new Set(['pdf'])
 const IMAGE_EXTS = new Set(['jpg', 'jpeg', 'png', 'webp'])
 
 const MAX_IMAGE_BYTES_DEFAULT = 6 * 1024 * 1024
+const MAX_IMAGE_BYTES_HARD = 8 * 1024 * 1024
+const MAX_PARSE_FILE_BYTES_DEFAULT = 20 * 1024 * 1024
 const DEFAULT_MAX_OCR_PAGES_PER_FILE = 20
 const DEFAULT_DAILY_OCR_BUDGET = 2000
 
@@ -413,14 +416,20 @@ async function parseImageSource(
   ext: string,
   opts: ParseOptions,
 ): Promise<ParsedContent> {
-  const buffer = await readSourceBuffer(source)
-  const maxImageBytes = opts.maxImageBytes ?? MAX_IMAGE_BYTES_DEFAULT
-  if (buffer.length > maxImageBytes) {
+  const maxImageBytes = Math.min(
+    opts.maxImageBytes ?? MAX_IMAGE_BYTES_DEFAULT,
+    MAX_IMAGE_BYTES_HARD,
+  )
+  // 读盘前前置 stat / length 校验，禁止超大图片整包读入堆
+  const rawSize =
+    source.kind === 'file' ? (await stat(source.filePath)).size : source.buffer.length
+  if (rawSize > maxImageBytes) {
     throw new Error(`图片超过大小上限（${maxImageBytes} 字节）`)
   }
   if (typeof opts.vision !== 'function') {
     throw new Error('未配置视觉模型，无法识别图片')
   }
+  const buffer = await readSourceBuffer(source)
   const mimeType = ext === 'png' ? 'image/png' : ext === 'webp' ? 'image/webp' : 'image/jpeg'
   const text = await opts.vision({
     imageBase64: buffer.toString('base64'),
@@ -811,8 +820,41 @@ async function parseWithHash(
 }
 
 export async function parseFileToMarkdown(filePath: string, opts: ParseOptions = {}): Promise<ParseResult> {
+  const maxFileBytes = opts.maxFileBytes ?? MAX_PARSE_FILE_BYTES_DEFAULT
   let contentHash: string
   try {
+    const st = await stat(filePath)
+    if (st.size > maxFileBytes) {
+      return {
+        contentHash: '',
+        markdown: '',
+        ocrPagesUsed: 0,
+        pagesNeedingOcr: [],
+        fromCache: false,
+        status: 'error',
+        chunks: [],
+        errorMsg: `文件超过大小上限（${maxFileBytes} 字节）`,
+      }
+    }
+    const ext = resolveExt({ kind: 'file', filePath }, opts)
+    if (IMAGE_EXTS.has(ext)) {
+      const maxImageBytes = Math.min(
+        opts.maxImageBytes ?? MAX_IMAGE_BYTES_DEFAULT,
+        MAX_IMAGE_BYTES_HARD,
+      )
+      if (st.size > maxImageBytes) {
+        return {
+          contentHash: '',
+          markdown: '',
+          ocrPagesUsed: 0,
+          pagesNeedingOcr: [],
+          fromCache: false,
+          status: 'error',
+          chunks: [],
+          errorMsg: `图片超过大小上限（${maxImageBytes} 字节）`,
+        }
+      }
+    }
     contentHash = await sha256File(filePath)
   } catch (err: any) {
     return {
@@ -830,6 +872,19 @@ export async function parseFileToMarkdown(filePath: string, opts: ParseOptions =
 }
 
 export async function parseBufferToMarkdown(buffer: Buffer, opts: ParseOptions = {}): Promise<ParseResult> {
+  const maxFileBytes = opts.maxFileBytes ?? MAX_PARSE_FILE_BYTES_DEFAULT
+  if (buffer.length > maxFileBytes) {
+    return {
+      contentHash: '',
+      markdown: '',
+      ocrPagesUsed: 0,
+      pagesNeedingOcr: [],
+      fromCache: false,
+      status: 'error',
+      chunks: [],
+      errorMsg: `文件超过大小上限（${maxFileBytes} 字节）`,
+    }
+  }
   const contentHash = sha256Buffer(buffer)
   return parseWithHash({ kind: 'buffer', buffer }, contentHash, opts)
 }

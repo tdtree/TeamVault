@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { readFile } from 'node:fs/promises'
+import { open, readFile, stat } from 'node:fs/promises'
 import { classifyPdf } from '@firecrawl/pdf-inspector'
 import { createLlmClient, loadLlmConfig } from '../ai/llm-client.js'
 import { createNasLedgerCallback } from '../ai/ingest.js'
@@ -9,7 +9,7 @@ import { float32ToBase64, toFloat32Normalized } from '../kb/vector.js'
 import { getManualPublicSpace } from '../ledger/db.js'
 import type { IngestJobRow, IngestJobStatus, IngestJobType, MountSpaceRow } from '../ledger/types.js'
 import { resolveBlobPath, sha256Buffer } from '../perf/stream-blob.js'
-import { parseBufferToMarkdown, type ParseOptions } from './parser.js'
+import { parseFileToMarkdown, type ParseOptions } from './parser.js'
 import {
   buildCadMetadataMarkdown,
   isCadMetadataExt,
@@ -59,6 +59,7 @@ export interface IngestJobStats {
   ocr_held: number
   failed: number
   cancelled: number
+  skipped_poison: number
   total: number
 }
 
@@ -78,9 +79,224 @@ export interface StartIngestJobLoopOptions extends ProcessNextIngestJobOptions {
 // ==================== 常量与工具 ====================
 
 const JOB_TYPES: IngestJobType[] = ['blob_import', 'space_scan', 'file_reindex']
-const JOB_STATUSES: IngestJobStatus[] = ['queued', 'running', 'done', 'ocr_held', 'failed', 'cancelled']
+const JOB_STATUSES: IngestJobStatus[] = [
+  'queued',
+  'running',
+  'done',
+  'ocr_held',
+  'failed',
+  'cancelled',
+  'skipped_poison',
+]
 const OCR_CONFIRM_TOKEN = 'ocr_confirmed'
 const DEFAULT_OCR_HOLD_PAGES = 20
+const DEFAULT_MAX_PDF_SCAN_BYTES = 20 * 1024 * 1024
+
+function maxPdfScanBytes(): number {
+  const mb = Number(process.env.TV_MAX_PDF_SCAN_MB)
+  if (Number.isFinite(mb) && mb > 0) return Math.floor(mb * 1024 * 1024)
+  return DEFAULT_MAX_PDF_SCAN_BYTES
+}
+
+async function sniffFileHeader(filePath: string, length = 5): Promise<Buffer> {
+  const fh = await open(filePath, 'r')
+  try {
+    const buf = Buffer.allocUnsafe(length)
+    const { bytesRead } = await fh.read(buf, 0, length, 0)
+    return buf.subarray(0, bytesRead)
+  } finally {
+    await fh.close()
+  }
+}
+
+// 毒丸文件指数退避：5m → 30m → 6h → 停扫（next_retry_at = 0）
+export const POISON_BACKOFF_MS = [
+  5 * 60 * 1000,
+  30 * 60 * 1000,
+  6 * 60 * 60 * 1000,
+] as const
+export const POISON_MAX_RETRIES = POISON_BACKOFF_MS.length
+
+export function computePoisonBackoff(
+  prevRetryCount: number,
+  nowMs: number = Date.now(),
+): { retryCount: number; nextRetryAt: number; permanent: boolean } {
+  const prev = Math.max(0, Math.floor(Number(prevRetryCount) || 0))
+  const retryCount = prev + 1
+  if (retryCount <= POISON_BACKOFF_MS.length) {
+    return {
+      retryCount,
+      nextRetryAt: nowMs + POISON_BACKOFF_MS[retryCount - 1],
+      permanent: false,
+    }
+  }
+  return { retryCount, nextRetryAt: 0, permanent: true }
+}
+
+export function shouldSkipPoisonFile(
+  row: Partial<IngestJobRow> | null | undefined,
+  nowMs: number = Date.now(),
+): boolean {
+  if (!row || row.status !== 'skipped_poison') return false
+  const retries = Math.max(0, Math.floor(Number(row.retry_count) || 0))
+  const nextRetryAt = Number(row.next_retry_at) || 0
+  if (retries > POISON_BACKOFF_MS.length || nextRetryAt <= 0) return true
+  return nextRetryAt > nowMs
+}
+
+export function getPoisonFileRecord(
+  db: any,
+  spaceId: number,
+  relPath: string,
+): IngestJobRow | null {
+  const sid = asId(spaceId)
+  const rel = asText(relPath)
+  if (sid === null || !rel) return null
+  try {
+    const row = db
+      .prepare(
+        `SELECT * FROM ingest_jobs
+          WHERE job_type = 'file_reindex' AND space_id = ? AND rel_path = ? AND status = 'skipped_poison'
+          ORDER BY id DESC LIMIT 1`,
+      )
+      .get(sid, rel) as IngestJobRow | undefined
+    return row ?? null
+  } catch {
+    return null
+  }
+}
+
+export function listPoisonFileRecords(
+  db: any,
+  spaceId: number,
+  limit = 1000,
+): { records: Map<string, IngestJobRow>; truncated: boolean } {
+  const records = new Map<string, IngestJobRow>()
+  const sid = asId(spaceId)
+  if (sid === null) return { records, truncated: false }
+  const cap = Math.max(1, Math.min(5000, Math.floor(limit)))
+  try {
+    const rows = db
+      .prepare(
+        `SELECT * FROM ingest_jobs
+          WHERE job_type = 'file_reindex' AND space_id = ? AND status = 'skipped_poison'
+          ORDER BY id DESC LIMIT ?`,
+      )
+      .all(sid, cap) as IngestJobRow[]
+    for (const row of rows) {
+      const rel = asText(row.rel_path)
+      if (rel && !records.has(rel)) records.set(rel, row)
+    }
+    return { records, truncated: rows.length >= cap }
+  } catch {
+    return { records, truncated: false }
+  }
+}
+
+function formatPoisonError(errorMsg: string, retryCount: number, permanent: boolean): string {
+  const base = sanitizeError(errorMsg || '文件解析失败')
+  const suffix = permanent
+    ? `（已失败 ${retryCount} 次，已停扫；替换文件或手动重解析后恢复）`
+    : `（第 ${retryCount} 次失败，已按退避暂跳过）`
+  const maxBase = Math.max(0, 500 - suffix.length)
+  return `${base.slice(0, maxBase)}${suffix}`
+}
+
+export function recordPoisonFileFailure(
+  db: any,
+  input: {
+    spaceId: number
+    relPath: string
+    errorMsg: string
+    nowMs?: number
+    createdBy?: string
+  },
+): IngestJobRow | null {
+  const sid = asId(input.spaceId)
+  const rel = asText(input.relPath)
+  if (sid === null || !rel) return null
+  const now = Number.isFinite(Number(input.nowMs)) ? Number(input.nowMs) : Date.now()
+  try {
+    const existing = getPoisonFileRecord(db, sid, rel)
+    const backoff = computePoisonBackoff(existing?.retry_count ?? 0, now)
+    const msg = formatPoisonError(input.errorMsg, backoff.retryCount, backoff.permanent)
+    if (existing) {
+      db.prepare(
+        `UPDATE ingest_jobs
+            SET status = 'skipped_poison', retry_count = ?, next_retry_at = ?, error_msg = ?, updated_at = ?
+          WHERE id = ?`,
+      ).run(backoff.retryCount, backoff.nextRetryAt, msg, now, Number(existing.id))
+      return getIngestJobRow(db, Number(existing.id))
+    }
+    const info = db
+      .prepare(
+        `INSERT INTO ingest_jobs (
+           job_type, space_id, rel_path, status, priority, est_ocr_pages,
+           crash_retries, retry_count, next_retry_at, error_msg, created_by, created_at, updated_at
+         ) VALUES ('file_reindex', ?, ?, 'skipped_poison', 10, 0, 0, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        sid,
+        rel,
+        backoff.retryCount,
+        backoff.nextRetryAt,
+        msg,
+        asText(input.createdBy) || 'system',
+        now,
+        now,
+      )
+    return getIngestJobRow(db, Number(info.lastInsertRowid))
+  } catch {
+    return null
+  }
+}
+
+export function clearPoisonFileRecord(
+  db: any,
+  spaceId: number,
+  relPath: string,
+  nowMs: number = Date.now(),
+): number {
+  const sid = asId(spaceId)
+  const rel = asText(relPath)
+  if (sid === null || !rel) return 0
+  try {
+    const info = db
+      .prepare(
+        `UPDATE ingest_jobs
+            SET status = 'done', next_retry_at = 0, error_msg = '', updated_at = ?
+          WHERE job_type = 'file_reindex' AND space_id = ? AND rel_path = ? AND status = 'skipped_poison'`,
+      )
+      .run(nowMs, sid, rel)
+    return Number(info?.changes ?? 0)
+  } catch {
+    return 0
+  }
+}
+
+export function markJobSkippedPoison(
+  db: any,
+  jobId: number,
+  errorMsg: string,
+  nowMs: number = Date.now(),
+): IngestJobRow | null {
+  const id = asId(jobId)
+  if (id === null) return null
+  const existing = getIngestJobRow(db, id)
+  if (!existing) return null
+  const backoff = computePoisonBackoff(existing.retry_count ?? 0, nowMs)
+  const msg = formatPoisonError(errorMsg, backoff.retryCount, backoff.permanent)
+  try {
+    db.prepare(
+      `UPDATE ingest_jobs
+          SET status = 'skipped_poison', retry_count = ?, next_retry_at = ?, error_msg = ?, updated_at = ?
+        WHERE id = ?`,
+    ).run(backoff.retryCount, backoff.nextRetryAt, msg, nowMs, id)
+    return getIngestJobRow(db, id)
+  } catch {
+    return null
+  }
+}
 
 function asText(value: unknown): string {
   if (typeof value === 'string') return value.trim()
@@ -538,6 +754,7 @@ export function getIngestJobStats(db: any): IngestJobStats {
     ocr_held: 0,
     failed: 0,
     cancelled: 0,
+    skipped_poison: 0,
     total: 0,
   }
   const rows = db
@@ -599,6 +816,26 @@ export function resetStuckRunningJobs(db: any): number {
   const now = Date.now()
   let total = 0
   try {
+    // 毒丸单文件任务熔断：file_reindex 连续异常中断写入 skipped_poison 并指数退避（5m → 30m → 6h → 停扫）
+    const poisonFiles = db
+      .prepare(
+        `SELECT id, error_msg FROM ingest_jobs
+          WHERE status = 'running' AND job_type = 'file_reindex' AND COALESCE(crash_retries, 0) >= 1
+          LIMIT 200`,
+      )
+      .all() as Array<{ id: number; error_msg?: string }>
+    for (const row of poisonFiles) {
+      if (
+        markJobSkippedPoison(
+          db,
+          Number(row.id),
+          row.error_msg || '单文件解析连续异常中断，已自动熔断跳过防止死循环',
+          now,
+        )
+      ) {
+        total += 1
+      }
+    }
     // 毒丸任务熔断：同一任务连续异常中断（如 OOM）超过 1 次则自动标记失败，终止无限重启循环
     const halted = db
       .prepare(
@@ -840,10 +1077,14 @@ async function processBlobImport(
 ): Promise<'done' | 'ocr_held' | 'stale' | 'aborted'> {
   const hash = asText(job.blob_hash)
   if (!hash) throw new Error('入库任务缺少文件哈希')
-  let buffer: Buffer
+  let blobPath: string
+  let fileSize = 0
+  let header: Buffer
   try {
-    const blobPath = resolveBlobPath(opts.dataDir, hash)
-    buffer = await readFile(blobPath)
+    blobPath = resolveBlobPath(opts.dataDir, hash)
+    const st = await stat(blobPath)
+    fileSize = st.size
+    header = await sniffFileHeader(blobPath, 5)
   } catch (err: any) {
     throw new Error(`读取上传文件失败：${String(err?.message ?? err)}`)
   }
@@ -851,9 +1092,10 @@ async function processBlobImport(
   const fileName = asText(job.original_name) || asText(job.rel_path) || `file-${hash.slice(0, 8)}`
   const relPath = asText(job.rel_path) || fileName
   const ext = extOfPath(fileName) || extOfPath(relPath)
-  const looksPdf = ext === 'pdf' || buffer.subarray(0, 5).toString('latin1') === '%PDF-'
+  const looksPdf = ext === 'pdf' || header.toString('latin1') === '%PDF-'
   const now = Date.now()
   const jobId = Number(job.id)
+  const pdfLimitBytes = maxPdfScanBytes()
 
   const applyCheckpoint = (docId: number | null, draftId: number | null): StaleCheckResult => {
     const status = isStale(db, jobId, targetKey, snapshot)
@@ -875,23 +1117,45 @@ async function processBlobImport(
     return status
   }
 
-  // 大 PDF 先 OCR 暂挂，避免后台长时间占满解析能力
-  if (looksPdf && !isCadMetadataExt(ext)) {
-    const decision = resolveOcrHold(db, job, buffer, opts)
-    if (decision.hold) {
+  // 大 PDF 先 OCR 暂挂，避免后台长时间占满解析能力（超过 20MB 不读入堆直接暂挂）
+  if (looksPdf && !isCadMetadataExt(ext) && !isOcrConfirmed(job)) {
+    if (fileSize > pdfLimitBytes) {
       const holdCheck = isStale(db, jobId, targetKey, snapshot)
       if (holdCheck !== 'ok') {
         if (holdCheck === 'aborted') getQueueState(db).dirtySet.delete(targetKey)
         else resolveStaleJob(db, jobId, targetKey)
         return holdCheck
       }
-      const msg = `PDF 共 ${decision.pageCount} 页（需 OCR ${decision.needOcr} 页），超过慢解析阈值，已暂挂等待人工确认`
+      const limitMb = Math.max(1, Math.round(pdfLimitBytes / (1024 * 1024)))
+      const msg = `PDF 文件大小（${(fileSize / (1024 * 1024)).toFixed(1)}MB）超过 ${limitMb}MB 自动解析上限，已暂挂等待人工确认`
       db.prepare(
         `UPDATE ingest_jobs
-            SET status = 'ocr_held', est_ocr_pages = ?, error_msg = ?, updated_at = ?
+            SET status = 'ocr_held', est_ocr_pages = 0, error_msg = ?, updated_at = ?
           WHERE id = ?`,
-      ).run(decision.estPages, msg, now, jobId)
+      ).run(msg, now, jobId)
       return 'ocr_held'
+    }
+    let pdfBuf: Buffer | null = null
+    try {
+      pdfBuf = await readFile(blobPath)
+      const decision = resolveOcrHold(db, job, pdfBuf, opts)
+      if (decision.hold) {
+        const holdCheck = isStale(db, jobId, targetKey, snapshot)
+        if (holdCheck !== 'ok') {
+          if (holdCheck === 'aborted') getQueueState(db).dirtySet.delete(targetKey)
+          else resolveStaleJob(db, jobId, targetKey)
+          return holdCheck
+        }
+        const msg = `PDF 共 ${decision.pageCount} 页（需 OCR ${decision.needOcr} 页），超过慢解析阈值，已暂挂等待人工确认`
+        db.prepare(
+          `UPDATE ingest_jobs
+              SET status = 'ocr_held', est_ocr_pages = ?, error_msg = ?, updated_at = ?
+            WHERE id = ?`,
+        ).run(decision.estPages, msg, now, jobId)
+        return 'ocr_held'
+      }
+    } finally {
+      pdfBuf = null
     }
   }
 
@@ -922,14 +1186,15 @@ async function processBlobImport(
       title,
       relPath,
       fileExt: ext,
-      size: buffer.length,
+      size: fileSize,
       mtimeDate,
     })
     contentHash = sha256Buffer(markdown)
     category = '工程图纸'
     chunks = chunkMarkdown({ title, contentMd: markdown, relPath, mtimeDate, category })
   } else {
-    // 向量交由 job-queue 在落库后统一增量补齐，解析阶段不批量重复调用 embed
+    // 向量交由 job-queue 在落库后统一增量补齐，解析阶段不批量重复调用 embed；
+    // 按路径调用 parseFileToMarkdown 流式计算哈希，避免整包 Buffer 长期驻留堆内
     const parseOpts: ParseOptions = {
       ...baseParserOptions,
       db,
@@ -940,7 +1205,7 @@ async function processBlobImport(
       allowCloudOcr,
       nowMs: now,
     }
-    const parsed = await parseBufferToMarkdown(buffer, parseOpts)
+    const parsed = await parseFileToMarkdown(blobPath, parseOpts)
     if (parsed.status === 'error') {
       throw new Error(parsed.errorMsg || '文件解析失败')
     }
@@ -1200,9 +1465,11 @@ export async function processNextIngestJob(
   try {
     job = db
       .prepare(
-        `SELECT * FROM ingest_jobs WHERE status = 'queued' ORDER BY priority DESC, id ASC LIMIT 1`,
+        `SELECT * FROM ingest_jobs
+          WHERE status = 'queued' AND COALESCE(next_retry_at, 0) <= ?
+          ORDER BY priority DESC, id ASC LIMIT 1`,
       )
-      .get() as IngestJobRow | undefined
+      .get(Date.now()) as IngestJobRow | undefined
   } catch {
     return null
   }
@@ -1251,13 +1518,18 @@ export async function processNextIngestJob(
   } catch (err: any) {
     const current = getIngestJobRow(db, jobId)
     if (current && current.status !== 'cancelled') {
+      const nowErr = Date.now()
       const message = sanitizeError(`入库处理失败：${String(err?.message ?? err)}`)
-      try {
-        db.prepare(
-          `UPDATE ingest_jobs SET status = 'failed', error_msg = ?, updated_at = ? WHERE id = ?`,
-        ).run(message, Date.now(), jobId)
-      } catch {
-        /* ignore */
+      if (runningJob.job_type === 'file_reindex') {
+        markJobSkippedPoison(db, jobId, message, nowErr)
+      } else {
+        try {
+          db.prepare(
+            `UPDATE ingest_jobs SET status = 'failed', error_msg = ?, updated_at = ? WHERE id = ?`,
+          ).run(message, nowErr, jobId)
+        } catch {
+          /* ignore */
+        }
       }
     }
     return getIngestJobRow(db, jobId)
@@ -1306,8 +1578,12 @@ export function startIngestJobLoop(
       if (!stopped) {
         try {
           const pending = db
-            .prepare(`SELECT 1 FROM ingest_jobs WHERE status = 'queued' LIMIT 1`)
-            .get()
+            .prepare(
+              `SELECT 1 FROM ingest_jobs
+                WHERE status = 'queued' AND COALESCE(next_retry_at, 0) <= ?
+                LIMIT 1`,
+            )
+            .get(Date.now())
           if (pending) {
             // 仍有排队任务：零等待续跑，但让出一轮事件循环
             setImmediate(() => {

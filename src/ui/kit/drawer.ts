@@ -9,8 +9,8 @@ var TV = window.TV = window.TV || {};
 var startedFlag = false;
 var openFlag = false;
 var timer = null;
-var JOB_LABEL = { queued:'排队中', running:'解析中', done:'已完成', ocr_held:'待确认识字', failed:'失败', cancelled:'已取消' };
-var JOB_BADGE = { queued:'blue', running:'blue', done:'green', ocr_held:'amber', failed:'red', cancelled:'' };
+var JOB_LABEL = { queued:'排队中', running:'解析中', done:'已完成', ocr_held:'待确认识字', failed:'失败', cancelled:'已取消', skipped_poison:'已熔断跳过' };
+var JOB_BADGE = { queued:'blue', running:'blue', done:'green', ocr_held:'amber', failed:'red', cancelled:'', skipped_poison:'amber' };
 
 function $(id){ return document.getElementById(id); }
 function esc(v){ return TV.esc(v); }
@@ -93,7 +93,7 @@ function jobsSectionHtml(jobRes){
   var stats = (jobRes && jobRes.stats) || {};
   var html = '<div class="tv-drawer-section"><h4>异步解析队列</h4>';
   html += '<div class="tv-row" style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:6px">';
-  var keys = ['queued','running','done','ocr_held','failed'];
+  var keys = ['queued','running','done','ocr_held','failed','skipped_poison'];
   for(var k=0;k<keys.length;k++){
     var key = keys[k];
     html += '<span class="tv-badge ' + (JOB_BADGE[key] || '') + '">' + JOB_LABEL[key] + ' ' + Number(stats[key] || 0) + '</span>';
@@ -113,7 +113,7 @@ function jobsSectionHtml(jobRes){
       html += '<button type="button" class="tv-btn tv-btn-primary" data-job-ocr="' + esc(j.id) + '">确认识字 (预计 ' + pages + ' 页)</button>';
     }else if(st === 'queued'){
       html += '<button type="button" class="tv-btn tv-btn-ghost" data-job-cancel="' + esc(j.id) + '">取消</button>';
-    }else if(st === 'failed' && j.error_msg){
+    }else if((st === 'failed' || st === 'skipped_poison') && j.error_msg){
       html += '<span class="tv-muted" style="width:100%">' + esc(j.error_msg) + '</span>';
     }
     html += '</div>';
