@@ -95,11 +95,11 @@ function kbSpaceModal(space){
     payload[F_ALLOW_OCR]=allow&&allow.checked?1:0;payload.enabled=enabled&&enabled.checked?1:0;
     payload.auto_promote_by_tag=promo&&promo.checked?1:0;payload.allow_image_ocr=imgOcr&&imgOcr.checked?1:0;
     if(!payload.code||!payload.name){TV.toast('请填写空间编码与名称','warn');return}
-    btn.disabled=true;
+    btn.disabled=true;btn.textContent='保存中…';
     var req=isEdit?TV.api('PUT','/api/spaces/'+space.id,payload):TV.api('POST','/api/spaces',payload);
     req.then(function(){TV.toast('空间已保存','ok');TV.closeModal();if(typeof TV.refreshSpaces==='function'){try{TV.refreshSpaces()}catch(e){}}
       kbLoadSpaces();
-    }).catch(function(e){btn.disabled=false;TV.toast(e.message||'保存失败','err')});
+    }).catch(function(e){btn.disabled=false;btn.textContent='保存空间';TV.toast(e.message||'保存失败','err')});
   };
 }
 async function kbScanSpace(spaceId,btn){

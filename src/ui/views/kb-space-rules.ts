@@ -149,13 +149,13 @@ function kbSpaceRulesModal(space){
       enabled: content.querySelector('#kbRuleEn').checked ? 1 : 0
     };
     if (!payload.path_pattern) { TV.toast('请填写路径前缀或 Glob', 'warn'); return; }
-    sb.disabled = true;
+    sb.disabled = true; sb.textContent = '保存中…';
     var req = editingId
       ? TV.api('PUT', '/api/spaces/' + sid + '/rules/' + editingId, payload)
       : TV.api('POST', '/api/spaces/' + sid + '/rules', payload);
     req.then(function(){
-      sb.disabled = false; resetForm(); TV.toast('规则已保存（下次同步生效）', 'ok'); loadRules(); kbLoadSpaces();
-    }).catch(function(e){ sb.disabled = false; TV.toast((e && e.message) || '保存失败', 'err'); });
+      sb.disabled = false; sb.textContent = '保存规则'; resetForm(); TV.toast('规则已保存（下次同步生效）', 'ok'); loadRules(); kbLoadSpaces();
+    }).catch(function(e){ sb.disabled = false; sb.textContent = '保存规则'; TV.toast((e && e.message) || '保存失败', 'err'); });
   };
   var tb = content.querySelector('#kbRuleTestBtn');
   if (tb) tb.onclick = function(){

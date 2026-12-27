@@ -211,9 +211,16 @@ export function deleteChunkVecById(db: Db, chunkId: number): void {
 }
 
 export function deleteChunkVecByDoc(db: Db, docId: number): void {
-  if (!isSqliteVecLoaded(db) || !vecTableExists(db)) return
+  deleteChunkVecByDocs(db, [docId])
+}
+
+export function deleteChunkVecByDocs(db: Db, docIds: number[]): void {
+  if (!docIds.length || !isSqliteVecLoaded(db) || !vecTableExists(db)) return
   try {
-    const ids = db.prepare(`SELECT id FROM kb_chunks WHERE doc_id = ?`).all(docId) as Array<{ id: number }>
+    const json = JSON.stringify(docIds)
+    const ids = db
+      .prepare(`SELECT id FROM kb_chunks WHERE doc_id IN (SELECT value FROM json_each(?))`)
+      .all(json) as Array<{ id: number }>
     if (ids.length === 0) return
     const del = db.prepare(`DELETE FROM kb_chunk_vec WHERE chunk_id = ?`)
     for (const r of ids) del.run(toBigIntId(Number(r.id)))

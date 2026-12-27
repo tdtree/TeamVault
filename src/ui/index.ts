@@ -15,6 +15,7 @@ import { searchModalJs } from './kit/search-modal.js'
 import { filePreviewExtJs } from './kit/file-preview-ext.js'
 import { filePreviewJs } from './kit/file-preview.js'
 import { fileLevelJs } from './kit/file-level.js'
+import { ragCleanupModalJs } from './kit/rag-cleanup-modal.js'
 import { fileExplorerJs } from './kit/file-explorer.js'
 import { homeViewJs } from './views/home.js'
 import { alertsViewJs } from './views/alerts.js'
@@ -102,6 +103,7 @@ const STATIC_APP_HTML = (() => {
     filePreviewExtJs,
     filePreviewJs,
     fileLevelJs,
+    ragCleanupModalJs,
     fileExplorerJs,
     searchModalJs,
     homeViewJs,

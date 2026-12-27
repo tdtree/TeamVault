@@ -48,11 +48,16 @@ import {
 import { loadRagIgnoreRules } from '../../ingest-fs/ignore.js'
 import {
   computeCleanupDaysLeft,
+  countOutOfScopeTargets,
+  getDbSpaceStats,
+  getRagCleanupProgress,
   listPendingOutOfScopeRag,
   markFileOutOfScope,
+  pruneOversizedParseCache,
   purgeExpiredOutOfScopeRag,
   readRagCleanupPolicy,
   restoreFileInScope,
+  startAsyncRagCleanup,
   updateRagCleanupPolicy,
 } from '../../ingest-fs/rag-retention.js'
 import type { ParseOptions } from '../../ingest-fs/parser.js'
@@ -113,7 +118,7 @@ function markSpaceFilesPendingReeval(db: ApiContext['db'], spaceId: number): voi
   try {
     db.prepare(
       `UPDATE indexed_files SET parse_status = 'pending'
-       WHERE space_id = ? AND index_level_override IS NULL`,
+       WHERE space_id = ? AND index_level_override IS NULL AND parse_status != 'pending'`,
     ).run(spaceId)
   } catch {
     /* ignore */
@@ -1541,17 +1546,115 @@ export function registerSpacesRoutes(router: Router, _appCtx: AppContext): void 
     ctx.ok({ policy })
   })
 
+  router.add('GET', '/api/progress', async (ctx) => {
+    const user = ctx.requireUser()
+    const isAdm = Number(user.is_admin) === 1
+    const spaceRows = isAdm
+      ? (ctx.db.prepare(`SELECT id, code, name, ingest_mode, index_mode, last_scan_at, enabled FROM mount_spaces ORDER BY id ASC`).all() as Array<any>)
+      : (() => {
+          const ids = getSpaceScope(ctx.db, user)
+          if (ids.length === 0) return []
+          return ctx.db
+            .prepare(
+              `SELECT id, code, name, ingest_mode, index_mode, last_scan_at, enabled FROM mount_spaces
+               WHERE id IN (${ids.map(() => '?').join(',')}) ORDER BY id ASC`,
+            )
+            .all(...ids) as Array<any>
+        })()
+    const spaceIds = spaceRows.map((s) => Number(s.id))
+    const spaceNameById = new Map<number, string>()
+    for (const s of spaceRows) spaceNameById.set(Number(s.id), String(s.name || s.code || `空间 #${s.id}`))
+
+    const full = ctx.query.get('full') === '1'
+    const progress = getScanProgress()
+    const cleanup = getRagCleanupProgress()
+    if (!full) {
+      ctx.ok({ progress, cleanup, spaces: spaceRows })
+      return
+    }
+
+    const rawJobs = listIngestJobs(ctx.db, { limit: 30 })
+    const allowedSet = new Set(spaceIds)
+    const jobs = isAdm
+      ? rawJobs
+      : rawJobs.filter((j) => j.space_id === null || allowedSet.has(Number(j.space_id)))
+    const stats = getIngestJobStats(ctx.db)
+    let issues: Array<{ id: number; space_id: number; space_name: string; rel_path: string; status: string }> = []
+    if (spaceIds.length > 0) {
+      const ph = spaceIds.map(() => '?').join(',')
+      const rows = ctx.db
+        .prepare(
+          `SELECT id, space_id, rel_path, status FROM indexed_files
+           WHERE space_id IN (${ph}) AND status IN ('ocr_capped', 'encrypted_skipped')
+           ORDER BY updated_at DESC, id DESC
+           LIMIT 40`,
+        )
+        .all(...spaceIds) as Array<{ id: number; space_id: number; rel_path: string; status: string }>
+      issues = rows.map((r) => ({
+        id: Number(r.id),
+        space_id: Number(r.space_id),
+        space_name: spaceNameById.get(Number(r.space_id)) ?? `空间 #${r.space_id}`,
+        rel_path: String(r.rel_path ?? ''),
+        status: String(r.status ?? ''),
+      }))
+    }
+    let ocrBudget: { ocr_pages_today: number; daily_ocr_page_budget: number } | null = null
+    if (isAdm) {
+      const sRow = ctx.db
+        .prepare(`SELECT ocr_pages_today, daily_ocr_page_budget FROM app_settings WHERE id = 1`)
+        .get() as { ocr_pages_today?: number; daily_ocr_page_budget?: number } | undefined
+      ocrBudget = {
+        ocr_pages_today: Number(sRow?.ocr_pages_today ?? 0),
+        daily_ocr_page_budget: Number(sRow?.daily_ocr_page_budget ?? 0),
+      }
+    }
+    ctx.ok({ progress, cleanup, spaces: spaceRows, jobs, stats, issues, ocrBudget })
+  })
+
   router.add('POST', '/api/kb/rag-cleanup/run', async (ctx) => {
     const user = requireKbManager(ctx)
-    const body = await ctx.readJson<{ spaceId?: number; includeNotExpired?: boolean }>().catch(
-      () => ({} as { spaceId?: number; includeNotExpired?: boolean }),
+    const body = await ctx.readJson<{ spaceId?: number; includeNotExpired?: boolean; async?: boolean }>().catch(
+      () => ({} as { spaceId?: number; includeNotExpired?: boolean; async?: boolean }),
     )
     const rawSid = Number(body?.spaceId ?? 0)
     const spaceId = Number.isInteger(rawSid) && rawSid > 0 ? rawSid : undefined
     if (spaceId && !canAccessSpace(ctx.db, user, spaceId)) throw ctx.fail(403, PERMISSION_DENIED_ERROR)
+    const includeNotExpired = body?.includeNotExpired === true
+    const targetCount = countOutOfScopeTargets(ctx.db, { spaceId, includeNotExpired, nowMs: ctx.nowMs() })
+    const useAsync = body?.async === true || targetCount > 20
+    if (useAsync) {
+      const launched = startAsyncRagCleanup(ctx.db, {
+        spaceId,
+        includeNotExpired,
+        nowMs: ctx.nowMs(),
+        onFinish: (done) => {
+          writeAuditLog(
+            ctx.db,
+            {
+              username: user.username,
+              action: 'rag_cleanup_run',
+              target_type: 'kb_documents',
+              target_id: spaceId ?? 0,
+              summary: `后台执行超期 RAG 清理：文件 ${done.purgedFiles} 个，清除旧索引 ${done.purgedDocs} 份`,
+              snapshot: { ...done, includeNotExpired },
+            },
+            Date.now(),
+          )
+        },
+      })
+      ctx.ok({
+        async: true,
+        started: launched.started,
+        targetCount,
+        purgedFiles: launched.progress.purgedFiles,
+        purgedDocs: launched.progress.purgedDocs,
+        cleanup: launched.progress,
+      })
+      return
+    }
     const res = purgeExpiredOutOfScopeRag(ctx.db, {
       spaceId,
-      includeNotExpired: body?.includeNotExpired === true,
+      includeNotExpired,
       nowMs: ctx.nowMs(),
     })
     writeAuditLog(
@@ -1562,11 +1665,30 @@ export function registerSpacesRoutes(router: Router, _appCtx: AppContext): void 
         target_type: 'kb_documents',
         target_id: spaceId ?? 0,
         summary: `执行超期 RAG 清理：文件 ${res.purgedFiles} 个，清除旧索引 ${res.purgedDocs} 份`,
-        snapshot: { ...res, includeNotExpired: body?.includeNotExpired === true },
+        snapshot: { ...res, includeNotExpired },
       },
       ctx.nowMs(),
     )
-    ctx.ok(res)
+    ctx.ok({ ...res, async: false, cleanup: getRagCleanupProgress() })
+  })
+
+  router.add('POST', '/api/kb/rag-cleanup/prune-cache', async (ctx) => {
+    const user = requireAdmin(ctx)
+    const cleared = pruneOversizedParseCache(ctx.db)
+    const dbStats = getDbSpaceStats(ctx.db)
+    writeAuditLog(
+      ctx.db,
+      {
+        username: user.username,
+        action: 'parse_cache_prune',
+        target_type: 'parse_cache',
+        target_id: 0,
+        summary: `清理存量超大解析缓存 JSON：${cleared} 条`,
+        snapshot: { cleared, dbStats },
+      },
+      ctx.nowMs(),
+    )
+    ctx.ok({ cleared, dbStats })
   })
 
   // ==================== 扫描触发 / 文件列表 / 单文件重索引 ====================

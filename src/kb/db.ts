@@ -5,6 +5,7 @@ import type { ChunkDraft } from './chunker.js'
 import { segmentText, tokenizeZh } from './tokenizer.js'
 import {
   deleteChunkVecByDoc,
+  deleteChunkVecByDocs,
   deleteChunkVecById,
   updateChunkVecMetaByDoc,
   upsertChunkVec,
@@ -387,14 +388,41 @@ export function updateDocumentMetaOnly(
 export function deleteDocument(db: Db, docId: number): void {
   const tx = db.transaction(() => {
     deleteChunkVecByDoc(db, docId)
-    db.prepare(
+    cachedStatement(
+      db,
       `DELETE FROM kb_chunks_fts WHERE rowid IN (SELECT id FROM kb_chunks WHERE doc_id = ?)`,
     ).run(docId)
-    db.prepare(`DELETE FROM kb_chunks WHERE doc_id = ?`).run(docId)
-    db.prepare(`DELETE FROM kb_documents WHERE id = ?`).run(docId)
+    cachedStatement(db, `DELETE FROM kb_chunks WHERE doc_id = ?`).run(docId)
+    cachedStatement(db, `DELETE FROM kb_documents WHERE id = ?`).run(docId)
   })
   tx()
   bumpKbVectorEpoch(db)
+}
+
+// 批量删除文档及其切片/FTS/向量：单事务执行，避免上万次逐文档提交阻塞事件循环与 HDD WAL
+export function deleteDocumentsBatch(db: Db, docIds: number[]): number {
+  const unique = Array.from(new Set(docIds.map((n) => Number(n)).filter((n) => Number.isInteger(n) && n > 0)))
+  if (unique.length === 0) return 0
+  const json = idListJson(unique)
+  const tx = db.transaction(() => {
+    deleteChunkVecByDocs(db, unique)
+    cachedStatement(
+      db,
+      `DELETE FROM kb_chunks_fts WHERE rowid IN (SELECT id FROM kb_chunks WHERE doc_id IN (SELECT value FROM json_each(?)))`,
+    ).run(json)
+    cachedStatement(
+      db,
+      `DELETE FROM kb_chunks WHERE doc_id IN (SELECT value FROM json_each(?))`,
+    ).run(json)
+    const info = cachedStatement(
+      db,
+      `DELETE FROM kb_documents WHERE id IN (SELECT value FROM json_each(?))`,
+    ).run(json)
+    return Number(info.changes ?? 0)
+  })
+  const deleted = tx()
+  bumpKbVectorEpoch(db)
+  return deleted
 }
 
 export interface ListDocumentsOptions {

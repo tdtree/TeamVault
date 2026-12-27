@@ -125,74 +125,6 @@ function openFolderLevelModal(opts){
     }).catch(function(e){ btn.disabled = false; TV.toast((e && e.message) || '设置失败', 'err'); });
   };
 }
-function ragCleanupModal(){
-  var html = '<div style="display:grid;gap:10px">'
-    + '<div id="tvRagClPolicy" class="tv-card" style="padding:10px;background:var(--surface-2)">正在加载宽限期策略…</div>'
-    + '<div class="tv-row" style="gap:8px;flex-wrap:wrap">'
-    + '<span id="tvRagClStats" class="tv-muted"></span><span style="flex:1"></span>'
-    + '<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" id="tvRagClRunExp">立即清理已到期项</button>'
-    + '<button type="button" class="tv-btn tv-btn-danger tv-btn-sm" id="tvRagClRunAll">全部立即清理</button></div>'
-    + '<div style="overflow-x:auto"><table class="tv-table"><thead><tr>'
-    + '<th>空间</th><th>文件</th><th>原级别</th><th>剩余天数</th><th>文档数</th>'
-    + '</tr></thead><tbody id="tvRagClBody"><tr><td colspan="5" class="tv-muted">正在加载…</td></tr></tbody></table></div>'
-    + '<div class="tv-muted">清理只删除旧的 RAG 切片、全文索引与向量，绝不删除文件索引（Ctrl+K 仍可秒搜文件名）或 NAS 原文件。</div></div>';
-  var content = TV.modal('超期 RAG 自动清理', html);
-  if (!content) return;
-  var modal = content.closest ? content.closest('.tv-modal') : null;
-  if (modal) { modal.style.maxWidth = '820px'; modal.style.width = '94vw'; }
-  async function load(){
-    try{
-      var res = await TV.api('GET', '/api/kb/rag-cleanup');
-      var p = (res && res.policy) || { l2Days: 14, l3Days: 30 };
-      var isAdm = TV.state && TV.state.me && (TV.state.me.is_admin || (TV.state.me.permissions && TV.state.me.permissions.is_admin));
-      var polEl = content.querySelector('#tvRagClPolicy');
-      if (polEl) {
-        polEl.innerHTML = isAdm
-          ? '<div class="tv-row" style="gap:10px;flex-wrap:wrap;align-items:center">'
-            + '<b>自动清理宽限期</b>'
-            + '<label class="tv-row" style="gap:4px"><span class="tv-muted">L2 全文</span><input class="tv-input" id="tvClL2" type="number" min="1" max="365" value="' + Number(p.l2Days) + '" style="width:68px"><span class="tv-muted">天</span></label>'
-            + '<label class="tv-row" style="gap:4px"><span class="tv-muted">L3 核心RAG</span><input class="tv-input" id="tvClL3" type="number" min="1" max="365" value="' + Number(p.l3Days) + '" style="width:68px"><span class="tv-muted">天</span></label>'
-            + '<button type="button" class="tv-btn tv-btn-primary tv-btn-sm" id="tvClSavePol">保存策略</button></div>'
-          : '<b>自动清理宽限期</b>：<span class="tv-muted">L2 全文 ' + Number(p.l2Days) + ' 天 · L3 核心RAG ' + Number(p.l3Days) + ' 天</span>';
-        var sv = content.querySelector('#tvClSavePol');
-        if (sv) sv.onclick = function(){
-          TV.api('PUT', '/api/kb/rag-cleanup/policy', {
-            l2Days: Number(content.querySelector('#tvClL2').value) || 14,
-            l3Days: Number(content.querySelector('#tvClL3').value) || 30
-          }).then(function(){ TV.toast('宽限期策略已保存', 'ok'); load(); }).catch(function(e){ TV.toast((e && e.message) || '保存失败', 'err'); });
-        };
-      }
-      var stEl = content.querySelector('#tvRagClStats');
-      if (stEl) stEl.textContent = '待清理 ' + Number(res.total || 0) + ' 个文件（其中已到期 ' + Number(res.expiredCount || 0) + ' 个）';
-      var body = content.querySelector('#tvRagClBody');
-      var items = (res && Array.isArray(res.items)) ? res.items : [];
-      if (!body) return;
-      if (!items.length) {
-        body.innerHTML = '<tr><td colspan="5" class="tv-muted">当前没有已移出范围、等待清理的历史 RAG 索引。</td></tr>';
-        return;
-      }
-      body.innerHTML = items.map(function(it){
-        return '<tr><td>' + esc(it.space_name || ('#' + it.space_id)) + '</td>'
-          + '<td>' + esc(it.rel_path || '') + '</td>'
-          + '<td>' + levelBadge(it.prev_level, '', false) + '</td>'
-          + '<td>' + (it.expired ? '<span class="tv-badge red">已到期</span>' : (Number(it.days_left || 0) + ' 天')) + '</td>'
-          + '<td>' + Number(it.doc_count || 0) + '</td></tr>';
-      }).join('');
-    }catch(e){
-      var bodyErr = content.querySelector('#tvRagClBody');
-      if (bodyErr) bodyErr.innerHTML = '<tr><td colspan="5" class="tv-error">' + esc((e && e.message) || '加载失败') + '</td></tr>';
-    }
-  }
-  function runClean(all){
-    TV.api('POST', '/api/kb/rag-cleanup/run', { includeNotExpired: Boolean(all) }).then(function(r){
-      TV.toast('已清理 ' + Number((r && r.purgedFiles) || 0) + ' 个文件的旧索引（' + Number((r && r.purgedDocs) || 0) + ' 份）', 'ok');
-      load();
-    }).catch(function(e){ TV.toast((e && e.message) || '清理失败', 'err'); });
-  }
-  var bExp = content.querySelector('#tvRagClRunExp'); if (bExp) bExp.onclick = function(){ runClean(false); };
-  var bAll = content.querySelector('#tvRagClRunAll'); if (bAll) bAll.onclick = function(){ runClean(true); };
-  load();
-}
 function openLevelModal(opts){
   opts = opts || {};
   var sid = Number(opts.spaceId || 0);
@@ -270,7 +202,6 @@ TV.indexLevelBadge = levelBadge;
 TV.ragSwitchHtml = ragSwitchHtml;
 TV.openFileLevelModal = openLevelModal;
 TV.openFolderLevelModal = openFolderLevelModal;
-TV.ragCleanupModal = ragCleanupModal;
 TV.handleExplorerLevelAction = handleExplorerLevelAction;
 })();
 `

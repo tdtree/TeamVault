@@ -6,10 +6,13 @@ import { loadOrCreateSecretKey } from '../src/auth/crypto.js'
 import { hashPassword } from '../src/auth/password.js'
 import {
   DAY_MS,
+  getRagCleanupProgress,
   listPendingOutOfScopeRag,
   markFileOutOfScope,
+  pruneOversizedParseCache,
   purgeExpiredOutOfScopeRag,
   restoreFileInScope,
+  startAsyncRagCleanup,
   updateRagCleanupPolicy,
 } from '../src/ingest-fs/rag-retention.js'
 import { chunkMarkdown } from '../src/kb/chunker.js'
@@ -280,11 +283,72 @@ describe('Phase 4: RAG 范围开关与宽限期自动清理', () => {
       expect(run.data.purgedDocs).toBe(1)
       expect(db.prepare(`SELECT id FROM indexed_files WHERE id = ?`).get(seeded.fileId)).toBeTruthy()
       expect(db.prepare(`SELECT id FROM kb_documents WHERE id = ?`).get(seeded.docId)).toBeUndefined()
+
+      // 统一进度接口 GET /api/progress（单请求替代 30+ 串行调用）
+      const pg = await (await fetch(`${url}/api/progress?full=1`, { headers })).json()
+      expect(pg.ok).toBe(true)
+      expect(Array.isArray(pg.data.spaces)).toBe(true)
+      expect(Array.isArray(pg.data.issues)).toBe(true)
+      expect(pg.data.cleanup.running).toBe(false)
+      expect(pg.data.ocrBudget).toBeTruthy()
     } finally {
       await new Promise<void>((resolve) => {
         server.close(() => resolve())
         server.closeIdleConnections?.()
       })
+      db.close()
+    }
+  })
+
+  it('异步分批清理不阻塞事件循环，且支持清理超大存量 parse_cache JSON', async () => {
+    const db = openDatabase(':memory:')
+    try {
+      const now = 1_800_000_000_000
+      const spInfo = db
+        .prepare(
+          `INSERT INTO mount_spaces (code, name, host_mount_path, lan_path_prefix, ingest_mode, index_mode, enabled, created_at)
+           VALUES ('sp-async', '异步清理空间', '', '', 'kb_only', 'meta_only', 1, ?)`,
+        )
+        .run(now)
+      const spaceId = Number(spInfo.lastInsertRowid)
+      for (let i = 0; i < 25; i++) {
+        const f = seedFileWithDoc(db, {
+          spaceId,
+          relPath: `旧目录/doc-${i}.md`,
+          text: `# 文档 ${i}\n\n内容 ${i}`,
+          level: 'text_only',
+          nowMs: now,
+        })
+        markFileOutOfScope(db, {
+          indexedFileId: f.fileId,
+          spaceId,
+          relPath: `旧目录/doc-${i}.md`,
+          prevLevel: 'text_only',
+          nowMs: now,
+        })
+      }
+      const bloated = '[' + '"x",'.repeat(600_000) + '"y"]'
+      db.prepare(
+        `INSERT INTO parse_cache (content_hash, parsed_md, ocr_pages, chunks_json, embed_model, updated_at)
+         VALUES ('big-hash', '# big', 0, ?, '', ?)`,
+      ).run(bloated, now)
+      expect(pruneOversizedParseCache(db)).toBe(1)
+      const row = db.prepare(`SELECT chunks_json FROM parse_cache WHERE content_hash = 'big-hash'`).get() as { chunks_json: string }
+      expect(row.chunks_json).toBe('[]')
+
+      const done = await new Promise<ReturnType<typeof getRagCleanupProgress>>((resolve) => {
+        const started = startAsyncRagCleanup(db, {
+          spaceId,
+          includeNotExpired: true,
+          nowMs: now,
+          onFinish: (p) => resolve(p),
+        })
+        expect(started.started).toBe(true)
+      })
+      expect(done.purgedFiles).toBe(25)
+      expect(done.purgedDocs).toBe(25)
+      expect(getRagCleanupProgress().running).toBe(false)
+    } finally {
       db.close()
     }
   })

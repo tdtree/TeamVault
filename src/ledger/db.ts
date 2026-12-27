@@ -1208,6 +1208,7 @@ export function initSchema(db: Db, now: number = Date.now()): void {
      CREATE INDEX IF NOT EXISTS idx_kb_docs_space_dept_src ON kb_documents(space_id, department_id, enabled, doc_source);
      CREATE INDEX IF NOT EXISTS idx_indexed_files_hash ON indexed_files(content_hash);
      CREATE INDEX IF NOT EXISTS idx_indexed_files_level ON indexed_files(space_id, effective_index_level, parse_status);
+     CREATE INDEX IF NOT EXISTS idx_indexed_files_space_status_upd ON indexed_files(space_id, status, updated_at DESC);
      CREATE INDEX IF NOT EXISTS idx_indexed_files_oos ON indexed_files(out_of_scope_since) WHERE out_of_scope_since > 0;
      CREATE INDEX IF NOT EXISTS idx_space_index_rules_space ON space_index_rules(space_id, enabled, priority);
      CREATE INDEX IF NOT EXISTS idx_company_certs_rel_review ON company_certs(is_latest, entity_relation, needs_review);

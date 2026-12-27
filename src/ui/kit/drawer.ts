@@ -34,37 +34,32 @@ function setCapsule(text, scanning){
   el.textContent = text;
   if(scanning) el.classList.add('scanning'); else el.classList.remove('scanning');
 }
-async function fetchSpaces(){
-  try{
-    var list = await TV.api('GET','/api/spaces');
-    TV.state.spaces = Array.isArray(list) ? list : [];
-    return TV.state.spaces;
-  }catch(e){ return (TV.state && TV.state.spaces) || []; }
+async function fetchProgressSnapshot(full){
+  return TV.api('GET', full ? '/api/progress?full=1' : '/api/progress');
 }
-async function fetchProgress(spaces){
-  if(!spaces || !spaces.length) return null;
-  try{
-    var res = await TV.api('GET','/api/spaces/' + spaces[0].id + '/files?limit=1');
-    return (res && (res.progress || res.scanProgress)) || null;
-  }catch(e){ return null; }
-}
-async function fetchJobs(){
-  try{
-    var res = await TV.api('GET','/api/ingest/jobs?limit=30');
-    return res || { jobs:[], stats:{} };
-  }catch(e){ return { jobs:[], stats:{} }; }
-}
-async function refresh(){
-  if(!(TV.state && TV.state.me)) return;
-  var spaces = await fetchSpaces();
-  if(!spaces.length){ setCapsule('索引正常', false); return; }
-  var prog = await fetchProgress(spaces);
+function applyCapsule(prog, cleanup){
   if(prog && prog.scanning){
     setCapsule('资料同步中 ' + Number(prog.processed || 0) + '/' + Number(prog.total || 0), true);
+  }else if(cleanup && cleanup.running){
+    setCapsule('清理旧索引 ' + Number(cleanup.purgedFiles || 0) + '/' + Number(cleanup.totalFiles || 0), true);
   }else{
     setCapsule('索引正常', false);
   }
-  if(openFlag) renderDrawer(spaces, prog, await fetchJobs());
+}
+async function refresh(){
+  if(!(TV.state && TV.state.me)) return;
+  try{
+    var snap = await fetchProgressSnapshot(openFlag);
+    var spaces = (snap && Array.isArray(snap.spaces)) ? snap.spaces : [];
+    TV.state.spaces = spaces;
+    applyCapsule(snap && snap.progress, snap && snap.cleanup);
+    if(openFlag) renderDrawer(snap);
+  }catch(e){
+    if(openFlag){
+      var body = $('tv-progress-body');
+      if(body) body.innerHTML = '<p class="tv-error">进度加载失败：' + esc((e && e.message) || '请稍后点击刷新') + '</p>';
+    }
+  }
 }
 
 function budgetHtml(settings){
@@ -135,40 +130,44 @@ function issueRow(spaceId, kind, f){
   }
   return html + '</div>';
 }
-async function filesByStatus(spaceId, status){
-  try{
-    var res = await TV.api('GET','/api/spaces/' + spaceId + '/files?status=' + encodeURIComponent(status) + '&limit=8');
-    return (res && (res.files || res.items)) || [];
-  }catch(e){ return []; }
-}
-async function renderDrawer(spaces, prog, jobRes){
+function renderDrawer(snap){
   var body = $('tv-progress-body');
   if(!body) return;
+  var spaces = (snap && Array.isArray(snap.spaces)) ? snap.spaces : [];
+  var prog = (snap && snap.progress) || null;
+  var cleanup = (snap && snap.cleanup) || null;
+  var jobRes = { jobs:(snap && snap.jobs) || [], stats:(snap && snap.stats) || {} };
+  var issues = (snap && Array.isArray(snap.issues)) ? snap.issues : [];
   var html = '';
-  if(isAdmin()){
-    try{ var settings = await TV.api('GET','/api/settings'); html += budgetHtml(settings || {}); }catch(e){}
+  if(cleanup && cleanup.running){
+    var ctot = Math.max(0, Number(cleanup.totalFiles || 0));
+    var cdone = Math.max(0, Number(cleanup.purgedFiles || 0));
+    var cpct = ctot > 0 ? Math.min(100, Math.round(cdone * 100 / ctot)) : 0;
+    html += '<div class="tv-drawer-section"><h4>后台旧索引清理进度</h4>'
+      + '<div class="tv-mini-bar"><span style="width:' + cpct + '%"></span></div>'
+      + '<div class="tv-muted" style="margin-top:4px">' + cdone + ' / ' + ctot + ' 个文件 · 已清 ' + Number(cleanup.purgedDocs || 0) + ' 份</div></div>';
+  }
+  if(isAdmin() && snap && snap.ocrBudget){
+    html += budgetHtml(snap.ocrBudget);
   }
   html += '<div class="tv-drawer-section"><h4>资料空间同步进度</h4>';
   if(!spaces.length) html += '<p class="tv-muted">还没有可访问的资料空间，请管理员先在「资料与知识库」里新增。</p>';
   for(var i=0;i<spaces.length;i++) html += spaceHtml(spaces[i], prog);
   html += '</div>';
-  html += jobsSectionHtml(jobRes || {});
+  html += jobsSectionHtml(jobRes);
 
   html += '<div class="tv-drawer-section"><h4>需要人工处理的文件</h4>';
-  var issueCount = 0;
-  var cappedStatus = 'ocr' + '_capped';
-  var encStatus = 'encrypted' + '_skipped';
-  for(var k=0;k<spaces.length;k++){
-    var sp = spaces[k];
-    var capped = await filesByStatus(sp.id, cappedStatus);
-    var enc = await filesByStatus(sp.id, encStatus);
-    if(!capped.length && !enc.length) continue;
-    issueCount += capped.length + enc.length;
-    html += '<div class="tv-muted" style="margin:6px 0 2px">' + esc(sp.name || sp.code || ('空间 #' + sp.id)) + '</div>';
-    for(var a=0;a<capped.length;a++) html += issueRow(sp.id, 'capped', capped[a]);
-    for(var b=0;b<enc.length;b++) html += issueRow(sp.id, 'enc', enc[b]);
+  if(!issues.length){
+    html += '<p class="tv-muted">暂时没有加密跳过或超页待识字的文件。</p>';
+  }else{
+    var lastSp = '';
+    for(var k=0;k<issues.length;k++){
+      var it = issues[k] || {};
+      var spLabel = String(it.space_name || ('空间 #' + it.space_id));
+      if(spLabel !== lastSp){ html += '<div class="tv-muted" style="margin:6px 0 2px">' + esc(spLabel) + '</div>'; lastSp = spLabel; }
+      html += issueRow(it.space_id, it.status === ('ocr' + '_capped') ? 'capped' : 'enc', it);
+    }
   }
-  if(!issueCount) html += '<p class="tv-muted">暂时没有加密跳过或超页待识字的文件。</p>';
   html += '</div>';
   body.innerHTML = html;
 
@@ -220,10 +219,14 @@ function cancelJob(btn){
 async function loadDrawer(){
   var body = $('tv-progress-body');
   if(body) body.innerHTML = '<p class="tv-muted">正在加载同步进度…</p>';
-  var spaces = await fetchSpaces();
-  var prog = await fetchProgress(spaces);
-  var jobRes = await fetchJobs();
-  await renderDrawer(spaces, prog, jobRes);
+  try{
+    var snap = await fetchProgressSnapshot(true);
+    if(snap && Array.isArray(snap.spaces)) TV.state.spaces = snap.spaces;
+    applyCapsule(snap && snap.progress, snap && snap.cleanup);
+    renderDrawer(snap);
+  }catch(e){
+    if(body) body.innerHTML = '<p class="tv-error">加载失败：' + esc((e && e.message) || '请点击右上角刷新重试') + '</p>';
+  }
 }
 function openDrawer(){
   openFlag = true;

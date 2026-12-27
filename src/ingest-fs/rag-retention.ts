@@ -1,11 +1,77 @@
 // 移出 RAG 范围后的软停用与宽限期自动清理（L2 默认 14 天，L3 默认 30 天；仅删切片/向量，保留 L1 文件索引）
 import type Database from 'better-sqlite3'
-import { bumpKbVectorEpoch, deleteDocument } from '../kb/db.js'
+import { bumpKbVectorEpoch, deleteDocumentsBatch } from '../kb/db.js'
+import { cachedStatement, idListJson } from '../perf/sqlite-stmt.js'
 
 export const DAY_MS = 86_400_000
 export const DEFAULT_L2_CLEANUP_DAYS = 14
 export const DEFAULT_L3_CLEANUP_DAYS = 30
 const DEFAULT_LOOP_INTERVAL_MS = 6 * 60 * 60 * 1000
+const ASYNC_BATCH_SIZE = 20
+const ASYNC_YIELD_MS = 15
+const OVERSIZED_CACHE_BYTES = 2 * 1024 * 1024
+
+export interface DbSpaceStats {
+  pageCount: number
+  pageSize: number
+  freelistPages: number
+  dbBytes: number
+  reclaimableBytes: number
+}
+
+export interface RagCleanupProgress {
+  running: boolean
+  mode: 'expired' | 'all' | ''
+  totalFiles: number
+  purgedFiles: number
+  purgedDocs: number
+  startedAt: number
+  finishedAt: number
+  lastError: string
+}
+
+const cleanupProgress: RagCleanupProgress = {
+  running: false,
+  mode: '',
+  totalFiles: 0,
+  purgedFiles: 0,
+  purgedDocs: 0,
+  startedAt: 0,
+  finishedAt: 0,
+  lastError: '',
+}
+
+export function getRagCleanupProgress(): RagCleanupProgress {
+  return { ...cleanupProgress }
+}
+
+export function getDbSpaceStats(db: Database.Database): DbSpaceStats {
+  try {
+    const pageCount = Number((db.pragma('page_count', { simple: true }) as number) ?? 0)
+    const pageSize = Number((db.pragma('page_size', { simple: true }) as number) ?? 4096)
+    const freelistPages = Number((db.pragma('freelist_count', { simple: true }) as number) ?? 0)
+    return {
+      pageCount,
+      pageSize,
+      freelistPages,
+      dbBytes: pageCount * pageSize,
+      reclaimableBytes: freelistPages * pageSize,
+    }
+  } catch {
+    return { pageCount: 0, pageSize: 4096, freelistPages: 0, dbBytes: 0, reclaimableBytes: 0 }
+  }
+}
+
+// 清理存量超过 2MB 的 parse_cache.chunks_json（parser 已拒绝反序列化 >2MB 缓存 JSON）
+export function pruneOversizedParseCache(db: Database.Database): number {
+  const info = db
+    .prepare(
+      `UPDATE parse_cache SET chunks_json = '[]'
+       WHERE LENGTH(chunks_json) > ?`,
+    )
+    .run(OVERSIZED_CACHE_BYTES)
+  return Number(info.changes ?? 0)
+}
 
 export interface RagCleanupPolicy {
   l2Days: number
@@ -30,6 +96,8 @@ export interface PendingOutOfScopeResult {
   total: number
   expiredCount: number
   items: PendingOutOfScopeItem[]
+  cleanup?: RagCleanupProgress
+  dbStats?: DbSpaceStats
 }
 
 function clampDays(raw: unknown, fallback: number): number {
@@ -160,7 +228,9 @@ export function markFileOutOfScope(
   }
   const prevLevel = inferPrevRagLevel(db, fid, docIds, input.prevLevel)
   const placeholders = docIds.map(() => '?').join(', ')
-  db.prepare(`UPDATE kb_documents SET enabled = 0 WHERE id IN (${placeholders}) AND enabled != 0`).run(...docIds)
+  const updRes = db
+    .prepare(`UPDATE kb_documents SET enabled = 0 WHERE id IN (${placeholders}) AND enabled != 0`)
+    .run(...docIds)
   if (fid) {
     db.prepare(
       `UPDATE indexed_files
@@ -176,7 +246,7 @@ export function markFileOutOfScope(
        WHERE space_id = ? AND rel_path = ?`,
     ).run(nowMs, prevLevel, input.spaceId, input.relPath)
   }
-  bumpKbVectorEpoch(db)
+  if (Number(updRes.changes ?? 0) > 0) bumpKbVectorEpoch(db)
   return true
 }
 
@@ -284,18 +354,22 @@ export function listPendingOutOfScopeRag(
       doc_count: Number(r.doc_count ?? 0),
     }
   })
-  return { policy, total, expiredCount, items }
+  return {
+    policy,
+    total,
+    expiredCount,
+    items,
+    cleanup: getRagCleanupProgress(),
+    dbStats: getDbSpaceStats(db),
+  }
 }
 
-// 物理清除已过宽限期的 RAG 产物（kb_documents/chunks/fts/vec），绝不删除 indexed_files（L1 元数据）
-export function purgeExpiredOutOfScopeRag(
+export function countOutOfScopeTargets(
   db: Database.Database,
   opts: { spaceId?: number; nowMs?: number; includeNotExpired?: boolean } = {},
-): { purgedFiles: number; purgedDocs: number; policy: RagCleanupPolicy } {
+): number {
   const nowMs = opts.nowMs ?? Date.now()
   const policy = readRagCleanupPolicy(db)
-  const l2Cutoff = nowMs - policy.l2Days * DAY_MS
-  const l3Cutoff = nowMs - policy.l3Days * DAY_MS
   const where = ['out_of_scope_since > 0']
   const params: Array<number | string> = []
   if (opts.spaceId && Number.isInteger(opts.spaceId) && opts.spaceId > 0) {
@@ -306,39 +380,137 @@ export function purgeExpiredOutOfScopeRag(
     where.push(
       `((out_of_scope_prev_level = 'full_rag' AND out_of_scope_since <= ?) OR (out_of_scope_prev_level != 'full_rag' AND out_of_scope_since <= ?))`,
     )
-    params.push(l3Cutoff, l2Cutoff)
+    params.push(nowMs - policy.l3Days * DAY_MS, nowMs - policy.l2Days * DAY_MS)
   }
-  const whereSql = where.join(' AND ')
+  const row = db
+    .prepare(`SELECT COUNT(*) AS cnt FROM indexed_files WHERE ${where.join(' AND ')}`)
+    .get(...params) as { cnt?: number } | undefined
+  return Number(row?.cnt ?? 0)
+}
 
+function purgeOneBatch(
+  db: Database.Database,
+  whereSql: string,
+  params: Array<number | string>,
+  batchSize: number,
+): { files: number; docs: number } {
+  const batch = db
+    .prepare(
+      `SELECT id, space_id, rel_path FROM indexed_files
+       WHERE ${whereSql}
+       ORDER BY out_of_scope_since ASC, id ASC
+       LIMIT ?`,
+    )
+    .all(...params, batchSize) as Array<{ id: number; space_id: number; rel_path: string }>
+  if (batch.length === 0) return { files: 0, docs: 0 }
+  const docIds = new Set<number>()
+  const fileIds: number[] = []
+  for (const row of batch) {
+    const fid = Number(row.id)
+    fileIds.push(fid)
+    for (const did of findMatchingDocIds(db, fid, Number(row.space_id), String(row.rel_path ?? ''))) {
+      docIds.add(did)
+    }
+  }
+  const docs = deleteDocumentsBatch(db, Array.from(docIds))
+  cachedStatement(
+    db,
+    `UPDATE indexed_files
+     SET out_of_scope_since = 0, out_of_scope_prev_level = '',
+         parse_status = CASE WHEN effective_index_level = 'meta_only' THEN 'meta_only' ELSE parse_status END
+     WHERE id IN (SELECT value FROM json_each(?))`,
+  ).run(idListJson(fileIds))
+  return { files: fileIds.length, docs }
+}
+
+function buildPurgeFilter(
+  db: Database.Database,
+  opts: { spaceId?: number; nowMs?: number; includeNotExpired?: boolean },
+): { whereSql: string; params: Array<number | string>; policy: RagCleanupPolicy } {
+  const nowMs = opts.nowMs ?? Date.now()
+  const policy = readRagCleanupPolicy(db)
+  const where = ['out_of_scope_since > 0']
+  const params: Array<number | string> = []
+  if (opts.spaceId && Number.isInteger(opts.spaceId) && opts.spaceId > 0) {
+    where.push('space_id = ?')
+    params.push(opts.spaceId)
+  }
+  if (!opts.includeNotExpired) {
+    where.push(
+      `((out_of_scope_prev_level = 'full_rag' AND out_of_scope_since <= ?) OR (out_of_scope_prev_level != 'full_rag' AND out_of_scope_since <= ?))`,
+    )
+    params.push(nowMs - policy.l3Days * DAY_MS, nowMs - policy.l2Days * DAY_MS)
+  }
+  return { whereSql: where.join(' AND '), params, policy }
+}
+
+// 同步批量清理（保留兼容，内部已改为单事务批量删除）
+export function purgeExpiredOutOfScopeRag(
+  db: Database.Database,
+  opts: { spaceId?: number; nowMs?: number; includeNotExpired?: boolean } = {},
+): { purgedFiles: number; purgedDocs: number; policy: RagCleanupPolicy } {
+  const { whereSql, params, policy } = buildPurgeFilter(db, opts)
   let purgedFiles = 0
   let purgedDocs = 0
   for (;;) {
-    const batch = db
-      .prepare(
-        `SELECT id, space_id, rel_path FROM indexed_files
-         WHERE ${whereSql}
-         ORDER BY out_of_scope_since ASC, id ASC
-         LIMIT 200`,
-      )
-      .all(...params) as Array<{ id: number; space_id: number; rel_path: string }>
-    if (batch.length === 0) break
-    for (const row of batch) {
-      const fid = Number(row.id)
-      const docIds = findMatchingDocIds(db, fid, Number(row.space_id), String(row.rel_path ?? ''))
-      for (const docId of docIds) {
-        deleteDocument(db, docId)
-        purgedDocs++
-      }
-      db.prepare(
-        `UPDATE indexed_files
-         SET out_of_scope_since = 0, out_of_scope_prev_level = '',
-             parse_status = CASE WHEN effective_index_level = 'meta_only' THEN 'meta_only' ELSE parse_status END
-         WHERE id = ?`,
-      ).run(fid)
-      purgedFiles++
-    }
+    const res = purgeOneBatch(db, whereSql, params, 100)
+    if (res.files === 0) break
+    purgedFiles += res.files
+    purgedDocs += res.docs
   }
   return { purgedFiles, purgedDocs, policy }
+}
+
+// 异步分批清理：每批 20 个文件单事务提交并让出事件循环，绝不冻结 HTTP、健康检查与空间保存
+export function startAsyncRagCleanup(
+  db: Database.Database,
+  opts: {
+    spaceId?: number
+    nowMs?: number
+    includeNotExpired?: boolean
+    onFinish?: (res: RagCleanupProgress) => void
+  } = {},
+): { started: boolean; progress: RagCleanupProgress } {
+  if (cleanupProgress.running) {
+    return { started: false, progress: getRagCleanupProgress() }
+  }
+  const total = countOutOfScopeTargets(db, opts)
+  const { whereSql, params } = buildPurgeFilter(db, opts)
+  cleanupProgress.running = true
+  cleanupProgress.mode = opts.includeNotExpired ? 'all' : 'expired'
+  cleanupProgress.totalFiles = total
+  cleanupProgress.purgedFiles = 0
+  cleanupProgress.purgedDocs = 0
+  cleanupProgress.startedAt = Date.now()
+  cleanupProgress.finishedAt = 0
+  cleanupProgress.lastError = ''
+
+  const step = (): void => {
+    try {
+      const res = purgeOneBatch(db, whereSql, params, ASYNC_BATCH_SIZE)
+      cleanupProgress.purgedFiles += res.files
+      cleanupProgress.purgedDocs += res.docs
+      if (res.files === 0) {
+        cleanupProgress.running = false
+        cleanupProgress.finishedAt = Date.now()
+        try {
+          opts.onFinish?.(getRagCleanupProgress())
+        } catch {
+          /* ignore */
+        }
+        return
+      }
+      const nextTimer = setTimeout(step, ASYNC_YIELD_MS)
+      ;(nextTimer as any).unref?.()
+    } catch (err: any) {
+      cleanupProgress.running = false
+      cleanupProgress.finishedAt = Date.now()
+      cleanupProgress.lastError = String(err?.message ?? err)
+    }
+  }
+  const boot = setTimeout(step, 0)
+  ;(boot as any).unref?.()
+  return { started: true, progress: getRagCleanupProgress() }
 }
 
 export function startRagCleanupLoop(
@@ -351,19 +523,22 @@ export function startRagCleanupLoop(
       : DEFAULT_LOOP_INTERVAL_MS
   let stopped = false
   const tick = (): void => {
-    if (stopped) return
+    if (stopped || cleanupProgress.running) return
     try {
-      const res = purgeExpiredOutOfScopeRag(db)
-      if (res.purgedFiles > 0) {
-        console.log(
-          `[TeamVault] 超期 RAG 自动清理完成：处理 ${res.purgedFiles} 个文件，清除 ${res.purgedDocs} 份旧索引（保留文件搜索元数据）`,
-        )
-      }
+      startAsyncRagCleanup(db, {
+        includeNotExpired: false,
+        onFinish: (res) => {
+          if (res.purgedFiles > 0) {
+            console.log(
+              `[TeamVault] 超期 RAG 自动清理完成：处理 ${res.purgedFiles} 个文件，清除 ${res.purgedDocs} 份旧索引（保留文件搜索元数据）`,
+            )
+          }
+        },
+      })
     } catch (err: any) {
       console.warn(`[TeamVault] 超期 RAG 自动清理异常：${String(err?.message ?? err)}`)
     }
   }
-  // 延迟 60 秒做首次检查，避免拖慢启动
   const bootTimer = setTimeout(tick, 60_000)
   ;(bootTimer as any).unref?.()
   const timer = setInterval(tick, intervalMs)
