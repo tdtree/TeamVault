@@ -832,6 +832,8 @@ const APP_SETTINGS_MIGRATE_COLUMNS: Array<[string, string]> = [
   ['model_config_v2_json', `TEXT NOT NULL DEFAULT ''`],
   ['max_ledger_ingest_per_scan', `INTEGER NOT NULL DEFAULT 0`],
   ['ocr_concurrency', `INTEGER NOT NULL DEFAULT 3`],
+  ['rag_cleanup_l2_days', `INTEGER NOT NULL DEFAULT 14`],
+  ['rag_cleanup_l3_days', `INTEGER NOT NULL DEFAULT 30`],
 ]
 
 // V6：用户主部门（可空）
@@ -866,6 +868,8 @@ const INDEXED_FILES_MIGRATE_COLUMNS: Array<[string, string]> = [
   ['index_level_override', `TEXT DEFAULT NULL`],
   ['effective_index_level', `TEXT NOT NULL DEFAULT 'meta_only'`],
   ['parse_status', `TEXT NOT NULL DEFAULT 'pending'`],
+  ['out_of_scope_since', `INTEGER NOT NULL DEFAULT 0`],
+  ['out_of_scope_prev_level', `TEXT NOT NULL DEFAULT ''`],
 ]
 
 // 知识文档强制归属部门与来源分流（nas / web / upload）
@@ -1204,6 +1208,7 @@ export function initSchema(db: Db, now: number = Date.now()): void {
      CREATE INDEX IF NOT EXISTS idx_kb_docs_space_dept_src ON kb_documents(space_id, department_id, enabled, doc_source);
      CREATE INDEX IF NOT EXISTS idx_indexed_files_hash ON indexed_files(content_hash);
      CREATE INDEX IF NOT EXISTS idx_indexed_files_level ON indexed_files(space_id, effective_index_level, parse_status);
+     CREATE INDEX IF NOT EXISTS idx_indexed_files_oos ON indexed_files(out_of_scope_since) WHERE out_of_scope_since > 0;
      CREATE INDEX IF NOT EXISTS idx_space_index_rules_space ON space_index_rules(space_id, enabled, priority);
      CREATE INDEX IF NOT EXISTS idx_company_certs_rel_review ON company_certs(is_latest, entity_relation, needs_review);
      CREATE INDEX IF NOT EXISTS idx_mount_spaces_dept ON mount_spaces(department_id);

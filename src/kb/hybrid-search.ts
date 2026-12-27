@@ -167,6 +167,7 @@ function streamingVectorFallback(
                FROM kb_chunks c
                JOIN kb_documents d ON d.id = c.doc_id
                WHERE c.space_id IN (${spaceIds.map(() => '?').join(', ')})
+                 AND d.enabled = 1
                  AND c.embedding IS NOT NULL
                  AND c.embed_dim = ?${latestSql}${dept.sql}`
   const iter = cachedStatement(db, sql).iterate(...spaceIds, qLen, ...dept.params) as IterableIterator<{
@@ -350,6 +351,7 @@ function collectCandidates(
                    FROM kb_chunks c
                    JOIN kb_documents d ON d.id = c.doc_id
                    WHERE c.id IN (${rankedIds.map(() => '?').join(', ')})
+                     AND d.enabled = 1
                      AND c.space_id IN (${spaceIds.map(() => '?').join(', ')})${latestSql}${dept.sql}`
   const metaRows = cachedStatement(db, metaSql).all(...rankedIds, ...spaceIds, ...dept.params) as ChunkMetaRow[]
   const metaById = new Map<number, ChunkMetaRow>()

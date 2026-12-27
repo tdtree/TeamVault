@@ -189,6 +189,12 @@ button,input,select,textarea{font-family:inherit}
 .tv-alert-table{font-size:12.5px}
 .tv-alert-cal-grid{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:4px;width:100%;table-layout:fixed}
 .tv-alert-cal-grid>*{min-width:0;overflow:hidden;text-overflow:ellipsis}
+.tv-badge.amber{background:var(--amber-soft);color:var(--amber)}
+.tv-switch{position:relative;display:inline-flex;align-items:center;width:30px;height:17px;flex:0 0 30px;padding:0;border:1px solid var(--border-strong);border-radius:999px;background:var(--surface-2);cursor:pointer;transition:background 150ms ease,border-color 150ms ease}
+.tv-switch::after{content:"";width:12px;height:12px;border-radius:999px;background:var(--muted);transform:translateX(2px);transition:transform 150ms ease,background 150ms ease}
+.tv-switch.on{background:var(--primary);border-color:var(--primary)}
+.tv-switch.on::after{background:#fff;transform:translateX(14px)}
+.tv-switch.l3.on{background:var(--green);border-color:var(--green)}
 @media (prefers-reduced-motion:reduce){
   body,.tv-nav-item,.tv-btn,.tv-input,.tv-composer,.tv-drawer,.tv-role-opt,.tv-explorer-card,.tv-search-item{transition:none!important;animation:none!important}
 }

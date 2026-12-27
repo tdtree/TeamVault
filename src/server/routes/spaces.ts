@@ -46,6 +46,15 @@ import {
   toPolicySpaceInput,
 } from '../../ingest-fs/index-policy.js'
 import { loadRagIgnoreRules } from '../../ingest-fs/ignore.js'
+import {
+  computeCleanupDaysLeft,
+  listPendingOutOfScopeRag,
+  markFileOutOfScope,
+  purgeExpiredOutOfScopeRag,
+  readRagCleanupPolicy,
+  restoreFileInScope,
+  updateRagCleanupPolicy,
+} from '../../ingest-fs/rag-retention.js'
 import type { ParseOptions } from '../../ingest-fs/parser.js'
 import { parseMultipartToFiles, type MultipartDiskFile } from '../multipart.js'
 import { saveBlobStream } from '../../perf/stream-blob.js'
@@ -1309,6 +1318,257 @@ export function registerSpacesRoutes(router: Router, _appCtx: AppContext): void 
     ctx.ok({ relPath, fileExt, policy })
   })
 
+  // ==================== 文件夹行内 RAG 开关与超期清理 ====================
+
+  const normRuleDir = (raw: string): string =>
+    String(raw ?? '')
+      .replace(/\\/g, '/')
+      .trim()
+      .replace(/^\.\//, '')
+      .replace(/^\/+/, '')
+      .replace(/\/+$/, '')
+
+  router.add('POST', '/api/spaces/:id/folders/set-level', async (ctx) => {
+    const user = requireKbManager(ctx)
+    const id = parseId(ctx)
+    const space = loadSpace(ctx, id)
+    if (!canAccessSpace(ctx.db, user, id)) throw ctx.fail(403, PERMISSION_DENIED_ERROR)
+    const body = await ctx.readJson<{
+      path?: string
+      level?: string | null
+      allowOcr?: boolean | number
+      contextNote?: string
+    }>()
+    let dirPath: string
+    try {
+      dirPath = normRuleDir(normalizeTreePath(body?.path ?? ''))
+    } catch (err: any) {
+      throw ctx.fail(400, String(err?.message ?? '目录路径非法'))
+    }
+    if (!dirPath) throw ctx.fail(400, '请指定子目录路径')
+    let nextLevel: IndexLevel | null = null
+    if (body?.level !== undefined && body?.level !== null && String(body.level).trim() !== '') {
+      const normalized = normalizeIndexLevel(body.level)
+      if (!normalized) {
+        throw ctx.fail(400, '目标级别只能为 ignore、meta_only、text_only、full_rag 或 null')
+      }
+      nextLevel = normalized
+    }
+    const now = ctx.nowMs()
+    const existingAll = ctx.db
+      .prepare(`SELECT * FROM space_index_rules WHERE space_id = ?`)
+      .all(id) as SpaceIndexRuleRow[]
+    const exactMatches = existingAll.filter((r) => normRuleDir(r.path_pattern) === dirPath)
+
+    if (nextLevel === null) {
+      for (const r of exactMatches) {
+        ctx.db.prepare(`DELETE FROM space_index_rules WHERE id = ? AND space_id = ?`).run(Number(r.id), id)
+      }
+    } else {
+      const allowOcr =
+        body?.allowOcr !== undefined
+          ? asFlag(body.allowOcr, nextLevel === 'full_rag' ? 1 : 0)
+          : nextLevel === 'full_rag'
+            ? 1
+            : 0
+      const contextNote =
+        body?.contextNote !== undefined
+          ? asText(body.contextNote).slice(0, 500)
+          : exactMatches[0]?.context_note ?? ''
+      if (exactMatches.length > 0) {
+        const keepId = Number(exactMatches[0].id)
+        ctx.db
+          .prepare(
+            `UPDATE space_index_rules SET
+               path_pattern = ?, target_level = ?, allow_ocr = ?, context_note = ?, enabled = 1, updated_at = ?
+             WHERE id = ? AND space_id = ?`,
+          )
+          .run(dirPath, nextLevel, allowOcr, contextNote, now, keepId, id)
+        for (const extra of exactMatches.slice(1)) {
+          ctx.db.prepare(`DELETE FROM space_index_rules WHERE id = ? AND space_id = ?`).run(Number(extra.id), id)
+        }
+      } else {
+        const deptId = space.department_id && Number(space.department_id) > 0 ? Number(space.department_id) : null
+        ctx.db
+          .prepare(
+            `INSERT INTO space_index_rules
+               (space_id, dept_id, path_pattern, target_level, allow_ocr, allow_ledger, context_note, priority, enabled, updated_at)
+             VALUES (?, ?, ?, ?, ?, 0, ?, 100, 1, ?)`,
+          )
+          .run(id, deptId, dirPath, nextLevel, allowOcr, contextNote, now)
+      }
+    }
+
+    // 仅针对当前目录下未手动覆写的文件即时生效（降级=软停用保留宽限期；升回=宽限期内秒恢复）
+    const escapedPrefix = `${dirPath}/`.replace(/[\\%_]/g, '\\$&')
+    const compiled = compileSpaceRules(loadSpaceIndexRules(ctx.db, id))
+    const policySpace = toPolicySpaceInput(space)
+    let ragIgnoreRules = null
+    const hostPath = String(space.host_mount_path ?? '').trim()
+    if (hostPath) {
+      try {
+        ragIgnoreRules = loadRagIgnoreRules(hostPath)
+      } catch {
+        ragIgnoreRules = null
+      }
+    }
+    const candidates = ctx.db
+      .prepare(
+        `SELECT id, rel_path, file_ext, effective_index_level, out_of_scope_since, out_of_scope_prev_level
+         FROM indexed_files
+         WHERE space_id = ? AND rel_path LIKE ? ESCAPE '\\' AND index_level_override IS NULL
+           AND (
+             out_of_scope_since > 0
+             OR EXISTS (SELECT 1 FROM kb_documents d WHERE d.indexed_file_id = indexed_files.id OR (d.space_id = indexed_files.space_id AND d.source_path = indexed_files.rel_path))
+           )`,
+      )
+      .all(id, `${escapedPrefix}%`) as Array<{
+      id: number
+      rel_path: string
+      file_ext: string
+      effective_index_level?: string
+      out_of_scope_since?: number
+      out_of_scope_prev_level?: string
+    }>
+
+    let paused = 0
+    let restored = 0
+    for (const f of candidates) {
+      const policy = resolveIndexPolicy(
+        { relPath: f.rel_path, fileExt: f.file_ext },
+        policySpace,
+        compiled,
+        ragIgnoreRules,
+      )
+      if (policy.level === 'meta_only') {
+        if (
+          markFileOutOfScope(ctx.db, {
+            indexedFileId: Number(f.id),
+            spaceId: id,
+            relPath: f.rel_path,
+            prevLevel: f.effective_index_level,
+            nowMs: now,
+          })
+        ) {
+          ctx.db
+            .prepare(
+              `UPDATE indexed_files SET effective_index_level = 'meta_only', parse_status = 'meta_only', updated_at = ? WHERE id = ?`,
+            )
+            .run(now, Number(f.id))
+          paused++
+        }
+      } else if (
+        (policy.level === 'text_only' || policy.level === 'full_rag') &&
+        Number(f.out_of_scope_since ?? 0) > 0 &&
+        (policy.level === 'text_only' || f.out_of_scope_prev_level === 'full_rag')
+      ) {
+        const n = restoreFileInScope(ctx.db, {
+          indexedFileId: Number(f.id),
+          spaceId: id,
+          relPath: f.rel_path,
+        })
+        if (n > 0) {
+          ctx.db
+            .prepare(
+              `UPDATE indexed_files SET status = 'indexed', effective_index_level = ?, parse_status = ?, error_msg = '', updated_at = ? WHERE id = ?`,
+            )
+            .run(
+              policy.level,
+              policy.level === 'full_rag' ? 'indexed_l3' : 'indexed_l2',
+              now,
+              Number(f.id),
+            )
+          restored++
+        }
+      }
+    }
+
+    ctx.db
+      .prepare(
+        `UPDATE indexed_files SET parse_status = 'pending'
+         WHERE space_id = ? AND rel_path LIKE ? ESCAPE '\\' AND index_level_override IS NULL
+           AND out_of_scope_since = 0`,
+      )
+      .run(id, `${escapedPrefix}%`)
+
+    writeAuditLog(
+      ctx.db,
+      {
+        username: user.username,
+        action: 'space_folder_level',
+        target_type: 'space_index_rule',
+        target_id: id,
+        summary: `目录索引开关：空间 #${id} / ${dirPath} -> ${nextLevel ?? '继承上级/默认'}`,
+        snapshot: { space_id: id, path: dirPath, level: nextLevel, paused, restored },
+      },
+      now,
+    )
+    ctx.ok({
+      ok: true,
+      spaceId: id,
+      path: dirPath,
+      level: nextLevel,
+      paused,
+      restored,
+      cleanup_policy: readRagCleanupPolicy(ctx.db),
+    })
+  })
+
+  router.add('GET', '/api/kb/rag-cleanup', async (ctx) => {
+    const user = requireKbManager(ctx)
+    const rawSid = Number(ctx.query.get('spaceId') ?? '0')
+    const spaceId = Number.isInteger(rawSid) && rawSid > 0 ? rawSid : undefined
+    if (spaceId && !canAccessSpace(ctx.db, user, spaceId)) throw ctx.fail(403, PERMISSION_DENIED_ERROR)
+    ctx.ok(listPendingOutOfScopeRag(ctx.db, { spaceId, nowMs: ctx.nowMs() }))
+  })
+
+  router.add('PUT', '/api/kb/rag-cleanup/policy', async (ctx) => {
+    const user = requireAdmin(ctx)
+    const body = await ctx.readJson<{ l2Days?: number; l3Days?: number }>()
+    const policy = updateRagCleanupPolicy(ctx.db, { l2Days: body?.l2Days, l3Days: body?.l3Days }, ctx.nowMs())
+    writeAuditLog(
+      ctx.db,
+      {
+        username: user.username,
+        action: 'rag_cleanup_policy',
+        target_type: 'app_settings',
+        target_id: 1,
+        summary: `更新超期 RAG 自动清理宽限期：L2=${policy.l2Days}天，L3=${policy.l3Days}天`,
+        snapshot: policy,
+      },
+      ctx.nowMs(),
+    )
+    ctx.ok({ policy })
+  })
+
+  router.add('POST', '/api/kb/rag-cleanup/run', async (ctx) => {
+    const user = requireKbManager(ctx)
+    const body = await ctx.readJson<{ spaceId?: number; includeNotExpired?: boolean }>().catch(
+      () => ({} as { spaceId?: number; includeNotExpired?: boolean }),
+    )
+    const rawSid = Number(body?.spaceId ?? 0)
+    const spaceId = Number.isInteger(rawSid) && rawSid > 0 ? rawSid : undefined
+    if (spaceId && !canAccessSpace(ctx.db, user, spaceId)) throw ctx.fail(403, PERMISSION_DENIED_ERROR)
+    const res = purgeExpiredOutOfScopeRag(ctx.db, {
+      spaceId,
+      includeNotExpired: body?.includeNotExpired === true,
+      nowMs: ctx.nowMs(),
+    })
+    writeAuditLog(
+      ctx.db,
+      {
+        username: user.username,
+        action: 'rag_cleanup_run',
+        target_type: 'kb_documents',
+        target_id: spaceId ?? 0,
+        summary: `执行超期 RAG 清理：文件 ${res.purgedFiles} 个，清除旧索引 ${res.purgedDocs} 份`,
+        snapshot: { ...res, includeNotExpired: body?.includeNotExpired === true },
+      },
+      ctx.nowMs(),
+    )
+    ctx.ok(res)
+  })
+
   // ==================== 扫描触发 / 文件列表 / 单文件重索引 ====================
 
   router.add('POST', '/api/spaces/:id/scan', async (ctx) => {
@@ -1333,7 +1593,7 @@ export function registerSpacesRoutes(router: Router, _appCtx: AppContext): void 
   router.add('GET', '/api/spaces/:id/tree', async (ctx) => {
     const user = ctx.requireUser()
     const id = parseId(ctx)
-    loadSpace(ctx, id)
+    const space = loadSpace(ctx, id)
     if (!canAccessSpace(ctx.db, user, id)) throw ctx.fail(403, PERMISSION_DENIED_ERROR)
     let dirPath: string
     try {
@@ -1385,11 +1645,31 @@ export function registerSpacesRoutes(router: Router, _appCtx: AppContext): void 
             .all(startPos, startPos, ...baseParams, startPos, limit, offset) as Array<{ dir_name: string }>)
         : []
 
+    const spaceRules = loadSpaceIndexRules(ctx.db, id)
+    const compiledRules = compileSpaceRules(spaceRules)
+    const policySpace = toPolicySpaceInput(space)
+    const cleanupPolicy = readRagCleanupPolicy(ctx.db)
+    const nowMs = ctx.nowMs()
+    const directRuleByDir = new Map<string, SpaceIndexRuleRow>()
+    for (const r of spaceRules) {
+      const pat = normRuleDir(r.path_pattern)
+      if (pat && !directRuleByDir.has(pat)) directRuleByDir.set(pat, r)
+    }
+
     const dirs = dirRows
       .filter((r) => Boolean(r.dir_name))
       .map((r) => {
         const dirName = String(r.dir_name)
         const childPath = dirPath ? `${dirPath}/${dirName}` : dirName
+        const directRule = directRuleByDir.get(childPath) ?? null
+        const resolved = resolveIndexPolicy(
+          { relPath: `${childPath}/__folder__`, fileExt: '', tagCodes: [] },
+          policySpace,
+          compiledRules,
+          null,
+        )
+        const effectiveLevel = directRule ? (normalizeIndexLevel(directRule.target_level) ?? resolved.level) : resolved.level
+        const ruleSource = directRule ? 'direct' : resolved.matchedRuleSource === 'space_rule' ? 'parent' : 'space_default'
         return {
           name: dirName,
           relPath: childPath,
@@ -1397,6 +1677,18 @@ export function registerSpacesRoutes(router: Router, _appCtx: AppContext): void 
           type: 'dir',
           kind: 'dir',
           hasChildren: true,
+          effective_level: effectiveLevel,
+          rule_source: ruleSource,
+          allow_ocr: directRule ? Number(directRule.allow_ocr) === 1 : resolved.allowOcr,
+          context_note: directRule ? String(directRule.context_note ?? '') : resolved.contextNote,
+          direct_rule: directRule
+            ? {
+                id: Number(directRule.id),
+                target_level: directRule.target_level,
+                allow_ocr: Number(directRule.allow_ocr),
+                context_note: String(directRule.context_note ?? ''),
+              }
+            : null,
         }
       })
 
@@ -1407,7 +1699,8 @@ export function registerSpacesRoutes(router: Router, _appCtx: AppContext): void 
         ? (ctx.db
             .prepare(
               `SELECT id, rel_path, file_ext, file_size, mtime_ms, status, error_msg, content_hash,
-                      index_level_override, effective_index_level, parse_status
+                      index_level_override, effective_index_level, parse_status,
+                      out_of_scope_since, out_of_scope_prev_level
                  FROM indexed_files
                 WHERE ${baseWhere} AND instr(substr(rel_path, ?), '/') = 0
                 ORDER BY rel_path ASC
@@ -1474,6 +1767,9 @@ export function registerSpacesRoutes(router: Router, _appCtx: AppContext): void 
         index_level_override: row.index_level_override ?? null,
         effective_index_level: row.effective_index_level ?? 'meta_only',
         parse_status: row.parse_status ?? 'pending',
+        out_of_scope_since: Number(row.out_of_scope_since ?? 0),
+        out_of_scope_prev_level: String(row.out_of_scope_prev_level ?? ''),
+        cleanup_days_left: computeCleanupDaysLeft(row, cleanupPolicy, nowMs),
         error_msg: row.error_msg,
         content_hash: row.content_hash,
         doc_id: doc ? Number(doc.id) : null,
@@ -1495,6 +1791,12 @@ export function registerSpacesRoutes(router: Router, _appCtx: AppContext): void 
       hasMore: offset + dirs.length + files.length < total,
       limit,
       offset,
+      space_policy: {
+        index_mode: String(space.index_mode ?? 'text_only'),
+        auto_promote_by_tag: Number(space.auto_promote_by_tag ?? 1),
+        allow_image_ocr: Number(space.allow_image_ocr ?? 0),
+      },
+      cleanup_policy: cleanupPolicy,
     })
   })
 
@@ -1643,6 +1945,78 @@ export function registerSpacesRoutes(router: Router, _appCtx: AppContext): void 
       ctx.db.prepare(`DELETE FROM indexed_files WHERE id = ?`).run(fileId)
       ctx.ok({ overridden: true, fileId, spaceId: id, level: 'ignore', file: null })
       return
+    }
+
+    if (nextOverride === 'meta_only') {
+      const now = ctx.nowMs()
+      const paused = markFileOutOfScope(ctx.db, {
+        indexedFileId: fileId,
+        spaceId: id,
+        relPath: row.rel_path,
+        prevLevel: row.effective_index_level,
+        nowMs: now,
+      })
+      ctx.db
+        .prepare(
+          `UPDATE indexed_files SET index_level_override = 'meta_only', effective_index_level = 'meta_only', parse_status = 'meta_only', updated_at = ? WHERE id = ? AND space_id = ?`,
+        )
+        .run(now, fileId, id)
+      const refreshed = ctx.db.prepare(`SELECT * FROM indexed_files WHERE id = ?`).get(fileId) as IndexedFileRow | undefined
+      const cleanupPolicy = readRagCleanupPolicy(ctx.db)
+      writeAuditLog(ctx.db, {
+        username: user.username,
+        action: 'file_override_level',
+        target_type: 'indexed_file',
+        target_id: fileId,
+        summary: `单文件移出问答（L1 保留宽限期）：${row.rel_path}`,
+        snapshot: { space_id: id, rel_path: row.rel_path, level: 'meta_only', paused },
+      }, now)
+      ctx.ok({
+        overridden: true,
+        fileId,
+        spaceId: id,
+        rel_path: row.rel_path,
+        level: 'meta_only',
+        effective_index_level: 'meta_only',
+        parse_status: 'meta_only',
+        status: refreshed?.status ?? row.status,
+        cleanup_days_left: refreshed ? computeCleanupDaysLeft(refreshed, cleanupPolicy, now) : null,
+        error_msg: refreshed?.error_msg ?? '',
+        file: refreshed ?? null,
+      })
+      return
+    }
+
+    if (
+      !forceOcr &&
+      Number(row.out_of_scope_since ?? 0) > 0 &&
+      (nextOverride === 'text_only' || (nextOverride === 'full_rag' && row.out_of_scope_prev_level === 'full_rag'))
+    ) {
+      const restored = restoreFileInScope(ctx.db, { indexedFileId: fileId, spaceId: id, relPath: row.rel_path })
+      if (restored > 0) {
+        const now = ctx.nowMs()
+        const ps = nextOverride === 'full_rag' ? 'indexed_l3' : 'indexed_l2'
+        ctx.db
+          .prepare(
+            `UPDATE indexed_files SET index_level_override = ?, effective_index_level = ?, parse_status = ?, status = 'indexed', error_msg = '', updated_at = ? WHERE id = ? AND space_id = ?`,
+          )
+          .run(nextOverride, nextOverride, ps, now, fileId, id)
+        const refreshed = ctx.db.prepare(`SELECT * FROM indexed_files WHERE id = ?`).get(fileId) as IndexedFileRow | undefined
+        ctx.ok({
+          overridden: true,
+          fileId,
+          spaceId: id,
+          rel_path: row.rel_path,
+          level: nextOverride,
+          effective_index_level: nextOverride,
+          parse_status: ps,
+          status: 'indexed',
+          restored: true,
+          error_msg: '',
+          file: refreshed ?? null,
+        })
+        return
+      }
     }
 
     ctx.db

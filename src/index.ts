@@ -11,6 +11,7 @@ import { ensureDefaultDepartmentMemories } from './departments/service.js'
 import { startIngestJobLoop } from './ingest-fs/job-queue.js'
 import { createOcrProvider, hasConfiguredRapidOcr } from './ingest-fs/ocr-provider.js'
 import type { ParseOptions } from './ingest-fs/parser.js'
+import { startRagCleanupLoop } from './ingest-fs/rag-retention.js'
 import { startScanLoop } from './ingest-fs/scanner.js'
 import { ensureInitialAdmin, openDatabase } from './ledger/db.js'
 import { startBackupLoop } from './ops/backup.js'
@@ -147,6 +148,7 @@ export async function start(): Promise<RunningApp> {
     )
     stopTimers.push(startReminderLoop(db, { dataDir, secretKey }))
     stopTimers.push(startBackupLoop(db, dataDir, { compress: true }))
+    stopTimers.push(startRagCleanupLoop(db))
     stopTimers.push(
       startIngestJobLoop(db, {
         dataDir,

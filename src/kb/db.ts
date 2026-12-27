@@ -699,6 +699,7 @@ export function searchFts(
                JOIN kb_chunks c ON c.id = kb_chunks_fts.rowid
                JOIN kb_documents d ON d.id = c.doc_id
                WHERE kb_chunks_fts MATCH ?
+                 AND d.enabled = 1
                  AND c.space_id IN (SELECT value FROM json_each(?))${latestSql}${deptSql}
                ORDER BY bm25(kb_chunks_fts) ASC, c.id ASC
                LIMIT ?`

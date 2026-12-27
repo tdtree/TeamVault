@@ -39,6 +39,7 @@ import {
   recordPoisonFileFailure,
   shouldSkipPoisonFile,
 } from './job-queue.js'
+import { markFileOutOfScope, restoreFileInScope } from './rag-retention.js'
 import {
   parseBufferToMarkdown,
   parseFileToMarkdown,
@@ -714,7 +715,8 @@ async function scanSpaceWithWorker(
     return poisonBatch.truncated ? getPoisonFileRecord(db, spaceId, relPath) : null
   }
   const existingStmt = db.prepare(
-    `SELECT id, mtime_ms, file_size, index_level_override, effective_index_level, parse_status
+    `SELECT id, mtime_ms, file_size, index_level_override, effective_index_level, parse_status,
+            out_of_scope_since, out_of_scope_prev_level
      FROM indexed_files WHERE space_id = ? AND rel_path = ?`,
   )
   const docByFileStmt = db.prepare(
@@ -919,6 +921,8 @@ async function scanSpaceWithWorker(
               index_level_override?: string | null
               effective_index_level?: string
               parse_status?: string
+              out_of_scope_since?: number
+              out_of_scope_prev_level?: string
             }
           | undefined
         const poisonRow = findPoisonRow(row.rel_path)
@@ -992,7 +996,13 @@ async function scanSpaceWithWorker(
               error_msg: reason,
               updated_at: nowMs,
             })
-            deleteKbDocsForFile(db, skipId > 0 ? skipId : null, spaceId, row.rel_path)
+            markFileOutOfScope(db, {
+              indexedFileId: skipId > 0 ? skipId : null,
+              spaceId,
+              relPath: row.rel_path,
+              prevLevel: existing?.effective_index_level,
+              nowMs,
+            })
             result.skipped++
             continue
           }
@@ -1106,13 +1116,19 @@ async function scanSpaceWithWorker(
                   : '仅登记元数据（格式或文件大小超出自动正文解析上限），可按需预览或下载',
               updated_at: nowMs,
             })
-            deleteKbDocsForFile(db, skipId > 0 ? skipId : null, spaceId, row.rel_path)
+            markFileOutOfScope(db, {
+              indexedFileId: skipId > 0 ? skipId : null,
+              spaceId,
+              relPath: row.rel_path,
+              prevLevel: existing?.effective_index_level,
+              nowMs,
+            })
             result.skipped++
           }
           continue
         }
 
-        // L1 meta_only（含默认降级的图片渲染图/现场照与命中 .ragignore 的文档）：严禁写 kb_documents、解析、OCR、Embedding
+        // L1 meta_only（含默认降级的图片渲染图/现场照与命中 .ragignore 的文档）：软停用旧索引等待宽限期自动清理
         if (policy.level === 'meta_only') {
           const skipId = upsertIndexedFile(db, {
             space_id: spaceId,
@@ -1129,9 +1145,41 @@ async function scanSpaceWithWorker(
             error_msg: metaOnlyReason(policy, row.ext),
             updated_at: nowMs,
           })
-          deleteKbDocsForFile(db, skipId > 0 ? skipId : null, spaceId, row.rel_path)
+          markFileOutOfScope(db, {
+            indexedFileId: skipId > 0 ? skipId : null,
+            spaceId,
+            relPath: row.rel_path,
+            prevLevel: existing?.effective_index_level,
+            nowMs,
+          })
           result.skipped++
           continue
+        }
+
+        // 宽限期内重新纳入 RAG 且原文件未变更：直接恢复 enabled=1（0 重解析/重向量成本）
+        if (
+          existing &&
+          !fileChanged &&
+          Number(existing.out_of_scope_since ?? 0) > 0 &&
+          (policy.level === 'text_only' || existing.out_of_scope_prev_level === 'full_rag')
+        ) {
+          const restored = restoreFileInScope(db, {
+            indexedFileId: Number(existing.id),
+            spaceId,
+            relPath: row.rel_path,
+          })
+          if (restored > 0) {
+            db.prepare(
+              `UPDATE indexed_files SET status = 'indexed', effective_index_level = ?, parse_status = ?, error_msg = '', updated_at = ? WHERE id = ?`,
+            ).run(
+              policy.level,
+              policy.level === 'full_rag' ? 'indexed_l3' : 'indexed_l2',
+              nowMs,
+              Number(existing.id),
+            )
+            result.indexed++
+            continue
+          }
         }
 
         // Tier 2 / Tier 3：有界并发流式解析，按策略开关 OCR / Embedding / 台账提取
@@ -1235,6 +1283,11 @@ async function scanSpaceWithWorker(
               }
               if (existingDoc) updateDocumentWithChunks(db, Number(existingDoc.id), docInput)
               else insertDocumentWithChunks(db, docInput)
+              restoreFileInScope(db, {
+                indexedFileId: indexedFileId > 0 ? indexedFileId : null,
+                spaceId,
+                relPath: row.rel_path,
+              })
             } else {
               deleteKbDocsForFile(db, indexedFileId > 0 ? indexedFileId : null, spaceId, row.rel_path)
             }
@@ -1416,7 +1469,8 @@ async function runScanSpace(
     const existingRows = !onlyRelRaw
       ? (db
           .prepare(
-            `SELECT id, rel_path, mtime_ms, file_size, index_level_override, effective_index_level, parse_status
+            `SELECT id, rel_path, mtime_ms, file_size, index_level_override, effective_index_level, parse_status,
+                    out_of_scope_since, out_of_scope_prev_level
              FROM indexed_files WHERE space_id = ?`,
           )
           .all(spaceId) as Array<{
@@ -1427,6 +1481,8 @@ async function runScanSpace(
           index_level_override?: string | null
           effective_index_level?: string
           parse_status?: string
+          out_of_scope_since?: number
+          out_of_scope_prev_level?: string
         }>)
       : []
     const existingByPath = new Map<
@@ -1439,13 +1495,16 @@ async function runScanSpace(
         index_level_override?: string | null
         effective_index_level?: string
         parse_status?: string
+        out_of_scope_since?: number
+        out_of_scope_prev_level?: string
       }
     >()
     for (const row of existingRows) existingByPath.set(row.rel_path, row)
     if (onlyRelRaw && scopedItems.length > 0) {
       const single = db
         .prepare(
-          `SELECT id, rel_path, mtime_ms, file_size, index_level_override, effective_index_level, parse_status
+          `SELECT id, rel_path, mtime_ms, file_size, index_level_override, effective_index_level, parse_status,
+                  out_of_scope_since, out_of_scope_prev_level
            FROM indexed_files WHERE space_id = ? AND rel_path = ?`,
         )
         .get(spaceId, scopedItems[0].relPath) as
@@ -1457,6 +1516,8 @@ async function runScanSpace(
             index_level_override?: string | null
             effective_index_level?: string
             parse_status?: string
+            out_of_scope_since?: number
+            out_of_scope_prev_level?: string
           }
         | undefined
       if (single) existingByPath.set(single.rel_path, single)
@@ -1632,7 +1693,13 @@ async function runScanSpace(
               error_msg: metaOnlyReason(policy, item.fileExt),
               updated_at: nowMs,
             })
-            deleteKbDocsForFile(db, skipId > 0 ? skipId : null, spaceId, item.relPath)
+            markFileOutOfScope(db, {
+              indexedFileId: skipId > 0 ? skipId : null,
+              spaceId,
+              relPath: item.relPath,
+              prevLevel: existing?.effective_index_level,
+              nowMs,
+            })
             result.skipped++
             continue
           }
@@ -1710,7 +1777,13 @@ async function runScanSpace(
               error_msg: metaOnlyReason(policy, item.fileExt),
               updated_at: nowMs,
             })
-            deleteKbDocsForFile(db, skipId > 0 ? skipId : null, spaceId, item.relPath)
+            markFileOutOfScope(db, {
+              indexedFileId: skipId > 0 ? skipId : null,
+              spaceId,
+              relPath: item.relPath,
+              prevLevel: existing?.effective_index_level,
+              nowMs,
+            })
             result.skipped++
             continue
           }
@@ -1776,7 +1849,7 @@ async function runScanSpace(
           continue
         }
 
-        // L1 meta_only（含不支持的格式、默认降级的图片与命中 .ragignore 的文档）：严禁写 kb_documents/解析/OCR/Embed
+        // L1 meta_only（含不支持的格式、默认降级的图片与命中 .ragignore 的文档）：软停用旧索引等待宽限期自动清理
         if (policy.level === 'meta_only' || isUnsupportedMetaOnlyExt(item.fileExt)) {
           const skipId = upsertIndexedFile(db, {
             space_id: spaceId,
@@ -1793,9 +1866,41 @@ async function runScanSpace(
             error_msg: metaOnlyReason(policy, item.fileExt),
             updated_at: nowMs,
           })
-          deleteKbDocsForFile(db, skipId > 0 ? skipId : null, spaceId, item.relPath)
+          markFileOutOfScope(db, {
+            indexedFileId: skipId > 0 ? skipId : null,
+            spaceId,
+            relPath: item.relPath,
+            prevLevel: existing?.effective_index_level,
+            nowMs,
+          })
           result.skipped++
           continue
+        }
+
+        // 宽限期内重新纳入 RAG 且原文件未变更：直接恢复 enabled=1（0 重解析/重向量成本）
+        if (
+          existing &&
+          !fileChanged &&
+          Number(existing.out_of_scope_since ?? 0) > 0 &&
+          (policy.level === 'text_only' || existing.out_of_scope_prev_level === 'full_rag')
+        ) {
+          const restored = restoreFileInScope(db, {
+            indexedFileId: Number(existing.id),
+            spaceId,
+            relPath: item.relPath,
+          })
+          if (restored > 0) {
+            db.prepare(
+              `UPDATE indexed_files SET status = 'indexed', effective_index_level = ?, parse_status = ?, error_msg = '', updated_at = ? WHERE id = ?`,
+            ).run(
+              policy.level,
+              policy.level === 'full_rag' ? 'indexed_l3' : 'indexed_l2',
+              nowMs,
+              Number(existing.id),
+            )
+            result.indexed++
+            continue
+          }
         }
 
         const parseOpts: ParseOptions = {
@@ -1955,6 +2060,11 @@ async function runScanSpace(
               } else {
                 insertDocumentWithChunks(db, docInput)
               }
+              restoreFileInScope(db, {
+                indexedFileId: indexedFileId > 0 ? indexedFileId : null,
+                spaceId,
+                relPath: item.relPath,
+              })
             } else {
               // ledger_inbox 模式不写知识库；若此前是 kb 模式留下的文档则清理
               deleteKbDocsForFile(db, indexedFileId > 0 ? indexedFileId : null, spaceId, item.relPath)

@@ -112,6 +112,8 @@ export interface IndexedFileRow {
   index_level_override?: IndexLevel | null
   effective_index_level?: IndexLevel
   parse_status?: FileParseStatus
+  out_of_scope_since?: number
+  out_of_scope_prev_level?: string
   error_msg: string
   updated_at: number
 }

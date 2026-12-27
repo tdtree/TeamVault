@@ -120,6 +120,7 @@ function addKbDocs(
         `SELECT id, space_id, title, category, source_path, updated_at, version_label, is_latest
            FROM kb_documents
           WHERE id IN (${ids.map(() => '?').join(', ')})
+            AND enabled = 1
             AND space_id IN (${allowedSpaceIds.map(() => '?').join(', ')})
             ${deptClause.sql}
             ${includeHistorical ? '' : 'AND is_latest = 1'}`,
@@ -138,6 +139,7 @@ function addKbDocs(
       `SELECT id, space_id, title, category, source_path, updated_at, version_label, is_latest
          FROM kb_documents
         WHERE space_id IN (${allowedSpaceIds.map(() => '?').join(', ')})
+          AND enabled = 1
           ${deptClause.sql}
           ${includeHistorical ? '' : 'AND is_latest = 1'}
           AND (title LIKE ? ESCAPE '\\' OR source_path LIKE ? ESCAPE '\\' OR category LIKE ? ESCAPE '\\')
@@ -683,6 +685,7 @@ function collectFastItems(
     // 2) kb_documents（SQL 过滤 + 部门零感知隔离 + LIMIT）
     try {
       const conds: string[] = [
+        'enabled = 1',
         `space_id IN (${allowedSpaceIds.map(() => '?').join(', ')})`,
       ]
       const params: unknown[] = [...allowedSpaceIds]
