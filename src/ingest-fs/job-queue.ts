@@ -1070,9 +1070,11 @@ function resolveEmbedFn(
   }
   try {
     const cfg = loadLlmConfig(db, opts.secretKey ?? null) as any
-    const v2EmbedProviders = Array.isArray(cfg?.modelConfigV2?.embed?.providers)
-      ? cfg.modelConfigV2.embed.providers
-      : Array.isArray(cfg?.embedProviders)
+    const v2EmbedProviders = Array.isArray(cfg?.modelConfigV2?.embed)
+      ? cfg.modelConfigV2.embed
+      : Array.isArray(cfg?.modelConfigV2?.embed?.providers)
+        ? cfg.modelConfigV2.embed.providers
+        : Array.isArray(cfg?.embedProviders)
         ? cfg.embedProviders
         : []
     const hasV2Embed = v2EmbedProviders.some(
@@ -1317,6 +1319,7 @@ async function processBlobImport(
     if (mode === 'ledger_inbox' || mode === 'both') {
       try {
         const callback = createNasLedgerCallback(db, {
+          dataDir: opts.dataDir,
           llm: opts.llm,
           fetchImpl: opts.fetchImpl,
           secretKey: opts.secretKey,
@@ -1474,6 +1477,7 @@ async function processSpaceScan(
   const spaceId = asId(job.space_id)
   if (spaceId === null) throw new Error('空间扫描任务缺少空间编号')
   const callback = createNasLedgerCallback(db, {
+    dataDir: opts.dataDir,
     llm: opts.llm,
     fetchImpl: opts.fetchImpl,
     secretKey: opts.secretKey,
@@ -1525,6 +1529,7 @@ async function processFileReindex(
   }
 
   const callback = createNasLedgerCallback(db, {
+    dataDir: opts.dataDir,
     llm: opts.llm,
     fetchImpl: opts.fetchImpl,
     secretKey: opts.secretKey,

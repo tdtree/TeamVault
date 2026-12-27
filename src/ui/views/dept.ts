@@ -89,6 +89,8 @@ async function loadContractPreview(container){
 }
 function renderPanel(container){
   var panel=$('#dpPanel',container);if(!panel||!dp.dept)return;
+  panel.ondblclick=null;
+  panel.onclick=null;
   var plugin=dp.tab;
   if(!plugin){panel.innerHTML='<div class="tv-card tv-muted">该部门尚未启用任何业务插件，请联系管理员在设置页勾选。</div>';return}
   if(plugin==='_board'&&TV.deptBoard&&TV.deptBoard.panel){TV.deptBoard.panel(panel,dp.dept);return}
@@ -131,7 +133,7 @@ function renderHeader(root){
     +'<span style="flex:1"></span>'
     +'<label class="tv-row" style="display:flex;gap:6px;align-items:center"><span class="tv-muted">切换部门</span>'
     +'<select class="tv-select" id="dpSwitch">'+options+'</select></label>'
-    +'<button type="button" class="tv-btn tv-btn-primary" id="dpMemoryBtn">'+ic('brain','记')+' 部门记忆</button>'
+    +'<button type="button" class="tv-btn tv-btn-primary" id="dpMemoryBtn">'+ic('memory','记')+' 部门记忆</button>'
     +'</div></div>'
     +'<div class="tv-card" style="background:var(--card)">'
     +'<div class="tv-tabs" id="dpTabs"></div>'

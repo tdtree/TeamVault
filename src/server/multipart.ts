@@ -130,6 +130,9 @@ export async function parseMultipartToFiles(
         limits: {
           fileSize: maxFileBytes,
           fieldSize: maxFieldBytes,
+          files: 100,
+          fields: 200,
+          parts: 300,
         },
       })
     } catch (err: any) {
@@ -188,7 +191,7 @@ export async function parseMultipartToFiles(
       fail(new MultipartError('上传请求已中断', 400, 'MULTIPART_ABORTED'))
     }
     const onReqClose = (): void => {
-      if (!parserFinished && !settled) {
+      if (!parserFinished && !settled && !req.complete && !req.readableEnded) {
         fail(new MultipartError('multipart 请求体不完整', 400))
       }
     }
@@ -324,6 +327,9 @@ export async function parseMultipart(
         limits: {
           fileSize: maxFileBytes,
           fieldSize: maxFieldBytes,
+          files: 100,
+          fields: 200,
+          parts: 300,
         },
       })
     } catch (err: any) {
@@ -367,7 +373,9 @@ export async function parseMultipart(
     const onReqError = (err: Error): void => fail(err)
     const onReqAborted = (): void => fail(new MultipartError('上传请求已中断', 400, 'MULTIPART_ABORTED'))
     const onReqClose = (): void => {
-      if (!parserFinished && !settled) fail(new MultipartError('multipart 请求体不完整', 400))
+      if (!parserFinished && !settled && !req.complete && !req.readableEnded) {
+        fail(new MultipartError('multipart 请求体不完整', 400))
+      }
     }
 
     bb.on('field', (name, value, info) => {

@@ -3,7 +3,8 @@ import { basename } from 'node:path'
 import { Readable } from 'node:stream'
 import type { Db } from '../ledger/db.js'
 import { writeAuditLog } from '../ledger/db.js'
-import { createDraft, updateDraftContent } from '../ledger/drafts.js'
+import { confirmDraft, createDraft, updateDraftContent } from '../ledger/drafts.js'
+import { exportAiLedgerWorkbooks, isAiAutoCommitEnabled } from '../ledger/ai-ledger-export.js'
 import { todayDateString } from '../ledger/queries.js'
 import { scoreContractsForRecord } from '../ledger/matcher.js'
 import { saveBlobStream, sha256Buffer } from '../perf/stream-blob.js'
@@ -39,6 +40,8 @@ export interface IngestOptions {
   department?: string
   /** 是否允许生成字段不全的草稿（chat/upload 默认 true，nas_auto 默认 false） */
   allowIncomplete?: boolean
+  /** 数据目录（用于 AI 自动直写台账时同步导出 Excel 到 data/ai-ledger/） */
+  dataDir?: string
 }
 
 export interface IngestResult {
@@ -65,6 +68,7 @@ export interface ExtractTextInput {
   fileName?: string
   department?: string
   allowIncomplete?: boolean
+  dataDir?: string
 }
 
 export interface IngestFileInput {
@@ -121,6 +125,8 @@ const DEFAULT_DATA_DIR = 'data'
 function resolveDataDir(explicit?: string): string {
   const explicitTrim = typeof explicit === 'string' ? explicit.trim() : ''
   if (explicitTrim) return explicitTrim
+  const envMain = typeof process.env.DATA_DIR === 'string' ? process.env.DATA_DIR.trim() : ''
+  if (envMain) return envMain
   const envDir = typeof process.env.TEAMVAULT_DATA_DIR === 'string' ? process.env.TEAMVAULT_DATA_DIR.trim() : ''
   return envDir || DEFAULT_DATA_DIR
 }
@@ -477,6 +483,65 @@ export async function extractLedgerFromText(
     /* 审计失败不影响草稿返回 */
   }
 
+  // 若开启 AI 自动直写正式台账：字段齐全且无重复警告时直接确认入账并导出 Excel 到专用目录 data/ai-ledger/
+  if (isAiAutoCommitEnabled(db)) {
+    const dupWarn = String(draft.duplicate_warning ?? '').trim()
+    if (validated.missing_fields.length === 0 && !dupWarn) {
+      try {
+        const committed = confirmDraft(db, Number(draft.id), { username: 'ai_auto' })
+        const exportDir = resolveDataDir(input.dataDir || opts?.dataDir)
+        let exportOk = false
+        try {
+          exportAiLedgerWorkbooks(db, exportDir)
+          exportOk = true
+        } catch (expErr: any) {
+          try {
+            writeAuditLog(db, {
+              username: 'ai_auto',
+              action: 'ai_auto_export_failed',
+              target_type: 'ai_ledger',
+              target_id: draft.id,
+              summary: `AI 自动入账已写入正式台账，但导出 Excel 失败：${String(expErr?.message ?? expErr)}`,
+            })
+          } catch {
+            /* ignore */
+          }
+        }
+        try {
+          writeAuditLog(db, {
+            username: 'ai_auto',
+            action: 'ai_auto_commit',
+            target_type: 'pending_draft',
+            target_id: draft.id,
+            summary: `AI 自动直写正式台账：${RECORD_LABEL[recordType] ?? recordType} #${committed.record_id}（来源：${input.source_origin}）`,
+            snapshot: {
+              record_type: recordType,
+              source_origin: input.source_origin,
+              committed_record_id: committed.record_id,
+              export_ok: exportOk,
+            },
+          })
+        } catch {
+          /* ignore */
+        }
+        ;(draft as any).status = 'confirmed'
+        ;(draft as any).confirmed_record_id = committed.record_id
+        ;(draft as any).auto_committed = true
+        ;(draft as any).committed_record_type = committed.record_type
+        ;(draft as any).committed_record_id = committed.record_id
+        ;(draft as any).export_ok = exportOk
+      } catch (autoErr: any) {
+        ;(draft as any).auto_committed = false
+        ;(draft as any).auto_commit_skipped_reason = String(autoErr?.message ?? autoErr)
+      }
+    } else {
+      ;(draft as any).auto_committed = false
+      ;(draft as any).auto_commit_skipped_reason = dupWarn
+        ? `存在疑似重复警告（${dupWarn}），已转入待确认`
+        : '存在缺失必填项，已转入待确认'
+    }
+  }
+
   return {
     draft,
     skipped: false,
@@ -747,6 +812,7 @@ export async function ingestFileBuffer(
       created_by: input.created_by,
       hints: input.hints,
       fileName: filename,
+      dataDir,
     },
     opts,
   )
@@ -780,6 +846,7 @@ export async function ingestNasCandidate(
       created_by: textOf(opts?.userName) || 'nas_scanner',
       hints: input.hints,
       fileName: relPath ? basename(relPath) : undefined,
+      dataDir: opts?.dataDir,
     },
     opts,
   )

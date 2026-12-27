@@ -265,11 +265,21 @@ TV.openFileExplorer = function(spaceId, opts){
     + '<div class="tv-explorer-bar" style="border-top:1px solid var(--border);border-bottom:none">'
     + '<span class="tv-muted" data-fx-count></span>'
     + '<span style="flex:1"></span><span class="tv-muted">双击文件夹进入，双击文件预览</span></div></div>';
-  var content = TV.modal(o.spaceName ? ('文件浏览 · ' + String(o.spaceName)) : '文件浏览', html);
+  var oldOv = document.getElementById('tv-explorer-overlay');
+  if (oldOv && oldOv.parentNode) oldOv.parentNode.removeChild(oldOv);
+  var ov = document.createElement('div');
+  ov.id = 'tv-explorer-overlay';
+  ov.style.cssText = 'position:fixed;inset:0;z-index:88;display:flex;align-items:center;justify-content:center;padding:12px';
+  ov.innerHTML = '<div class="tv-modal-mask" data-fx-close="1"></div>'
+    + '<div class="tv-modal tv-explorer-modal" role="dialog" aria-modal="true" style="margin:0">'
+    + '<div class="tv-modal-head"><div class="tv-modal-title">' + esc(o.spaceName ? ('文件浏览 · ' + String(o.spaceName)) : '文件浏览') + '</div>'
+    + '<button type="button" class="tv-btn tv-btn-ghost" data-fx-close="1" aria-label="关闭">×</button></div>'
+    + '<div class="tv-modal-body" style="padding:0">' + html + '</div></div>';
+  document.body.appendChild(ov);
+  var content = ov.querySelector('.tv-modal-body');
   if (!content) return;
-  var modal = content.closest ? content.closest('.tv-modal') : null;
-  if (modal) modal.classList.add('tv-explorer-modal');
-  content.style.padding = '0';
+  var closeBtns = ov.querySelectorAll('[data-fx-close]');
+  for (var ci = 0; ci < closeBtns.length; ci++) closeBtns[ci].onclick = function(){ TV.fileExplorerClose(); };
   F = { sid: sid, prefix: String(o.lanPathPrefix || ''), path: initPath, view: 'list', filter: '',
     selected: '', highlight: highlight, dirs: [], files: [], el: content, onPick: (typeof o.onPick === 'function' ? o.onPick : null) };
   content.onclick = onContentClick;
@@ -279,6 +289,10 @@ TV.openFileExplorer = function(spaceId, opts){
   if (input) input.oninput = function(){ if (F) { F.filter = String(input.value || ''); render(); } };
   load(initPath);
 };
-TV.fileExplorerClose = function(){ F = null; };
+TV.fileExplorerClose = function(){
+  F = null;
+  var ov = document.getElementById('tv-explorer-overlay');
+  if (ov && ov.parentNode) ov.parentNode.removeChild(ov);
+};
 })();
 `

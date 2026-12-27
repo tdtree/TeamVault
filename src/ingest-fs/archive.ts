@@ -300,8 +300,11 @@ function parse7zListOutput(stdout: string): { entries: ArchiveEntry[]; encrypted
 async function listSevenZipEntries(archivePath: string, format: string): Promise<ArchiveListResult> {
   const bin = find7zBinary()
   if (!bin) return { entries: [], encrypted: false, format, error: '7Z_UNAVAILABLE' }
+  if (archivePath.startsWith('-') || archivePath.startsWith('@')) {
+    return { entries: [], encrypted: false, format, error: 'INVALID_ARCHIVE_PATH' }
+  }
   try {
-    const { stdout } = await execFileAsync(bin, ['l', '-slt', archivePath], {
+    const { stdout } = await execFileAsync(bin, ['l', '-slt', '--', archivePath], {
       maxBuffer: 8 * 1024 * 1024,
       timeout: SEVEN_ZIP_TIMEOUT_MS,
       windowsHide: true,
@@ -319,8 +322,17 @@ async function listSevenZipEntries(archivePath: string, format: string): Promise
 function extractSevenZipEntry(archivePath: string, innerPath: string, maxEntryBytes: number): Promise<Buffer> {
   const bin = find7zBinary()
   if (!bin) return Promise.reject(new Error('7Z_UNAVAILABLE'))
+  // 防止 7z 将以 '-' 或 '@' 开头的条目名/压缩包路径误解析为命令行开关或 listfile
+  if (
+    archivePath.startsWith('-') ||
+    archivePath.startsWith('@') ||
+    innerPath.startsWith('-') ||
+    innerPath.startsWith('@')
+  ) {
+    return Promise.reject(new Error('非法的压缩包路径或条目名'))
+  }
   return new Promise((resolve, reject) => {
-    const child = spawn(bin, ['e', '-so', archivePath, innerPath], {
+    const child = spawn(bin, ['e', '-so', '--', archivePath, innerPath], {
       stdio: ['ignore', 'pipe', 'pipe'],
       windowsHide: true,
     })
@@ -387,20 +399,22 @@ export async function listArchiveEntries(
     if (hasWorkerBinary()) {
       try {
         const { data } = await runWorkerJson<{
-          entries: Array<{ path: string; size: number; compressed: number; is_dir: boolean }>
+          entries: Array<{ path: string; size: number; compressed: number; is_dir: boolean; encrypted?: boolean }>
+          encrypted?: boolean
           truncated: boolean
         }>(
           ['archive-list', archivePath, '--max-entries', String(maxEntries)],
           { pool: 'preview', timeoutMs: 20_000, maxStdoutBytes: 4 * 1024 * 1024 },
         )
+        const entries = (data?.entries ?? []).map((e) => ({
+          innerPath: String(e.path ?? '').replace(/\\/g, '/'),
+          size: Number(e.size) || 0,
+          encrypted: Boolean(e.encrypted),
+          isDirectory: Boolean(e.is_dir),
+        }))
         return {
-          entries: (data?.entries ?? []).map((e) => ({
-            innerPath: String(e.path ?? '').replace(/\\/g, '/'),
-            size: Number(e.size) || 0,
-            encrypted: false,
-            isDirectory: Boolean(e.is_dir),
-          })),
-          encrypted: false,
+          entries,
+          encrypted: Boolean(data?.encrypted) || entries.some((e) => e.encrypted),
           format,
         }
       } catch (err: any) {

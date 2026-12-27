@@ -80,7 +80,7 @@ function stBackupRowHtml(b){
   var name=b.filename||b.name||b.file||'备份文件';
   var size=Number(b.size||b.size_bytes||0);
   var when=b.created_at||b.createdAt||b.mtime||b.updated_at||null;
-  var html='<div class="tv-row" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:4px 0;border-bottom:1px solid #F1F5F9">';
+  var html='<div class="tv-row" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:4px 0;border-bottom:1px solid var(--border)">';
   html+='<span>'+esc(name)+'</span><span class="tv-muted">'+esc(stFmtSize(size))+'</span>';
   html+='<span class="tv-muted">'+esc(when?fmtTime(when):'')+'</span>';
   html+='</div>';
@@ -98,10 +98,60 @@ async function stLoadBackups(){
   }
 }
 
+function stRenderAiLedger(data){
+  data=data||{};
+  var chk=$('#stAiAutoLedger');if(chk)chk.checked=Boolean(data.enabled);
+  var hint=$('#stAiLedgerHint');
+  if(hint)hint.textContent='保存目录：'+(data.dir||'data/ai-ledger')+(data.enabled?' · 当前已开启':' · 当前已关闭');
+  var box=$('#stAiLedgerFiles');if(!box)return;
+  var files=Array.isArray(data.files)?data.files:[];
+  if(!files.length){box.innerHTML='<p class="tv-muted">尚未生成导出文件，点击「立即刷新导出 Excel」即可生成全套台账。</p>';return}
+  box.innerHTML=files.map(function(f){
+    var name=String(f.name||'');
+    return '<div class="tv-row" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:4px 0;border-bottom:1px solid var(--border)">'
+      +'<span style="flex:1">'+esc(name)+'</span>'
+      +'<span class="tv-muted">'+esc(stFmtSize(f.size))+'</span>'
+      +'<span class="tv-muted">'+esc(f.mtimeMs?fmtTime(f.mtimeMs):'')+'</span>'
+      +'<a class="tv-btn tv-btn-ghost tv-btn-sm" href="/api/ai-ledger/download?name='+encodeURIComponent(name)+'" download>下载</a>'
+      +'</div>';
+  }).join('');
+}
+async function stLoadAiLedger(){
+  try{
+    var res=await TV.api('GET','/api/ai-ledger');
+    stRenderAiLedger(res);
+  }catch(e){
+    var box=$('#stAiLedgerFiles');
+    if(box)box.innerHTML='<p class="tv-muted">加载导出目录失败：'+esc((e&&e.message)||'请重试')+'</p>';
+  }
+}
+async function stSaveAiLedger(btn){
+  var chk=$('#stAiAutoLedger');
+  var enabled=Boolean(chk&&chk.checked);
+  if(btn){btn.disabled=true;btn.textContent='保存中…'}
+  try{
+    var res=await TV.api('PUT','/api/ai-ledger/config',{enabled:enabled});
+    stRenderAiLedger(res);
+    TV.toast(enabled?'已开启 AI 自动直写正式台账':'已关闭 AI 自动直写正式台账','ok');
+  }catch(e){TV.toast((e&&e.message)||'保存失败','err')}
+  if(btn){btn.disabled=false;btn.textContent='保存开关'}
+}
+async function stExportAiLedgerNow(btn){
+  if(btn){btn.disabled=true;btn.textContent='导出中…'}
+  try{
+    var res=await TV.api('POST','/api/ai-ledger/export',{});
+    stRenderAiLedger({enabled:Boolean(($('#stAiAutoLedger')||{}).checked),dir:(res&&res.dir)||'data/ai-ledger',files:(res&&res.files)||[]});
+    TV.toast('已刷新导出 '+((res&&res.files)||[]).length+' 个 Excel 台账文件','ok');
+  }catch(e){TV.toast((e&&e.message)||'导出失败','err')}
+  if(btn){btn.disabled=false;btn.textContent='立即刷新导出 Excel'}
+}
+
 function stWireAdmin(){
   if(typeof stWireAi==='function')stWireAi();
   var saveRemind=$('#stSaveRemind');if(saveRemind)saveRemind.onclick=function(){stSaveRemind()};
   var tWh=$('#stTestWebhook');if(tWh)tWh.onclick=function(){stRunTest('webhook',tWh)};
+  var sAi=$('#stSaveAiLedger');if(sAi)sAi.onclick=function(){stSaveAiLedger(sAi)};
+  var eAi=$('#stExportAiLedger');if(eAi)eAi.onclick=function(){stExportAiLedgerNow(eAi)};
 }
 
 async function stLoadSettings(){

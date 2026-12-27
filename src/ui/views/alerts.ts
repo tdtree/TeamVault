@@ -195,14 +195,14 @@ function renderBody(){
 async function loadAlerts(){
   if(alState.loading)return;
   alState.loading=true;
-  var box=$('#alBody');
-  if(box&&!alState.data)box.innerHTML='<div class="tv-card tv-muted">正在加载预警汇总…</div>';
+  var list=$('#alList');
+  if(list&&!alState.data){list.hidden=false;list.innerHTML='<div class="tv-card tv-muted">正在加载预警汇总…</div>';}
   try{
     var res=await TV.api('GET','/api/alerts/summary');
     alState.data=res||{};
     renderBody();
   }catch(e){
-    if(box)box.innerHTML='<div class="tv-card tv-error">预警加载失败：'+esc(e.message||'请稍后重试')+'</div>';
+    if(list){list.hidden=false;list.innerHTML='<div class="tv-card tv-error">预警加载失败：'+esc(e.message||'请稍后重试')+'</div>';}
   }
   alState.loading=false;
 }

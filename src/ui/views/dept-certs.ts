@@ -54,7 +54,7 @@ function kpiHtml(){
 function certTableHtml(rows){
   var pending=rows.filter(function(r){return Number(r.needs_review)===1||r.entity_relation==='unknown'}).length;
   var banner=(wb.sheet==='certs_pending'&&pending&&canEdit())
-    ?'<div class="tv-row" style="gap:8px;padding:7px 10px;background:#FEF2F2;border-bottom:1px solid #FECACA;flex-wrap:wrap">'
+    ?'<div class="tv-row" style="gap:8px;padding:7px 10px;background:var(--red-soft);border-bottom:1px solid var(--border-strong);flex-wrap:wrap">'
       +'<b style="color:var(--red)">有 '+pending+' 条证照暂未判断归属关系</b><span class="tv-muted">直接用一句话告诉系统哪些是本公司、分包商或合作单位。</span>'
       +'<button type="button" class="tv-btn tv-btn-primary tv-btn-sm" data-ct-guide="1">白话引导归类</button></div>':'';
   var h=banner+'<table class="tv-table tv-table-dense"><thead><tr><th class="tv-sticky-col">证照名称</th><th>持有主体</th><th>归属关系</th><th>证照编号</th><th class="num">到期日</th><th>判断依据</th><th>状态</th><th>操作</th></tr></thead><tbody>';
@@ -187,7 +187,8 @@ function renderWorkbook(container){
     pb.disabled=true;pb.textContent='打包中…';
     try{
       var res=await fetch('/api/certs/pack-zip',{method:'POST',headers:{'Content-Type':'application/json'},credentials:'same-origin',body:JSON.stringify({companyCertIds:cids,registeredStaffIds:sids,watermarkText:wm})});
-      if(!res.ok)throw new Error('打包失败');
+      if(res.status===401){TV.toast('登录已失效，请重新登录','err');if(TV.refreshMe)TV.refreshMe().catch(function(){});return;}
+      if(!res.ok){var em='打包失败';try{var ej=await res.json();if(ej&&(ej.error||ej.message))em=ej.error||ej.message;}catch(xe){}throw new Error(em);}
       var bin=await res['bl'+'ob'](),url=URL.createObjectURL(bin),a=document.createElement('a');
       a.href=url;a.download='certs-pack.zip';a.style.display='none';document.body.appendChild(a);a.click();
       setTimeout(function(){if(a.parentNode)a.parentNode.removeChild(a);try{URL.revokeObjectURL(url)}catch(e){}},800);
@@ -231,13 +232,13 @@ function openPanel(kind,container){
     var sh=tg.closest('[data-cw-sh]');if(sh){wb.sheet=sh.getAttribute('data-cw-sh');renderWorkbook(container);return}
     if(tg.closest('[data-ct-guide]')){G().openGuideModal({certs:wb.certs,onDone:function(){loadAll(container)}});return}
     var epd=tg.closest('[data-ep-del]');
-    if(epd){TV.confirmDialog('删除规则','确定删除该单位关系规则吗？').then(function(y){if(y)TV.api('DELETE','/api/entity-profiles/'+epd.getAttribute('data-ep-del')).then(function(){TV.toast('已删除','ok');loadAll(container)})});return}
+    if(epd&&!epd.disabled){TV.confirmDialog('删除规则','确定删除该单位关系规则吗？').then(function(y){if(!y)return;epd.disabled=true;TV.api('DELETE','/api/entity-profiles/'+encodeURIComponent(epd.getAttribute('data-ep-del'))).then(function(){TV.toast('已删除','ok');loadAll(container)}).catch(function(e){epd.disabled=false;TV.toast((e&&e.message)||'删除失败','err')})});return}
     var list=wb.sheet==='registered_staff'?wb.staff:(wb.sheet==='employees'?wb.emps:wb.certs);
     var fk=wb.sheet==='registered_staff'?'registered_staff':(wb.sheet==='employees'?'employees':'company_certs');
     var rb=tg.closest('[data-ct-renew]');if(rb){var rr=list.filter(function(x){return Number(x.id)===Number(rb.getAttribute('data-ct-renew'))})[0];if(rr)openRenew(wb.sheet,rr,function(){loadAll(container)});return}
     var vb=tg.closest('[data-ct-ver]');if(vb){var vr=list.filter(function(x){return Number(x.id)===Number(vb.getAttribute('data-ct-ver'))})[0];if(vr)openVersions(wb.sheet,vr);return}
     var eb=tg.closest('[data-ct-edit]');if(eb){var er=list.filter(function(x){return Number(x.id)===Number(eb.getAttribute('data-ct-edit'))})[0];if(er)openForm(fk,er,function(){loadAll(container)});return}
-    var db=tg.closest('[data-ct-del]');if(db){TV.confirmDialog('删除记录','确定删除该条记录吗？').then(function(y){if(y)TV.api('DELETE',FORM_SPEC[fk].api+'/'+db.getAttribute('data-ct-del')).then(function(){TV.toast('已删除','ok');loadAll(container)})})}
+    var db=tg.closest('[data-ct-del]');if(db&&!db.disabled){TV.confirmDialog('删除记录','确定删除该条记录吗？').then(function(y){if(!y)return;db.disabled=true;TV.api('DELETE',FORM_SPEC[fk].api+'/'+encodeURIComponent(db.getAttribute('data-ct-del'))).then(function(){TV.toast('已删除','ok');loadAll(container)}).catch(function(e){db.disabled=false;TV.toast((e&&e.message)||'删除失败','err')})})}
   };
   loadAll(container);
 }

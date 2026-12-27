@@ -75,7 +75,8 @@ ENV TZ=Asia/Shanghai \
     PORT=3800 \
     TV_WORKER_BIN="/usr/local/bin/tv-worker" \
     TV_WORKER_MAX_CONCURRENCY=2 \
-    TV_TMP_DIR="/tmp/tv-work"
+    TV_TMP_DIR="/tmp/tv-work" \
+    TMPDIR="/tmp/tv-work"
 
 COPY --from=rust-builder /build/tv-worker/target/release/tv-worker /usr/local/bin/tv-worker
 COPY --from=node-builder /app/package.json ./package.json

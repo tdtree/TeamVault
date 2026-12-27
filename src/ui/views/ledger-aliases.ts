@@ -13,7 +13,7 @@ function lgAliasRowHtml(a){
 function lgAliasEditRowHtml(a){
   var id=esc(a.id);
   var type=a.entity_type==='internal_entity'?'internal_entity':'customer';
-  var html='<tr data-alias-edit-row="'+id+'" style="background:#EEF4FF">';
+  var html='<tr data-alias-edit-row="'+id+'" style="background:var(--surface-2)">';
   html+='<td><input class="tv-input" data-af="alias_name" value="'+esc(a.alias_name||'')+'" style="width:100%;min-width:110px" placeholder="客户简称"></td>';
   html+='<td><input class="tv-input" data-af="canonical_name" value="'+esc(a.canonical_name||'')+'" style="width:100%;min-width:140px" placeholder="标准全称"></td>';
   html+='<td><select class="tv-select" data-af="entity_type" style="width:100%;min-width:90px">'

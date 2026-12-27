@@ -43,7 +43,7 @@ function stActionLabel(a){
 }
 
 function stFeedbackRowHtml(f){
-  var html='<div class="tv-row" data-fb-id="'+esc(f.id)+'" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:6px 0;border-bottom:1px solid #F1F5F9">';
+  var html='<div class="tv-row" data-fb-id="'+esc(f.id)+'" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:6px 0;border-bottom:1px solid var(--border)">';
   html+='<b>'+esc(f.question||'（未记录提问内容）')+'</b>';
   if(f.note)html+='<span class="tv-muted">补充：'+esc(f.note)+'</span>';
   html+='<span class="tv-muted">'+esc(f.username||'')+' · '+esc(fmtTime(f.created_at))+'</span>';

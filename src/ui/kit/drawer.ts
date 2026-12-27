@@ -116,18 +116,21 @@ function jobsSectionHtml(jobRes){
   }
   return html + '</div>';
 }
+function canManageKb(){ return TV.can ? (TV.can('is_admin') || TV.can('can_manage_kb')) : false; }
 function issueRow(spaceId, kind, f){
   var isCapped = kind === 'capped';
   var badge = isCapped ? '超页待手动识字' : '加密跳过';
-  var html = '<div class="tv-row" style="padding:5px 0;border-bottom:1px solid #F1F5F9;align-items:center">'
+  var html = '<div class="tv-row" style="padding:5px 0;border-bottom:1px solid var(--border);align-items:center">'
     + '<span class="tv-badge amber">' + badge + '</span>'
     + '<span style="flex:1;word-break:break-all">' + esc(relLabel(f.rel_path)) + '</span>';
-  if(isCapped){
-    html += '<button type="button" class="tv-btn tv-btn-primary tv-btn-sm" data-pg-file="' + esc(f.id)
-      + '" data-pg-space="' + esc(spaceId) + '">手动识字</button> '
-      + '<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-pg-l1="' + esc(f.id) + '">转L1</button>';
-  }else{
-    html += '<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-pg-l1="' + esc(f.id) + '">消提示</button>';
+  if(canManageKb()){
+    if(isCapped){
+      html += '<button type="button" class="tv-btn tv-btn-primary tv-btn-sm" data-pg-file="' + esc(f.id)
+        + '" data-pg-space="' + esc(spaceId) + '">手动识字</button> '
+        + '<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-pg-l1="' + esc(f.id) + '">转L1</button>';
+    }else{
+      html += '<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-pg-l1="' + esc(f.id) + '">消提示</button>';
+    }
   }
   return html + '</div>';
 }
@@ -160,7 +163,7 @@ function renderDrawer(snap){
   var issuesTotal = Number((snap && snap.issuesTotal !== undefined) ? snap.issuesTotal : issues.length);
   html += '<div class="tv-drawer-section"><div class="tv-row" style="justify-content:space-between;align-items:center;margin-bottom:6px">'
     + '<h4 style="margin:0">需要人工处理的文件' + (issuesTotal > 0 ? ('（共 ' + issuesTotal + '）') : '') + '</h4>'
-    + (issuesTotal > 0 ? '<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" id="tvIssuesBatchBtn">批量一键处理</button>' : '')
+    + (issuesTotal > 0 && canManageKb() ? '<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" id="tvIssuesBatchBtn">批量一键处理</button>' : '')
     + '</div>';
   if(!issues.length){
     html += '<p class="tv-muted">暂时没有加密跳过或超页待识字的文件。</p>';
@@ -202,7 +205,7 @@ function renderDrawer(snap){
     var spaceId = fileBtn.getAttribute('data-pg-space');
     var fileId = fileBtn.getAttribute('data-pg-file');
     fileBtn.disabled = true; fileBtn.textContent = '识别中…';
-    TV.api('POST','/api/spaces/' + spaceId + '/files/' + fileId + '/reindex', {}).then(function(){
+    TV.api('POST','/api/spaces/' + encodeURIComponent(String(spaceId || '')) + '/files/' + encodeURIComponent(String(fileId || '')) + '/reindex', {}).then(function(){
       TV.toast('已重新解析该文件','ok');
       if(openFlag) loadDrawer();
     }).catch(function(e){

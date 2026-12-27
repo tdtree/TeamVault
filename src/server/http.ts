@@ -176,6 +176,11 @@ function readJsonBody(req: IncomingMessage, maxBytes = MAX_JSON_BODY_BYTES): Pro
       resolve({})
       return
     }
+    const ct = String(req.headers['content-type'] ?? '').trim().toLowerCase()
+    if (ct && (ct.startsWith('text/plain') || ct.startsWith('application/x-www-form-urlencoded'))) {
+      reject(new HttpFailure(415, '请求体 Content-Type 必须为 application/json'))
+      return
+    }
     let settled = false
     let total = 0
     const chunks: Buffer[] = []
@@ -242,6 +247,9 @@ function sendJson(
     res.statusCode = status
     res.setHeader('Content-Type', 'application/json; charset=utf-8')
     res.setHeader('Cache-Control', 'no-store')
+    res.setHeader('X-Content-Type-Options', 'nosniff')
+    res.setHeader('X-Frame-Options', 'SAMEORIGIN')
+    res.setHeader('Referrer-Policy', 'same-origin')
     if (headers) {
       for (const [k, v] of Object.entries(headers)) res.setHeader(k, v)
     }
@@ -439,6 +447,55 @@ async function pathIsFile(p: string): Promise<boolean> {
   }
 }
 
+const ACTIVE_INLINE_EXTS = new Set(['.html', '.htm', '.xhtml', '.svg', '.xml', '.js', '.mjs', '.css'])
+const SAFE_INLINE_MIMES = new Set([
+  'application/pdf',
+  'image/png',
+  'image/jpeg',
+  'image/webp',
+  'image/gif',
+  'image/bmp',
+  'text/plain',
+  'text/csv',
+  'text/markdown',
+  'text/yaml',
+  'application/json',
+])
+
+function resolveSafePreviewPolicy(
+  contentType: string,
+  filename: string,
+  requested: 'inline' | 'attachment',
+): { contentType: string; disposition: 'inline' | 'attachment'; sandbox: boolean } {
+  const ext = extname(filename).toLowerCase()
+  const baseMime = String(contentType || '').split(';')[0].trim().toLowerCase()
+  const isActiveExt = ACTIVE_INLINE_EXTS.has(ext)
+  const isActiveMime =
+    baseMime === 'text/html' ||
+    baseMime === 'application/xhtml+xml' ||
+    baseMime === 'image/svg+xml' ||
+    baseMime === 'application/xml' ||
+    baseMime === 'text/xml' ||
+    baseMime === 'text/javascript' ||
+    baseMime === 'application/javascript'
+  if (isActiveExt || isActiveMime) {
+    return {
+      contentType: contentType || 'application/octet-stream',
+      disposition: 'attachment',
+      sandbox: true,
+    }
+  }
+  const isSafeInlineMime =
+    SAFE_INLINE_MIMES.has(baseMime) ||
+    baseMime.startsWith('video/') ||
+    baseMime.startsWith('audio/')
+  return {
+    contentType,
+    disposition: requested,
+    sandbox: baseMime !== 'application/pdf' || !isSafeInlineMime,
+  }
+}
+
 // 支持 HTTP Range (206 Partial Content) 的流式输出，确保视频/音频拖拽播放丝滑
 async function streamFileWithRange(
   ctx: ApiContext,
@@ -449,13 +506,23 @@ async function streamFileWithRange(
   filename: string,
 ): Promise<void> {
   const res = ctx.res
-  res.setHeader('Content-Type', contentType)
+  const safe = resolveSafePreviewPolicy(contentType, filename, disposition)
+  res.setHeader('Content-Type', safe.contentType)
   res.setHeader('Accept-Ranges', 'bytes')
-  res.setHeader('Content-Disposition', contentDisposition(disposition, filename))
+  res.setHeader('Content-Disposition', contentDisposition(safe.disposition, filename))
   res.setHeader('X-Content-Type-Options', 'nosniff')
+  res.setHeader('X-Frame-Options', 'SAMEORIGIN')
+  res.setHeader('Referrer-Policy', 'same-origin')
+  if (safe.sandbox) res.setHeader('Content-Security-Policy', "sandbox; default-src 'none'")
+  if ((ctx.req.method ?? 'GET').toUpperCase() === 'HEAD') {
+    res.statusCode = 200
+    res.setHeader('Content-Length', String(totalSize))
+    res.end()
+    return
+  }
 
   const rangeHeader = String(ctx.req.headers.range ?? '').trim()
-  if (disposition === 'inline' && rangeHeader && totalSize > 0) {
+  if (safe.disposition === 'inline' && rangeHeader && totalSize > 0) {
     const m = /^bytes=(\d*)-(\d*)$/i.exec(rangeHeader)
     if (m) {
       let start = m[1] ? Number(m[1]) : 0
@@ -523,12 +590,19 @@ async function streamArchiveEntryToResponse(
         throw ctx.fail(400, `提取压缩包内文件失败：${msg}`)
       }
       try {
+        const safe = resolveSafePreviewPolicy(mimeOf(innerName), innerName, disposition)
         ctx.res.statusCode = 200
-        ctx.res.setHeader('Content-Type', mimeOf(innerName))
+        ctx.res.setHeader('Content-Type', safe.contentType)
         ctx.res.setHeader('Content-Length', String(extracted.size))
-        ctx.res.setHeader('Content-Disposition', contentDisposition(disposition, innerName))
+        ctx.res.setHeader('Content-Disposition', contentDisposition(safe.disposition, innerName))
         ctx.res.setHeader('X-Content-Type-Options', 'nosniff')
-        await pipeline(createReadStream(extracted.tmpPath), ctx.res)
+        ctx.res.setHeader('X-Frame-Options', 'SAMEORIGIN')
+        if (safe.sandbox) ctx.res.setHeader('Content-Security-Policy', "sandbox; default-src 'none'")
+        if ((ctx.req.method ?? 'GET').toUpperCase() === 'HEAD') {
+          ctx.res.end()
+        } else {
+          await pipeline(createReadStream(extracted.tmpPath), ctx.res)
+        }
       } finally {
         extracted.cleanup()
       }
@@ -549,12 +623,15 @@ async function streamArchiveEntryToResponse(
       if (/exceeds|超过大小上限/i.test(msg)) throw ctx.fail(413, '压缩包条目超过大小上限（8MB）')
       throw ctx.fail(400, `提取压缩包内文件失败：${msg}`)
     }
+    const safeBuf = resolveSafePreviewPolicy(mimeOf(innerName), innerName, disposition)
     ctx.res.statusCode = 200
-    ctx.res.setHeader('Content-Type', mimeOf(innerName))
+    ctx.res.setHeader('Content-Type', safeBuf.contentType)
     ctx.res.setHeader('Content-Length', String(data.length))
-    ctx.res.setHeader('Content-Disposition', contentDisposition(disposition, innerName))
+    ctx.res.setHeader('Content-Disposition', contentDisposition(safeBuf.disposition, innerName))
     ctx.res.setHeader('X-Content-Type-Options', 'nosniff')
-    ctx.res.end(data)
+    ctx.res.setHeader('X-Frame-Options', 'SAMEORIGIN')
+    if (safeBuf.sandbox) ctx.res.setHeader('Content-Security-Policy', "sandbox; default-src 'none'")
+    ctx.res.end((ctx.req.method ?? 'GET').toUpperCase() === 'HEAD' ? undefined : data)
   })
 }
 
@@ -578,14 +655,17 @@ async function handleFilePreview(ctx: ApiContext): Promise<void> {
     } catch {
       blobMeta = undefined
     }
+    const isAdm = Number(user.is_admin) === 1
+    const spaceId = Number(blobMeta?.space_id ?? 0)
     const deptId = Number(blobMeta?.department_id ?? 0)
-    const canRead =
-      Number(user.is_admin) === 1 ||
-      (Number.isInteger(deptId) && deptId > 0
-        ? canAccessDepartment(ctx.db, user, deptId)
-        : hasFeature(user, 'can_view_finance') ||
-          hasFeature(user, 'can_edit_ledger') ||
-          Boolean(blobMeta?.space_id && canAccessSpace(ctx.db, user, Number(blobMeta.space_id))))
+    let canRead = isAdm
+    if (!canRead) {
+      const checks: boolean[] = []
+      if (Number.isInteger(spaceId) && spaceId > 0) checks.push(canAccessSpace(ctx.db, user, spaceId))
+      if (Number.isInteger(deptId) && deptId > 0) checks.push(canAccessDepartment(ctx.db, user, deptId))
+      if (checks.length > 0) canRead = checks.every(Boolean)
+      else canRead = hasFeature(user, 'can_view_finance') || hasFeature(user, 'can_edit_ledger')
+    }
     if (!canRead) throw ctx.fail(403, PERMISSION_DENIED_ERROR)
     let filePath: string
     try {
@@ -910,6 +990,28 @@ export function createApp(ctx: AppContext): { server: Server; handler: (req: Inc
       if (!matched.route.isPublic && !user) {
         throw new HttpFailure(401, '请先登录')
       }
+      // 跨站/跨端口 CSRF 防护（放行无 Origin/Sec-Fetch-Site 的本地脚本与测试）
+      const isStateChanging =
+        method === 'POST' || method === 'PUT' || method === 'PATCH' || method === 'DELETE'
+      if (isStateChanging && !matched.route.isPublic) {
+        const sfs = String(req.headers['sec-fetch-site'] ?? '').trim().toLowerCase()
+        if (sfs === 'cross-site') {
+          throw new HttpFailure(403, '跨站请求已被安全策略拦截')
+        }
+        const originHeader = String(req.headers.origin ?? '').trim()
+        if (originHeader) {
+          let originHost = ''
+          try {
+            originHost = new URL(originHeader).host.toLowerCase()
+          } catch {
+            originHost = ''
+          }
+          const reqHost = String(req.headers.host ?? '').trim().toLowerCase()
+          if (!originHost || !reqHost || originHost !== reqHost) {
+            throw new HttpFailure(403, '跨源请求已被安全策略拦截')
+          }
+        }
+      }
       // 预览视角只读护栏：非只读方法且非豁免接口一律拒绝，避免预览中误改业务数据
       if (routeCtx.viewingAs.active && !matched.route.isPublic) {
         const isReadMethod = method === 'GET' || method === 'HEAD' || method === 'OPTIONS'
@@ -977,6 +1079,9 @@ export function createApp(ctx: AppContext): { server: Server; handler: (req: Inc
               res.statusCode = 200
               res.setHeader('Content-Type', 'text/html; charset=utf-8')
               res.setHeader('Cache-Control', 'private, no-cache')
+              res.setHeader('X-Content-Type-Options', 'nosniff')
+              res.setHeader('X-Frame-Options', 'SAMEORIGIN')
+              res.setHeader('Referrer-Policy', 'same-origin')
               res.setHeader('ETag', bundle.etag)
               res.setHeader('Vary', 'Accept-Encoding')
               if (acceptGzip) res.setHeader('Content-Encoding', 'gzip')

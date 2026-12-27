@@ -447,8 +447,8 @@ async function extractOfdText(buffer: Buffer): Promise<string> {
   try {
     const entries = await readZipEntries(buffer, {
       maxEntries: 5000,
-      maxEntryBytes: 32 * 1024 * 1024,
-      maxTotalBytes: 128 * 1024 * 1024,
+      maxEntryBytes: 8 * 1024 * 1024,
+      maxTotalBytes: 16 * 1024 * 1024,
     })
     const parts: string[] = []
     for (const e of entries) {
@@ -472,16 +472,13 @@ function canReadBlobMeta(
 ): boolean {
   if (!user) return false
   if (Number(user.is_admin) === 1) return true
+  const spaceId = Number(meta?.space_id ?? 0)
   const deptId = Number(meta?.department_id ?? 0)
-  // 若文件已绑定归属部门，非管理员必须拥有该部门权限，禁止通过其他通用开关绕过
-  if (Number.isInteger(deptId) && deptId > 0) {
-    return canAccessDepartment(db, user, deptId)
-  }
-  return (
-    hasFeature(user, 'can_view_finance') ||
-    hasFeature(user, 'can_edit_ledger') ||
-    Boolean(meta?.space_id && canAccessSpace(db, user, Number(meta.space_id)))
-  )
+  const checks: boolean[] = []
+  if (Number.isInteger(spaceId) && spaceId > 0) checks.push(canAccessSpace(db, user, spaceId))
+  if (Number.isInteger(deptId) && deptId > 0) checks.push(canAccessDepartment(db, user, deptId))
+  if (checks.length > 0) return checks.every(Boolean)
+  return hasFeature(user, 'can_view_finance') || hasFeature(user, 'can_edit_ledger')
 }
 
 async function isFile(filePath: string): Promise<boolean> {

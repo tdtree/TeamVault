@@ -77,7 +77,7 @@ impl Classifier {
     pub fn classify_tier(&self, ext: &str, size: u64) -> &'static str {
         match ext {
             // Archives: list central directory only, extract single entry on demand
-            "zip" | "rar" | "7z" | "tar" | "gz" => "archive",
+            "zip" | "rar" | "7z" | "tar" | "gz" | "tgz" => "archive",
 
             // Engineering / CAD / BIM / Design / AV / Executables / Unsupported by Node parser: metadata only
             "dwg" | "dxf" | "rvt" | "rfa" | "skp" | "3dm" | "3ds" | "max" | "c4d" | "ifc"
@@ -94,8 +94,10 @@ impl Classifier {
             "pdf" => {
                 if size > self.max_pdf_bytes { "meta_only" } else { "extractable" }
             }
-            "xlsx" | "xls" | "ods" | "csv" | "docx" | "doc" | "pptx" | "txt" | "md"
-            | "json" | "xml" | "yaml" | "yml" => {
+            "xlsx" | "xls" | "ods" | "csv" | "tsv" | "docx" | "doc" | "pptx" | "ppt"
+            | "rtf" | "odt" | "odp" | "txt" | "md" | "markdown" | "log" | "json" | "xml"
+            | "yaml" | "yml" | "html" | "htm" | "css" | "js" | "ts" | "sql" | "ini"
+            | "conf" | "toml" => {
                 if size > self.max_doc_bytes { "meta_only" } else { "extractable" }
             }
 

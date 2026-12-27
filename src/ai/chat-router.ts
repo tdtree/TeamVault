@@ -2058,6 +2058,14 @@ export async function handleChatSend(input: ChatSendInput): Promise<ChatSendResu
     if (ingestResult.draft) {
       const draft = ingestResult.draft
       const label = RECORD_LABEL[draft.record_type] ?? draft.record_type
+      if (draft.auto_committed) {
+        const reply = `已识别并自动写入正式「${label}」台账（记录 #${draft.committed_record_id ?? draft.confirmed_record_id ?? ''}）`
+          + (draft.export_ok ? '，并同步导出 Excel 至专用目录 data/ai-ledger/。' : '。')
+          + '（不会覆盖任何挂载的原文件，可在操作审计中核查。）'
+        emit('draft', { draft, auto_committed: true, reply })
+        emit('delta', { text: reply })
+        return finish(reply, { citations: [], cards: [], draft, draftId: draft.id })
+      }
       const pendingState = upsertPendingDraft(
         db,
         {
@@ -2356,6 +2364,7 @@ export async function handleChatSend(input: ChatSendInput): Promise<ChatSendResu
         hints: [],
         department: departmentName,
         allowIncomplete: true,
+        dataDir: input.dataDir,
       },
       ingestOpts,
     )
@@ -2363,6 +2372,14 @@ export async function handleChatSend(input: ChatSendInput): Promise<ChatSendResu
     if (extracted.draft) {
       const draft = extracted.draft
       const label = RECORD_LABEL[draft.record_type] ?? draft.record_type
+      if (draft.auto_committed) {
+        const reply = `已识别并自动写入正式「${label}」台账（记录 #${draft.committed_record_id ?? draft.confirmed_record_id ?? ''}）`
+          + (draft.export_ok ? '，并同步导出 Excel 至专用目录 data/ai-ledger/。' : '。')
+          + '（不会覆盖任何挂载的原文件，可在操作审计中核查。）'
+        emit('draft', { draft, auto_committed: true, reply })
+        emit('delta', { text: reply })
+        return finish(reply, { citations: [], cards: [], draft, draftId: draft.id })
+      }
       const pendingState = upsertPendingDraft(
         db,
         {

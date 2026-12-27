@@ -128,10 +128,21 @@ function showLogin(){
   if(userEl) userEl.onkeydown = function(ev){ if(ev.key === 'Enter' && passEl) passEl.focus(); };
   if(userEl && typeof userEl.focus === 'function') userEl.focus();
 }
+function closeTransientOverlays(){
+  try{ if(TV.fileLevel && typeof TV.fileLevel.close === 'function') TV.fileLevel.close(); }catch(e){}
+  try{ if(TV.fileExplorerClose) TV.fileExplorerClose(); }catch(e){}
+  var pv = $('tv-preview-overlay'); if(pv && pv.parentNode) pv.parentNode.removeChild(pv);
+  var wb = $('ctWbDrawer'); if(wb && wb.parentNode) wb.parentNode.removeChild(wb);
+  var md = $('tv-dept-memory-drawer'); if(md){ md.classList.remove('open'); md.setAttribute('hidden','hidden'); }
+  TV.closeModal();
+}
 function doLogout(){
   TV.api('POST','/api/auth/logout',{}).then(function(){
     TV.state.me = null; TV.state.spaces = []; TV.state.route = 'home';
     TV.state.departments = []; TV.state.alertCount = 0; TV.state.deptCode = null;
+    closeTransientOverlays();
+    if(TV.cit && typeof TV.cit.close === 'function'){ try{ TV.cit.close(); }catch(e){} }
+    if(TV.progress && typeof TV.progress.close === 'function'){ try{ TV.progress.close(); }catch(e){} }
     hideLogin(); showLogin();
     if(TV.viewAs && typeof TV.viewAs.reset === 'function'){ try{ TV.viewAs.reset(); }catch(e){} }
     TV.toast('已退出登录','ok');
@@ -169,6 +180,7 @@ function route(){
   closeMobileSidebar();
   renderSidebar();
   if(TV.viewAs && typeof TV.viewAs.sync === 'function'){ try{ TV.viewAs.sync(); }catch(e){} }
+  closeTransientOverlays();
   if(TV.cit && typeof TV.cit.close === 'function'){ try{ TV.cit.close(); }catch(e){} }
   var main = $('tv-main');
   if(!main) return;
@@ -199,9 +211,19 @@ function wireGlobal(){
   document.addEventListener('keydown', function(ev){
     if(ev.key !== 'Escape') return;
     if(pendingConfirm){ var fn = pendingConfirm; fn(false); return; }
-    if(TV.search && typeof TV.search.close === 'function'){ try{ TV.search.close(); }catch(e){} }
+    var lvlPop = $('tv-file-lvl-pop');
+    if(lvlPop && lvlPop.parentNode){ lvlPop.parentNode.removeChild(lvlPop); return; }
+    var pv = $('tv-preview-overlay');
+    if(pv && pv.parentNode){ pv.parentNode.removeChild(pv); return; }
+    var fx = $('tv-explorer-overlay');
+    if(fx && fx.parentNode && TV.fileExplorerClose){ TV.fileExplorerClose(); return; }
     var modalRoot = $('tv-modal-root');
     if(modalRoot && modalRoot.classList.contains('open')){ TV.closeModal(); return; }
+    var wb = $('ctWbDrawer');
+    if(wb && wb.parentNode){ wb.parentNode.removeChild(wb); return; }
+    var md = $('tv-dept-memory-drawer');
+    if(md && md.classList.contains('open')){ md.classList.remove('open'); md.setAttribute('hidden','hidden'); return; }
+    if(TV.search && typeof TV.search.close === 'function'){ try{ TV.search.close(); }catch(e){} }
     if(TV.cit && typeof TV.cit.close === 'function') TV.cit.close();
     if(TV.progress && typeof TV.progress.close === 'function') TV.progress.close();
     closeMobileSidebar();

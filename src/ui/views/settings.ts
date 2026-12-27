@@ -35,6 +35,14 @@ var ST_HTML='<div class="tv-card" id="stNotice" hidden style="margin-bottom:10px
  +'<div style="overflow-x:auto;margin-top:8px"><table class="tv-table"><thead><tr>'
  +'<th>成员</th><th>用户名</th><th>状态</th><th>功能权限</th><th>可访问空间</th><th>操作</th></tr></thead><tbody id="stUserBody"></tbody></table></div></div>'
  +'<div class="tv-card st-admin" id="stAiCard" style="margin-bottom:10px"></div>'
+ +'<div class="tv-card st-admin" id="stAiLedgerCard" style="margin-bottom:10px"><b>AI 自动直写正式台账与专用导出目录</b>'
+ +'<p class="tv-muted">开启后，所有来源（对话 / 上传 / NAS 自动扫描）中<b>字段齐全且无重复警告</b>的单据会直接写入正式台账（审计留痕 <code>ai_auto</code>），并自动把 Excel 台账汇总导出到独立专用文件夹 <code>data/ai-ledger/</code>（绝不覆盖任何只读挂载的原文件）。缺项或疑似重复项仍进入待确认。</p>'
+ +'<div class="tv-row" style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:8px">'
+ +'<label class="tv-row" style="display:inline-flex;gap:6px;align-items:center;cursor:pointer"><input type="checkbox" id="stAiAutoLedger"><span>开启 AI 自动直写正式台账</span></label>'
+ +'<button type="button" class="tv-btn tv-btn-primary tv-btn-sm" id="stSaveAiLedger">保存开关</button>'
+ +'<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" id="stExportAiLedger">立即刷新导出 Excel</button>'
+ +'<span class="tv-muted" id="stAiLedgerHint"></span></div>'
+ +'<div id="stAiLedgerFiles" class="tv-list" style="margin-top:8px"></div></div>'
  +'<div class="tv-card st-admin" id="stRemindCard" style="margin-bottom:10px"><b>到期提醒与数据热备</b>'
  +'<p class="tv-muted">每天到点把到期清单推送到群机器人，并保留最近 14 天自动热备；热备文件已剥离明文密钥。</p>'
  +'<div class="tv-grid" style="display:grid;gap:8px;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));margin-top:8px">'
@@ -209,6 +217,7 @@ async function stRender(root){
   };
   stLoadUsers();
   stLoadSettings();
+  if(typeof stLoadAiLedger==='function')stLoadAiLedger();
   stLoadBackups();
   stLoadFeedback();
   stLoadAudit();

@@ -511,22 +511,12 @@ function findExistingProvider(
   id: string,
 ): ProviderEntry | RuntimeProviderEntry | undefined {
   if (!existing) return undefined
+  // 仅在同类型通道内复用已有密钥，防止跨通道窃取/串用 API Key
   const list =
     kind === 'rerank'
       ? existing.rerank?.providers ?? []
       : ((existing as any)[kind] as Array<ProviderEntry | RuntimeProviderEntry>) ?? []
-  const sameKind = list.find((p) => p && p.id === id)
-  if (sameKind) return sameKind
-  for (const k of MODEL_KINDS) {
-    if (k === kind) continue
-    const otherList =
-      k === 'rerank'
-        ? existing.rerank?.providers ?? []
-        : ((existing as any)[k] as Array<ProviderEntry | RuntimeProviderEntry>) ?? []
-    const hit = otherList.find((p) => p && p.id === id)
-    if (hit) return hit
-  }
-  return undefined
+  return list.find((p) => p && p.id === id)
 }
 
 function parseBoolField(value: unknown, label: string): boolean {
@@ -726,7 +716,14 @@ function sanitizeProvider(
     }
   }
 
-  // 密钥：空 / 脱敏占位符 / 未提供 => 保留同 id 已有密文；新明文经 AES-256-GCM 加密
+  // 密钥：空 / 脱敏占位符 / 未提供 => 仅在 origin 未变更时保留同通道已有密文；客户端直传 apiKeyEnc 须为合法密文
+  const originOf = (u: string): string => {
+    try { return new URL(u).origin.toLowerCase() } catch { return '' }
+  }
+  const sameOriginAsExisting =
+    Boolean(existingProvider) &&
+    originOf(String(existingProvider?.endpointUrl ?? '')) !== '' &&
+    originOf(String(existingProvider?.endpointUrl ?? '')) === originOf(endpointUrl)
   const rawApiKey =
     typeof raw.apiKey === 'string'
       ? raw.apiKey.trim()
@@ -740,10 +737,11 @@ function sanitizeProvider(
   } else if (
     typeof raw.apiKeyEnc === 'string' &&
     raw.apiKeyEnc.trim() &&
-    !isMaskedApiKey(raw.apiKeyEnc)
+    !isMaskedApiKey(raw.apiKeyEnc) &&
+    isEncryptedSecret(raw.apiKeyEnc.trim())
   ) {
     apiKeyEnc = raw.apiKeyEnc.trim()
-  } else if (existingProvider) {
+  } else if (existingProvider && sameOriginAsExisting) {
     const existingEnc = (existingProvider as any).apiKeyEnc
     const existingPlain = (existingProvider as any).apiKey
     if (typeof existingEnc === 'string' && existingEnc.trim()) {

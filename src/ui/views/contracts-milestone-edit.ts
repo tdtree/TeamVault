@@ -17,7 +17,7 @@ function ctMsEditSelect(label,key,value,opts){
 }
 function ctMsEditHtml(m){
   var id=esc(m.id);
-  var html='<div class="tv-card" data-ms-edit="'+id+'" style="border:1px solid #BFDBFE;background:#F8FAFF;padding:8px;margin:4px 0">';
+  var html='<div class="tv-card" data-ms-edit="'+id+'" style="border:1px solid var(--border-strong);background:var(--surface-2);padding:8px;margin:4px 0">';
   html+='<div class="tv-row" style="display:flex;gap:6px;align-items:center;flex-wrap:wrap"><b>编辑收款节点</b>'
     +'<span class="tv-muted">'+esc(m.stage_name||'')+'</span></div>';
   html+='<div class="tv-grid" style="display:grid;gap:6px;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));margin-top:6px">';

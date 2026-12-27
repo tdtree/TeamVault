@@ -159,7 +159,7 @@ button,input,select,textarea{font-family:inherit}
 .tv-gantt-ticks{display:grid;grid-template-columns:repeat(var(--days,30),minmax(0,1fr))}
 .tv-gantt-ticks>span{text-align:center;padding:5px 0;border-right:1px solid var(--border);font-variant-numeric:tabular-nums}
 .tv-gantt-lane{position:relative;min-height:40px;padding:5px 0;background:repeating-linear-gradient(to right,transparent 0,transparent calc(100%/var(--days,30) - 1px),var(--border) calc(100%/var(--days,30) - 1px),var(--border) calc(100%/var(--days,30)))}
-.tv-gantt-bar{position:relative;height:24px;line-height:24px;margin:2px 0;padding:0 8px;border-radius:5px;font-size:11.5px;color:#fff;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;cursor:pointer;background:var(--primary);box-shadow:var(--shadow-sm)}
+.tv-gantt-bar{position:relative;height:24px;line-height:24px;margin:2px 0;padding:0 8px;border-radius:5px;font-size:11.5px;color:var(--on-primary,#fff);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;cursor:pointer;background:var(--primary);box-shadow:var(--shadow-sm)}
 .tv-gantt-bar.busy{background:var(--amber)}.tv-gantt-bar.overload{background:var(--red)}.tv-gantt-bar.done{background:var(--green)}
 @media (max-width:768px){.tv-deliv-split{grid-template-columns:1fr}}
 .tv-sheet-tabs{display:flex;gap:4px;overflow-x:auto;padding:6px 0 0;border-bottom:1px solid var(--border)}

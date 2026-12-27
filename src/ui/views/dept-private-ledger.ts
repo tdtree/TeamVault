@@ -195,7 +195,7 @@ function openPanel(container,dept){
   var si=$('#plSearch',container);if(si)si.oninput=function(){clearTimeout(timer);timer=setTimeout(function(){loadData(container)},250)};
   ['#plDir','#plFrom','#plTo'].forEach(function(sel){var el=$(sel,container);if(el)el.onchange=function(){loadData(container)}});
   var add=$('#plAddBtn',container);if(add)add.onclick=function(){openEntryModal(container,null)};
-  container.addEventListener('click',function(ev){
+  container.onclick=function(ev){
     var t=ev.target;if(!t||!t.closest)return;
     var sh=t.closest('[data-pl-sheet]');
     if(sh){pl.sheet=sh.getAttribute('data-pl-sheet')||'entries';renderSheet(container);return}
@@ -215,7 +215,7 @@ function openPanel(container,dept){
         }).catch(function(e){TV.toast((e&&e.message)||'删除失败','err')});
       });
     }
-  });
+  };
   loadData(container);
 }
 TV.deptPrivateLedger={panel:openPanel};

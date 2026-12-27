@@ -97,7 +97,7 @@ function lgCustomRecordModal(rec){
   var flex=TV.flexEditor;
   var fObj={line_items:r.line_items||[],extra_fields:r.fields||{},note:r.note||''};
   var html='<div class="tv-grid" style="gap:8px">'
-    +'<label class="tv-row"><span class="tv-muted">分类名称</span><input class="tv-input" data-f="category_name" placeholder="输入已有或新分类名（自动创建）" value="'+esc(r.category_name||'')+'" style="flex:1"></label>'
+    +'<label class="tv-row"><span class="tv-muted">分类名称</span><input class="tv-input" data-f="category_name" placeholder="输入已有或新分类名（自动创建）" value="'+esc(r.category_name||'')+'"'+(isEdit?' disabled':'')+' style="flex:1"></label>'
     +'<label class="tv-row"><span class="tv-muted">标题</span><input class="tv-input" data-f="title" value="'+esc(r.title||'')+'" style="flex:1"></label>'
     +'<label class="tv-row"><span class="tv-muted">对方单位/人</span><input class="tv-input" data-f="counterparty" value="'+esc(r.counterparty||'')+'" style="flex:1"></label>'
     +'<label class="tv-row"><span class="tv-muted">金额（可选）</span><input class="tv-input" data-f="amount" value="'+esc(r.amount!=null?r.amount:'')+'"></label>'

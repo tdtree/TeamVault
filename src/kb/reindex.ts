@@ -206,7 +206,8 @@ export async function reindexKnowledgeBase(
       if (!isOkRes(res)) {
         const statusNum = Number(res?.status)
         const statusLabel = Number.isFinite(statusNum) && statusNum > 0 ? `（HTTP ${statusNum}）` : ''
-        const snippet = await snippetOf(res).catch(() => '')
+        const rawSnippet = await snippetOf(res).catch(() => '')
+        const snippet = embed.apiKey ? rawSnippet.split(embed.apiKey).join('***') : rawSnippet
         throw new Error(
           `向量模型请求失败${statusLabel}${snippet ? `：${snippet.slice(0, 160)}` : ''}`,
         )
@@ -221,7 +222,13 @@ export async function reindexKnowledgeBase(
       vectors = resolveEmbeddingPayload(payload, texts.length)
     }
     const normalizedVectors = vectors.map((vec) => toFloat32Normalized(vec))
-    if (batches === 0) dimension = normalizedVectors[0]?.length ?? 0
+    for (const vec of normalizedVectors) {
+      if (vec.length === 0) continue
+      if (dimension === 0) dimension = vec.length
+      else if (vec.length !== dimension) {
+        throw new Error(`向量重建中断：返回维度不一致（${dimension} vs ${vec.length}），请检查唯一启用的向量模型配置`)
+      }
+    }
 
     const updatedAt = nowFn()
     const writes: Array<{ id: number; blob: Buffer; dim: number; updatedAt: number }> = []

@@ -141,6 +141,7 @@ export async function start(): Promise<RunningApp> {
       startScanLoop(db, {
         parserOptions,
         onLedgerCandidate: createNasLedgerCallback(db, {
+          dataDir,
           secretKey,
           userName: 'nas_scanner',
         }),
@@ -157,13 +158,23 @@ export async function start(): Promise<RunningApp> {
       }),
     )
   } catch (err) {
-    // 定时任务启动失败时不阻断服务，但需清理已启动的定时器
     for (const stop of stopTimers) {
       try {
         stop()
       } catch {
         /* ignore */
       }
+    }
+    try {
+      server.close()
+      server.closeAllConnections?.()
+    } catch {
+      /* ignore */
+    }
+    try {
+      db.close()
+    } catch {
+      /* ignore */
     }
     throw err
   }
@@ -175,31 +186,46 @@ export async function start(): Promise<RunningApp> {
   console.log(`[TeamVault] 服务已启动：${url}`)
   console.log('[TeamVault] 后台定时任务已启动：NAS 增量扫描 / 每日综合预警 / 每日 03:00 热备')
 
-  let closed = false
-  const close = async (): Promise<void> => {
-    if (closed) return
-    closed = true
-    // 先停止全部定时器，再关闭 HTTP 服务与数据库
-    for (const stop of stopTimers) {
+  let closePromise: Promise<void> | null = null
+  const close = (): Promise<void> => {
+    if (closePromise) return closePromise
+    closePromise = (async () => {
+      // 先停止全部定时器，再关闭 HTTP 服务与数据库
+      for (const stop of stopTimers) {
+        try {
+          stop()
+        } catch {
+          /* ignore */
+        }
+      }
+      await new Promise<void>((resolveClose) => {
+        const forceTimer = setTimeout(() => {
+          try {
+            server.closeAllConnections?.()
+          } catch {
+            /* ignore */
+          }
+          resolveClose()
+        }, 5000)
+        if (typeof forceTimer.unref === 'function') forceTimer.unref()
+        try {
+          server.close(() => {
+            clearTimeout(forceTimer)
+            resolveClose()
+          })
+          server.closeIdleConnections?.()
+        } catch {
+          clearTimeout(forceTimer)
+          resolveClose()
+        }
+      })
       try {
-        stop()
+        db.close()
       } catch {
         /* ignore */
       }
-    }
-    await new Promise<void>((resolveClose) => {
-      try {
-        server.close(() => resolveClose())
-        server.closeIdleConnections?.()
-      } catch {
-        resolveClose()
-      }
-    })
-    try {
-      db.close()
-    } catch {
-      /* ignore */
-    }
+    })()
+    return closePromise
   }
   return { db, dataDir, server, port, url, close }
 }

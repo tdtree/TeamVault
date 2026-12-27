@@ -834,6 +834,7 @@ const APP_SETTINGS_MIGRATE_COLUMNS: Array<[string, string]> = [
   ['ocr_concurrency', `INTEGER NOT NULL DEFAULT 3`],
   ['rag_cleanup_l2_days', `INTEGER NOT NULL DEFAULT 14`],
   ['rag_cleanup_l3_days', `INTEGER NOT NULL DEFAULT 30`],
+  ['ai_auto_commit_ledger', `INTEGER NOT NULL DEFAULT 0`],
 ]
 
 // V6：用户主部门（可空）
@@ -1214,7 +1215,17 @@ export function initSchema(db: Db, now: number = Date.now()): void {
      CREATE INDEX IF NOT EXISTS idx_company_certs_rel_review ON company_certs(is_latest, entity_relation, needs_review);
      CREATE INDEX IF NOT EXISTS idx_mount_spaces_dept ON mount_spaces(department_id);
      CREATE INDEX IF NOT EXISTS idx_ingest_jobs_retry ON ingest_jobs(status, next_retry_at);
-     CREATE INDEX IF NOT EXISTS idx_ingest_jobs_poison_path ON ingest_jobs(space_id, rel_path, status);`,
+     CREATE INDEX IF NOT EXISTS idx_ingest_jobs_poison_path ON ingest_jobs(space_id, rel_path, status);
+     CREATE INDEX IF NOT EXISTS idx_parse_cache_updated ON parse_cache(updated_at);
+     CREATE INDEX IF NOT EXISTS idx_audit_action_target ON audit_logs(action, target_id);
+     CREATE INDEX IF NOT EXISTS idx_dept_mem_hist_dept_id ON department_memory_history(department_id, id DESC);
+     CREATE INDEX IF NOT EXISTS idx_pending_drafts_status_hash ON pending_drafts(status, file_hash);
+     CREATE INDEX IF NOT EXISTS idx_contracts_file_hash ON contracts(file_hash);
+     CREATE INDEX IF NOT EXISTS idx_invoices_file_hash ON invoices(file_hash);
+     CREATE INDEX IF NOT EXISTS idx_payments_file_hash ON payments(file_hash);
+     CREATE INDEX IF NOT EXISTS idx_payments_biz_fp ON payments(business_fp);
+     CREATE INDEX IF NOT EXISTS idx_quotes_biz_fp ON quotes(business_fp);
+     CREATE INDEX IF NOT EXISTS idx_chat_sessions_user_upd ON chat_sessions(user_id, updated_at DESC);`,
   )
   // 轻量部分索引：仅覆盖已有向量的行；大库不在启动时阻塞建索引，提示低峰执行 vec-prewarm 脚本
   if (!hasChunkEmbedIndexes(db)) {

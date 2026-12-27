@@ -111,14 +111,29 @@ export async function runBackup(
     await (db as any).backup(tmpDb)
     if (compress) {
       await gzipFileTo(tmpDb, tmpGz)
-      // gzip 成功后才删除未压缩临时库，再原子 rename
+      // gzip 成功后才删除未压缩临时库，再原子 rename 覆盖目标
       safeUnlink(tmpDb)
-      if (existsSync(target)) unlinkSync(target)
-      renameSync(tmpGz, target)
+      try {
+        renameSync(tmpGz, target)
+      } catch (renameErr: any) {
+        if (renameErr?.code === 'EPERM' || renameErr?.code === 'EEXIST') {
+          if (existsSync(target)) unlinkSync(target)
+          renameSync(tmpGz, target)
+        } else {
+          throw renameErr
+        }
+      }
     } else {
-      // 覆盖旧同日备份时逐个 unlink 目标文件后再 rename
-      if (existsSync(target)) unlinkSync(target)
-      renameSync(tmpDb, target)
+      try {
+        renameSync(tmpDb, target)
+      } catch (renameErr: any) {
+        if (renameErr?.code === 'EPERM' || renameErr?.code === 'EEXIST') {
+          if (existsSync(target)) unlinkSync(target)
+          renameSync(tmpDb, target)
+        } else {
+          throw renameErr
+        }
+      }
     }
     const info = statSync(target)
     pruneBackups(dataDir, DEFAULT_KEEP)

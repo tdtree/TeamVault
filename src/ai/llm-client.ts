@@ -1416,10 +1416,10 @@ export function createLlmClient(config: LlmConfig, opts: CreateLlmClientOptions 
     }
   }
 
-  async function assertOk(res: any, action: string): Promise<void> {
+  async function assertOk(res: any, action: string, apiKey = ''): Promise<void> {
     if (isOkResponse(res)) return
     const status = statusOf(res)
-    const snippet = await readErrorSnippet(res)
+    const snippet = scrubKey(await readErrorSnippet(res), apiKey)
     throw new Error(`LLM ${action}失败（HTTP ${status}）${snippet ? `：${snippet}` : ''}`)
   }
 
@@ -1441,7 +1441,7 @@ export function createLlmClient(config: LlmConfig, opts: CreateLlmClientOptions 
       body.max_tokens = Math.max(1, Math.floor(options.maxTokens))
     }
     const res = await doFetch(ep, body, undefined, options.signal)
-    await assertOk(res, ep.label === '视觉模型' ? '视觉识别' : '对话')
+    await assertOk(res, ep.label === '视觉模型' ? '视觉识别' : '对话', ep.apiKey)
     return res
   }
 

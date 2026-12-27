@@ -531,7 +531,13 @@ export async function runWorkerJsonl<T>(
           if (batch.length >= batchSize) {
             const current = batch
             batch = []
-            await onBatch(current)
+            // 显式暂停 stdout 管道，避免慢消费期间 readline 在堆内无限缓冲后续行
+            guard.child.stdout.pause()
+            try {
+              await onBatch(current)
+            } finally {
+              guard.child.stdout.resume()
+            }
             const afterBatchAbort = guard.getAbortError()
             if (afterBatchAbort) throw afterBatchAbort
           }

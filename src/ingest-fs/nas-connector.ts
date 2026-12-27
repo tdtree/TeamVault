@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { execFile } from 'node:child_process'
+import { execFile, spawn } from 'node:child_process'
 import { mkdirSync, readdirSync, realpathSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { open } from 'node:fs/promises'
 import type { Dirent } from 'node:fs'
@@ -245,17 +245,24 @@ export function listLocalNasDirs(rootDirs: string[], subPath?: string): DirEntry
 }
 
 function smbEscapeQuoted(value: string): string {
-  if (/[\r\n"]/.test(value)) throw new Error('SMB 路径包含非法字符')
+  if (/[\r\n";\0]/.test(value)) throw new Error('SMB 路径包含非法字符')
   return value
 }
 
 function smbShareSafe(share: string): string {
   const clean = String(share ?? '').replace(/^\/+|\/+$/g, '').trim()
   if (!clean) return ''
-  if (clean.includes('..') || clean.includes('/') || clean.includes('\\')) {
+  if (/[\r\n\0"]/.test(clean) || clean.includes('..') || clean.includes('/') || clean.includes('\\')) {
     throw new Error('SMB 共享名非法')
   }
   return clean
+}
+
+function assertSafeSmbHostAndUser(host: string, user: string): void {
+  if (!host) throw new Error('SMB 主机地址不能为空')
+  if (/[\r\n\s\0]/.test(host) || host.startsWith('-')) throw new Error('SMB 主机地址非法')
+  if (!user) throw new Error('SMB 用户名不能为空')
+  if (/[\r\n\0%]/.test(user)) throw new Error('SMB 用户名非法')
 }
 
 function runSmbclient(
@@ -417,10 +424,8 @@ async function listSmbItems(
   opts: { execFileImpl?: any } = {},
 ): Promise<BrowseNasItemsResult> {
   const host = String(input?.host ?? '').trim()
-  if (!host) throw new Error('SMB 主机地址不能为空')
-  if (/[\r\n\s]/.test(host)) throw new Error('SMB 主机地址非法')
   const user = String(input?.user ?? '').trim()
-  if (!user) throw new Error('SMB 用户名不能为空')
+  assertSafeSmbHostAndUser(host, user)
   const password = String(input?.password ?? '')
   const share = smbShareSafe(String(input?.share ?? ''))
   const sub = normalizeSubPath(input?.subPath)
@@ -704,12 +709,10 @@ export async function downloadSmbFileToTemp(
   opts: { execFileImpl?: any } = {},
 ): Promise<RemoteTempFile> {
   const host = String(input?.host ?? '').trim()
-  if (!host) throw new Error('SMB 主机地址不能为空')
-  if (/[\r\n\s]/.test(host)) throw new Error('SMB 主机地址非法')
+  const user = String(input?.user ?? '').trim()
+  assertSafeSmbHostAndUser(host, user)
   const share = smbShareSafe(String(input?.share ?? ''))
   if (!share) throw new Error('SMB 共享名不能为空')
-  const user = String(input?.user ?? '').trim()
-  if (!user) throw new Error('SMB 用户名不能为空')
   const password = String(input?.password ?? '')
   const maxBytes = resolveRemoteMaxBytes(input?.maxBytes)
   const { relPath, dirParts, fileName } = validateRemoteFilePath(input?.relPath)
@@ -717,7 +720,6 @@ export async function downloadSmbFileToTemp(
   const safeName = smbStrictQuoted(fileName)
   const tempPath = join(ensureTvTempDir(), 'tv-smb-' + randomUUID())
   const cleanup = (): void => safeUnlinkQuiet(tempPath)
-  const execFileImpl = opts.execFileImpl ?? execFile
   const args = [
     `//${host}/${share}`,
     '-U',
@@ -726,8 +728,65 @@ export async function downloadSmbFileToTemp(
     dirPath ? `cd "${dirPath}"; get "${safeName}" "${tempPath}"` : `get "${safeName}" "${tempPath}"`,
   ]
   try {
-    // 密码仅通过 PASSWD 环境变量传入，绝不进入命令行参数
-    const stdout = await runSmbclient(execFileImpl, args, { PASSWD: password })
+    // 密码仅通过 PASSWD 环境变量传入，绝不进入命令行参数；真实下载路径通过轮询 tempPath 大小防止打满 256MB tmpfs
+    let stdout = ''
+    if (opts.execFileImpl) {
+      stdout = await runSmbclient(opts.execFileImpl, args, { PASSWD: password })
+    } else {
+      stdout = await new Promise<string>((resolve, reject) => {
+        let settled = false
+        let out = ''
+        let errOut = ''
+        const child = spawn('smbclient', args, {
+          stdio: ['ignore', 'pipe', 'pipe'],
+          windowsHide: true,
+          env: { ...process.env, PASSWD: password },
+        })
+        const finish = (err: Error | null, text?: string): void => {
+          if (settled) return
+          settled = true
+          clearTimeout(timer)
+          clearInterval(watcher)
+          if (err) reject(err)
+          else resolve(text ?? '')
+        }
+        const timer = setTimeout(() => {
+          try { child.kill('SIGKILL') } catch { /* ignore */ }
+          finish(new Error('SMB 文件下载超时'))
+        }, 15000)
+        const watcher = setInterval(() => {
+          try {
+            const cur = statSync(tempPath)
+            if (cur.isFile() && Number(cur.size) > maxBytes) {
+              try { child.kill('SIGKILL') } catch { /* ignore */ }
+              safeUnlinkQuiet(tempPath)
+              finish(remoteTooLargeError(maxBytes))
+            }
+          } catch {
+            /* 文件尚未创建 */
+          }
+        }, 100)
+        if (typeof timer.unref === 'function') timer.unref()
+        if (typeof watcher.unref === 'function') watcher.unref()
+        child.stdout.on('data', (c: Buffer) => { if (out.length < 65536) out += c.toString('utf8') })
+        child.stderr.on('data', (c: Buffer) => { if (errOut.length < 65536) errOut += c.toString('utf8') })
+        child.on('error', (err: any) => {
+          if (err?.code === 'ENOENT') finish(new Error('当前环境未安装 smbclient，无法下载 SMB 文件'))
+          else finish(err)
+        })
+        child.on('close', (code) => {
+          if (code === 0) finish(null, out)
+          else {
+            const combined = `${errOut}\n${out}`
+            if (/NT_STATUS_LOGON_FAILURE|NT_STATUS_ACCESS_DENIED|NT_STATUS_BAD_NETWORK_NAME/i.test(combined)) {
+              finish(new Error('SMB 认证失败或无权访问共享，请检查用户名、密码与共享名'))
+            } else {
+              finish(new Error(`SMB 文件下载失败（退出码 ${code}）`))
+            }
+          }
+        })
+      })
+    }
     if (/NT_STATUS_LOGON_FAILURE|NT_STATUS_ACCESS_DENIED|NT_STATUS_BAD_NETWORK_NAME/i.test(stdout)) {
       throw new Error('SMB 认证失败或无权访问共享，请检查用户名、密码与共享名')
     }

@@ -24,7 +24,7 @@ function lgCollectInline(scope,attr){
 /* ---------- 客户报价：行内编辑 ---------- */
 function lgQuoteEditRowHtml(q){
   var id=esc(q.id);
-  var html='<tr data-quote-edit-row="'+id+'" style="background:#EEF4FF"><td colspan="7">';
+  var html='<tr data-quote-edit-row="'+id+'" style="background:var(--surface-2)"><td colspan="7">';
   html+='<div class="tv-muted" style="margin-bottom:6px">编辑报价单</div>';
   html+='<div class="tv-grid" style="display:grid;gap:6px;grid-template-columns:repeat(auto-fit,minmax(150px,1fr))">';
   html+=lgEditField('客户名称','data-qf','customer_name',q.customer_name||'','');
@@ -68,7 +68,7 @@ function lgQuoteSaveRow(btn){
 /* ---------- 人员与资质到期：行内编辑 ---------- */
 function lgExpEditCardHtml(x){
   var id=esc(x.id);
-  var html='<div class="tv-card" data-exp-edit-card="'+id+'" style="border-left:4px solid #2563EB;background:#F8FAFF">';
+  var html='<div class="tv-card" data-exp-edit-card="'+id+'" style="border-left:4px solid var(--primary);background:var(--surface-2)">';
   html+='<div class="tv-row" style="display:flex;gap:6px;align-items:center;flex-wrap:wrap"><b>编辑到期提醒</b>'
     +'<span class="tv-muted">'+esc(x.target_name||'')+'</span></div>';
   html+='<div class="tv-grid" style="display:grid;gap:6px;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));margin-top:6px">';

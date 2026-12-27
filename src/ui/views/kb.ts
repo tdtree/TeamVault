@@ -107,24 +107,29 @@ function kbOpenUploadModal(files){
     }catch(e){btn.disabled=false;TV.toast((e&&e.message)||'批量导入失败','err')}
   };
 }
+var kbDropWired=false;
 function kbWireDrop(){
-  var pick=$('#kbDropPick'),docUp=$('#kbDocUpload'),input=$('#kbDropInput'),overlay=$('#kbGlobalDrop');
+  var pick=$('#kbDropPick'),docUp=$('#kbDocUpload'),input=$('#kbDropInput');
   if(pick&&input)pick.onclick=function(){input.click()};
   if(docUp&&input)docUp.onclick=function(){input.click()};
   if(input)input.onchange=function(){var fs=Array.prototype.slice.call(input.files||[]);input.value='';if(fs.length)kbOpenUploadModal(fs)};
+  if(kbDropWired)return;
+  kbDropWired=true;
   var depth=0;
   function activeKb(){return Boolean($('#kbTabs'))}
   window.addEventListener('dragenter',function(ev){
     if(!activeKb())return;
     var types=ev.dataTransfer&&ev.dataTransfer.types;
     if(!types||Array.prototype.indexOf.call(types,'Files')<0)return;
-    depth++;if(overlay)overlay.removeAttribute('hidden');
+    var ov=$('#kbGlobalDrop');
+    depth++;if(ov)ov.removeAttribute('hidden');
   });
   window.addEventListener('dragover',function(ev){if(!activeKb())return;ev.preventDefault()});
-  window.addEventListener('dragleave',function(){if(!activeKb())return;depth=Math.max(0,depth-1);if(depth===0&&overlay)overlay.setAttribute('hidden','hidden')});
+  window.addEventListener('dragleave',function(){if(!activeKb())return;var ov=$('#kbGlobalDrop');depth=Math.max(0,depth-1);if(depth===0&&ov)ov.setAttribute('hidden','hidden')});
   window.addEventListener('drop',function(ev){
     if(!activeKb())return;
-    ev.preventDefault();depth=0;if(overlay)overlay.setAttribute('hidden','hidden');
+    var ov=$('#kbGlobalDrop');
+    ev.preventDefault();depth=0;if(ov)ov.setAttribute('hidden','hidden');
     var fs=ev.dataTransfer&&ev.dataTransfer.files?Array.prototype.slice.call(ev.dataTransfer.files):[];
     if(fs.length)kbOpenUploadModal(fs);
   });

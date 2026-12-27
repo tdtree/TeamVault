@@ -31,6 +31,12 @@ import {
 import { fetchWithOptionalProxy, maskUrlSecrets, resolveEffectiveProxy } from '../../ai/proxy-fetch.js'
 import { buildRerankCandidates, resolveRerankRequest } from '../../kb/rerank.js'
 import { writeAuditLog } from '../../ledger/db.js'
+import {
+  exportAiLedgerWorkbooks,
+  isAiAutoCommitEnabled,
+  listAiLedgerFiles,
+  resolveAiLedgerFilePath,
+} from '../../ledger/ai-ledger-export.js'
 import { backupDirOf, listBackups } from '../../ops/backup.js'
 import type { AppSettingsRow, AuditLogRow, QaFeedbackRow } from '../../ledger/types.js'
 import type { ApiContext, AppContext, Router } from '../http.js'
@@ -486,6 +492,7 @@ function serializeSettings(ctx: ApiContext, row: AppSettingsRow): Record<string,
     updated_at: r.updated_at,
     webhook_url_set: webhookSet,
     webhook_url_masked: webhookMasked,
+    ai_auto_commit_ledger: Number((r as any).ai_auto_commit_ledger) === 1 ? 1 : 0,
     modelConfig,
   }
 }
@@ -2128,12 +2135,13 @@ export function registerSystemRoutes(router: Router, _appCtx: AppContext): void 
         filePath = candidate
         filename = requestedName
       } else {
-        const tmpRoot = join(tmpdir(), 'teamvault')
+        // 按需热备写入 dataDir/backups（真实磁盘），避免大库写满 256MB tmpfs (/tmp/tv-work)
+        const tmpRoot = backupDirOf(ctx.dataDir)
         await mkdir(tmpRoot, { recursive: true })
         const suffix = wantGz ? '.sqlite.gz' : '.sqlite'
         tempPath = join(
           tmpRoot,
-          `teamvault-backup-${process.pid}-${randomBytes(6).toString('hex')}${suffix}`,
+          `.tmp-teamvault-backup-${process.pid}-${randomBytes(6).toString('hex')}${suffix}`,
         )
         if (wantGz) {
           rawTempPath = `${tempPath}.raw`
@@ -2189,5 +2197,99 @@ export function registerSystemRoutes(router: Router, _appCtx: AppContext): void 
         }
       }
     }
+  })
+
+  // ==================== AI 自动直写正式台账与专用 Excel 导出目录 ====================
+
+  router.add('GET', '/api/ai-ledger', async (ctx) => {
+    requireAdmin(ctx)
+    ctx.ok({
+      enabled: isAiAutoCommitEnabled(ctx.db),
+      dir: 'data/ai-ledger',
+      files: listAiLedgerFiles(ctx.dataDir),
+    })
+  })
+
+  router.add('PUT', '/api/ai-ledger/config', async (ctx) => {
+    const admin = requireAdmin(ctx)
+    const body = await ctx.readJson<{ enabled?: unknown; ai_auto_commit_ledger?: unknown }>()
+    const raw = hasOwn(body, 'enabled') ? body.enabled : body.ai_auto_commit_ledger
+    const enabled = raw === true || raw === 1 || raw === '1' || raw === 'true' ? 1 : 0
+    const now = ctx.nowMs()
+    ctx.db
+      .prepare(`UPDATE app_settings SET ai_auto_commit_ledger = ?, updated_at = ? WHERE id = 1`)
+      .run(enabled, now)
+    writeAuditLog(
+      ctx.db,
+      {
+        username: admin.username,
+        action: 'ai_ledger_config',
+        target_type: 'app_settings',
+        target_id: 1,
+        summary: enabled
+          ? '开启 AI 自动直写正式台账（字段齐全且无重复警告自动入账并导出 data/ai-ledger/）'
+          : '关闭 AI 自动直写正式台账（恢复全部进入待确认）',
+        snapshot: { ai_auto_commit_ledger: enabled },
+      },
+      now,
+    )
+    ctx.ok({
+      enabled: enabled === 1,
+      dir: 'data/ai-ledger',
+      files: listAiLedgerFiles(ctx.dataDir),
+    })
+  })
+
+  router.add('POST', '/api/ai-ledger/export', async (ctx) => {
+    const admin = requireAdmin(ctx)
+    const result = exportAiLedgerWorkbooks(ctx.db, ctx.dataDir)
+    writeAuditLog(
+      ctx.db,
+      {
+        username: admin.username,
+        action: 'ai_ledger_export',
+        target_type: 'ai_ledger',
+        target_id: 0,
+        summary: `手动导出 AI 台账工作簿至 data/ai-ledger/（${result.files.length} 个文件，${result.totalRows} 行记录）`,
+        snapshot: { totalRows: result.totalRows, files: result.files.map((f) => f.name) },
+      },
+      ctx.nowMs(),
+    )
+    ctx.ok({
+      dir: 'data/ai-ledger',
+      totalRows: result.totalRows,
+      files: listAiLedgerFiles(ctx.dataDir),
+    })
+  })
+
+  router.add('GET', '/api/ai-ledger/download', async (ctx) => {
+    requireAdmin(ctx)
+    const name = asText(ctx.query.get('name'))
+    if (!name) throw ctx.fail(400, '缺少文件名参数')
+    let filePath = ''
+    try {
+      filePath = resolveAiLedgerFilePath(ctx.dataDir, name)
+    } catch {
+      throw ctx.fail(400, '非法的台账文件名')
+    }
+    if (!existsSync(filePath)) throw ctx.fail(404, '台账文件不存在，请先点击刷新导出')
+    const info = await stat(filePath)
+    const asciiName = name.replace(/[^\x20-\x7E]/g, '_').replace(/["\\;]/g, '_') || 'ai-ledger.xlsx'
+    const encoded = encodeURIComponent(name).replace(/['()*]/g, (c) =>
+      `%${c.charCodeAt(0).toString(16).toUpperCase()}`,
+    )
+    ctx.res.statusCode = 200
+    ctx.res.setHeader(
+      'Content-Type',
+      'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    )
+    ctx.res.setHeader('Content-Length', String(info.size))
+    ctx.res.setHeader(
+      'Content-Disposition',
+      `attachment; filename="${asciiName}"; filename*=UTF-8''${encoded}`,
+    )
+    ctx.res.setHeader('X-Content-Type-Options', 'nosniff')
+    ctx.res.setHeader('Cache-Control', 'no-store')
+    await pipeline(createReadStream(filePath), ctx.res)
   })
 }

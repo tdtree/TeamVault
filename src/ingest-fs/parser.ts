@@ -264,7 +264,7 @@ function readCacheRow(db: Database.Database, contentHash: string, opts: ParseOpt
     .prepare(
       `SELECT content_hash, ocr_pages, embed_model, updated_at,
               (chunks_json IS NOT NULL AND chunks_json != '' AND chunks_json != '[]') AS has_chunks,
-              COALESCE(LENGTH(chunks_json), 0) AS chunks_len
+              COALESCE(LENGTH(CAST(chunks_json AS BLOB)), 0) AS chunks_len
        FROM parse_cache WHERE content_hash = ?`,
     )
     .get(contentHash) as
@@ -1138,6 +1138,24 @@ async function parseSource(
 // ==================== 主流程 ====================
 
 // 流式构造切片数组（免除 drafts + chunks 双数组峰值），并在允许时批量向量化
+const EMBED_BATCH_SIZE = 32
+
+async function embedTextsInBatches(
+  embedFn: (texts: string[]) => Promise<number[][]>,
+  texts: string[],
+): Promise<Array<number[] | Float32Array | null>> {
+  const out: Array<number[] | Float32Array | null> = new Array(texts.length).fill(null)
+  for (let i = 0; i < texts.length; i += EMBED_BATCH_SIZE) {
+    const slice = texts.slice(i, i + EMBED_BATCH_SIZE)
+    const vecs = await embedFn(slice)
+    if (!Array.isArray(vecs) || vecs.length !== slice.length) {
+      throw new Error(`向量批次返回数量不一致（期望 ${slice.length}，实际 ${Array.isArray(vecs) ? vecs.length : 0}）`)
+    }
+    for (let j = 0; j < slice.length; j++) out[i + j] = vecs[j] as any
+  }
+  return out
+}
+
 async function buildChunksFromStream(
   stream: ReturnType<typeof chunkMarkdownStream>,
   opts: ParseOptions,
@@ -1159,16 +1177,14 @@ async function buildChunksFromStream(
   const wantsEmbed = Boolean(opts.embed) && opts.allowEmbed !== false
   if (wantsEmbed && chunks.length > 0) {
     try {
-      const vectors = await opts.embed!(chunks.map((c) => c.context_text))
-      if (Array.isArray(vectors) && vectors.length === chunks.length) {
-        for (let i = 0; i < chunks.length; i++) {
-          const rawVec = vectors[i] as any
-          if (!Array.isArray(rawVec) && !(rawVec instanceof Float32Array)) continue
-          const normalized = toFloat32Normalized(rawVec as number[])
-          if (normalized.length === 0) continue
-          chunks[i].embedding = float32ToBase64(normalized)
-          chunks[i].embed_dim = normalized.length
-        }
+      const vectors = await embedTextsInBatches(opts.embed!, chunks.map((c) => c.context_text))
+      for (let i = 0; i < chunks.length; i++) {
+        const rawVec = vectors[i] as any
+        if (!Array.isArray(rawVec) && !(rawVec instanceof Float32Array)) continue
+        const normalized = toFloat32Normalized(rawVec as number[])
+        if (normalized.length === 0) continue
+        chunks[i].embedding = float32ToBase64(normalized)
+        chunks[i].embed_dim = normalized.length
       }
     } catch {
       /* 向量化失败优雅降级：保留文本切片与 FTS5 全文检索 */
@@ -1230,19 +1246,17 @@ async function parseWithHash(
         if (hydrated.missingIndexes.length > 0 && opts.embed) {
           try {
             const missingTexts = hydrated.missingIndexes.map((idx) => cachedChunks[idx].context_text)
-            const vectors = await opts.embed(missingTexts)
-            if (Array.isArray(vectors) && vectors.length === hydrated.missingIndexes.length) {
-              for (let k = 0; k < hydrated.missingIndexes.length; k++) {
-                const rawVec = vectors[k] as any
-                if (!Array.isArray(rawVec) && !(rawVec instanceof Float32Array)) continue
-                const normalized = toFloat32Normalized(rawVec as number[])
-                if (normalized.length === 0) continue
-                const target = cachedChunks[hydrated.missingIndexes[k]]
-                target.embedding = float32ToBase64(normalized)
-                target.embed_dim = normalized.length
-              }
-              rememberChunks(contentHash, row.embed_model ?? (opts.embedModel ?? ''), cachedChunks)
+            const vectors = await embedTextsInBatches(opts.embed, missingTexts)
+            for (let k = 0; k < hydrated.missingIndexes.length; k++) {
+              const rawVec = vectors[k] as any
+              if (!Array.isArray(rawVec) && !(rawVec instanceof Float32Array)) continue
+              const normalized = toFloat32Normalized(rawVec as number[])
+              if (normalized.length === 0) continue
+              const target = cachedChunks[hydrated.missingIndexes[k]]
+              target.embedding = float32ToBase64(normalized)
+              target.embed_dim = normalized.length
             }
+            rememberChunks(contentHash, row.embed_model ?? (opts.embedModel ?? ''), cachedChunks)
           } catch {
             /* 补向量失败时保留已有向量与文本切片 */
           }

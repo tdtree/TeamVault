@@ -28,6 +28,10 @@ pub struct JsonlArgs {
     pub sheet: String,
     #[arg(long, default_value_t = 50_000)]
     pub max_rows: usize,
+    #[arg(long, default_value_t = 512)]
+    pub max_cols: usize,
+    #[arg(long, default_value_t = 52_428_800)]
+    pub max_file_bytes: u64,
 }
 
 #[derive(Serialize)]
@@ -238,7 +242,10 @@ pub fn run_preview(args: PreviewArgs) -> AppResult<()> {
 }
 
 pub fn run_to_jsonl(args: JsonlArgs) -> AppResult<()> {
-    ensure_regular_file(&args.file)?;
+    let file_size = ensure_regular_file(&args.file)?;
+    if file_size > args.max_file_bytes {
+        return Err(AppError::too_large(format!("excel file exceeds limit: {file_size} > {}", args.max_file_bytes)));
+    }
     let stdout = io::stdout();
     let mut out = BufWriter::with_capacity(64 * 1024, stdout.lock());
     if is_xlsx_like(&args.file) {
@@ -249,7 +256,7 @@ pub fn run_to_jsonl(args: JsonlArgs) -> AppResult<()> {
         let total_rows = summaries[idx].rows.saturating_sub(1);
         let mut meta_sent = false;
         let stop_row = 1usize.saturating_add(args.max_rows);
-        stream_xlsx_rows(&mut wb, &active_name, Some(stop_row), usize::MAX, |r_idx, row| {
+        stream_xlsx_rows(&mut wb, &active_name, Some(stop_row), args.max_cols, |r_idx, row| {
             if r_idx == 0 {
                 meta_sent = true;
                 return write_json_line(&mut out, &JsonlMeta { t: "meta", sheet: &active_name, total_rows, columns: row });
@@ -272,10 +279,10 @@ pub fn run_to_jsonl(args: JsonlArgs) -> AppResult<()> {
         let range = wb.worksheet_range(&active_name).map_err(map_err)?;
         let total_rows = range.get_size().0.saturating_sub(1);
         let mut iter = range.rows();
-        let columns = iter.next().map(|r| r.iter().map(data_to_str).collect()).unwrap_or_default();
+        let columns = iter.next().map(|r| r.iter().take(args.max_cols).map(data_to_str).collect()).unwrap_or_default();
         if write_json_line(&mut out, &JsonlMeta { t: "meta", sheet: &active_name, total_rows, columns })? {
             for (i, r) in iter.take(args.max_rows).enumerate() {
-                if !write_json_line(&mut out, &JsonlRow { t: "row", i, v: r.iter().map(data_to_str).collect() })? { break; }
+                if !write_json_line(&mut out, &JsonlRow { t: "row", i, v: r.iter().take(args.max_cols).map(data_to_str).collect() })? { break; }
             }
         }
     }

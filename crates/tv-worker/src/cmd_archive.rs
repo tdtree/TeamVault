@@ -14,7 +14,9 @@ const EOCD_SIG: u32 = 0x0605_4b50;
 const CDH_SIG: u32 = 0x0201_4b50;
 const Z64_LOC_SIG: u32 = 0x0706_4b50;
 const Z64_EOCD_SIG: u32 = 0x0606_4b50;
+const FLAG_ENCRYPTED: u16 = 0x0001;
 const FLAG_UTF8: u16 = 0x0800;
+const MAX_EXTRACT_CD_ENTRIES: usize = 200_000;
 
 #[derive(Args)]
 pub struct ListArgs {
@@ -46,11 +48,13 @@ struct ArchiveEntry {
     size: u64,
     compressed: u64,
     is_dir: bool,
+    encrypted: bool,
 }
 
 #[derive(Serialize)]
 struct ListOutput {
     entries: Vec<ArchiveEntry>,
+    encrypted: bool,
     truncated: bool,
 }
 
@@ -173,7 +177,8 @@ fn read_cd(file: &mut File, file_len: u64, max_entries: usize) -> AppResult<(Vec
         let (size, compressed) = zip64_sizes(&extra_buf, raw_size, raw_comp);
         let path = decode_name(&name_buf, flags);
         let is_dir = path.ends_with('/') || path.ends_with('\\');
-        entries.push(ArchiveEntry { path, size, compressed, is_dir });
+        let encrypted = (flags & FLAG_ENCRYPTED) != 0;
+        entries.push(ArchiveEntry { path, size, compressed, is_dir, encrypted });
     }
     Ok((entries, truncated))
 }
@@ -219,9 +224,10 @@ pub fn run_list(args: ListArgs) -> AppResult<()> {
     let file_len = ensure_regular_file(&args.file)?;
     let mut file = File::open(&args.file).map_err(|e| map_open_err(&args.file, e))?;
     let (entries, truncated) = read_cd(&mut file, file_len, args.max_entries)?;
+    let encrypted = entries.iter().any(|e| e.encrypted);
     let stdout = io::stdout();
     let mut out = BufWriter::with_capacity(BUF_SIZE, stdout.lock());
-    let _ = write_json_line(&mut out, &ListOutput { entries, truncated })?;
+    let _ = write_json_line(&mut out, &ListOutput { entries, encrypted, truncated })?;
     let _ = out.flush();
     Ok(())
 }
@@ -230,7 +236,7 @@ pub fn run_extract(args: ExtractArgs) -> AppResult<()> {
     validate_entry_path(&args.entry)?;
     let file_len = ensure_regular_file(&args.file)?;
     let mut file = File::open(&args.file).map_err(|e| map_open_err(&args.file, e))?;
-    let (cd_entries, _) = read_cd(&mut file, file_len, usize::MAX)?;
+    let (cd_entries, _) = read_cd(&mut file, file_len, MAX_EXTRACT_CD_ENTRIES)?;
     let target_norm = args.entry.replace('\\', "/");
     let idx = cd_entries
         .iter()

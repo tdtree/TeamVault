@@ -46,9 +46,8 @@ function isDashscopeNative(base: string, model: string): boolean {
   const { host, path } = parseUrlParts(base)
   if (!host) return false
   if (path.includes('/services/rerank/')) return true
-  if (host === 'dashscope.aliyuncs.com') return true
-  if (host.endsWith('.maas.aliyuncs.com')) {
-    // 工作空间 MaaS 域名：带 compatible-mode/compatible-api 走 OpenAI 兼容（/reranks），否则原生
+  if (host === 'dashscope.aliyuncs.com' || host.endsWith('.maas.aliyuncs.com')) {
+    // 阿里云 DashScope / 工作空间 MaaS：带 compatible-mode/compatible-api 走 OpenAI 兼容（/reranks），否则原生
     if (/compatible-(mode|api)/i.test(path)) return false
     return true
   }

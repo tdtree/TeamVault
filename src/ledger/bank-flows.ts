@@ -348,11 +348,14 @@ function rowToFlow(row: string[], map: HeaderMap): ParsedBankFlow | null {
 
   if (map.amount >= 0) {
     amount = parseMoney(cellAt(row, map.amount))
-    if (amount !== null && amount < 0) {
+    const negativeAmount = amount !== null && amount < 0
+    if (negativeAmount && amount !== null) {
       direction = 'out'
       amount = Math.abs(amount)
     }
-    if (map.direction >= 0) direction = parseDirection(cellAt(row, map.direction)) ?? direction
+    if (map.direction >= 0 && !negativeAmount) {
+      direction = parseDirection(cellAt(row, map.direction)) ?? direction
+    }
   } else {
     const income = map.income >= 0 ? parseMoney(cellAt(row, map.income)) : null
     const expense = map.expense >= 0 ? parseMoney(cellAt(row, map.expense)) : null
@@ -757,6 +760,10 @@ export function reconcileBankFlow(
       | undefined
     if (!tx) throw new Error(`银行流水 #${txId} 不存在`)
     if (tx.reconcile_status === 'matched') throw new Error(`银行流水 #${txId} 已核销，不能重复核销`)
+    if (tx.reconcile_status === 'ignored') throw new Error(`银行流水 #${txId} 已忽略，不能直接核销`)
+    if ((type === 'contract_payment' || type === 'branch_fee') && tx.direction !== 'in') {
+      throw new Error('支出流水不能核销为合同回款或分公司管理费收入')
+    }
     const noteText = input.note !== undefined ? String(input.note ?? '').trim() : tx.note
     let linkedId: number | null = null
 

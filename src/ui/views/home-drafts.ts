@@ -209,7 +209,8 @@ function hmConfirmMemoryCard(card,btn){
       source:'chat_iteration'
     }).then(function(){
       TV.toast('部门记忆已更新','ok');
-      var box=btn&&btn.closest?btn.closest('.tv-diff-box'):null;
+      var cardEl=btn&&btn.closest?btn.closest('.tv-card'):null;
+      var box=cardEl?cardEl.querySelector('.tv-diff-box'):null;
       if(box)box.innerHTML='<div class="tv-diff-line tv-diff-same"><span>该建议已写入部门记忆，可在「查看记忆」里回滚。</span></div>';
       if(TV.refreshDepartments)TV.refreshDepartments();
     }).catch(function(e){

@@ -59,7 +59,10 @@ function cellXml(ref: string, value: string | number | boolean | null | undefine
 function sheetXml(sheet: XlsxSheetInput): string {
   const columns = (sheet.columns ?? []).map((c) => String(c ?? ''))
   const rows = Array.isArray(sheet.rows) ? sheet.rows : []
-  const colCount = Math.max(1, columns.length, ...rows.map((r) => (Array.isArray(r) ? r.length : 0)))
+  let colCount = Math.max(1, columns.length)
+  for (const r of rows) {
+    if (Array.isArray(r) && r.length > colCount) colCount = r.length
+  }
   const widths = new Array<number>(colCount).fill(8)
   for (let c = 0; c < colCount; c++) {
     let maxW = displayWidth(columns[c] ?? '')

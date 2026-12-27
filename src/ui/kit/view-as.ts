@@ -120,6 +120,7 @@ async function applyViewAs(target){
     try{ me = await TV.api('GET','/api/auth/me'); }catch(e){ me = null; }
     if(me) TV.state.me = me;
     try{ await TV.refreshSpaces(); }catch(e){}
+    try{ if(TV.refreshDepartments) await TV.refreshDepartments(); }catch(e){}
     switching = false;
     if(typeof TV.reloadView === 'function') TV.reloadView();
     else sync();

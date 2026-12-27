@@ -12,7 +12,7 @@ function ctToday(){var d=new Date();return d.getFullYear()+'-'+pad2(d.getMonth()
 function ctMilestoneHtml(m){
   if(Number(ctState.msEdit)===Number(m.id))return ctMsEditHtml(m);
   var st=m.status||'pending';
-  var html='<div class="tv-row" style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;padding:4px 0;border-bottom:1px solid #F1F5F9">';
+  var html='<div class="tv-row" style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;padding:4px 0;border-bottom:1px solid var(--border)">';
   html+='<b>'+esc(m.stage_name||'收款节点')+'</b><span>'+money(m.planned_amount)+'</span>';
   html+='<span class="tv-muted">'+esc(m.due_date||'未约定收款日')+'</span>';
   html+='<span class="tv-badge '+(st==='paid'?'green':(st==='waived'?'amber':'blue'))+'">'+ctMsLabel(st)+'</span>';
@@ -25,7 +25,7 @@ function ctMilestoneHtml(m){
 }
 function ctInvoiceHtml(inv){
   var st=inv.status||'valid';
-  var html='<div class="tv-row" style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;padding:4px 0;border-bottom:1px solid #F1F5F9">';
+  var html='<div class="tv-row" style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;padding:4px 0;border-bottom:1px solid var(--border)">';
   html+='<b>'+esc(inv.invoice_no||('#'+inv.id))+'</b><span>'+money(inv.amount)+'</span>';
   html+='<span class="tv-muted">'+esc(inv.issue_date||'')+'</span>';
   html+='<span class="tv-muted">'+esc(inv.issuer_entity||'开票方未填写')+'</span>';
@@ -38,7 +38,7 @@ function ctInvoiceHtml(inv){
   return html+'</div>';
 }
 function ctPaymentHtml(p){
-  var html='<div class="tv-row" style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;padding:4px 0;border-bottom:1px solid #F1F5F9">';
+  var html='<div class="tv-row" style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;padding:4px 0;border-bottom:1px solid var(--border)">';
   html+='<b>'+money(p.amount)+'</b><span class="tv-muted">'+esc(p.pay_date||'')+'</span>';
   html+='<span>'+esc(p.payer_name||'付款方未填写')+'</span>';
   html+='<span class="tv-muted">收款主体：'+esc(p.receiver_entity||'未填写')+'</span>';

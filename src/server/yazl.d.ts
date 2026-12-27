@@ -11,6 +11,7 @@ declare module 'yazl' {
 
   export class ZipFile {
     readonly outputStream: Readable
+    on(event: string, listener: (...args: any[]) => void): this
     addFile(realPath: string, metadataPath: string, options?: ZipFileOptions): void
     addReadStream(readStream: Readable, metadataPath: string, options?: ZipFileOptions): void
     addBuffer(buffer: Buffer, metadataPath: string, options?: ZipFileOptions): void

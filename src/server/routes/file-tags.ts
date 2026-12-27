@@ -113,6 +113,12 @@ export function registerFileTagsRoutes(router: Router, _appCtx: AppContext): voi
     const rawTags = Array.isArray(body?.tagCodes ?? body?.tags) ? (body.tagCodes ?? body.tags) : []
     const deptId = Number(body?.departmentId ?? body?.department_id) || null
     const spaceId = Number(body?.spaceId ?? body?.space_id) || null
+    const nasMatch = /^nas:(\d+):/.exec(sourceRef)
+    const refSpaceId = nasMatch ? Number(nasMatch[1]) : null
+    if (refSpaceId !== null) {
+      if (!canAccessSpace(ctx.db, user, refSpaceId)) throw ctx.fail(403, PERMISSION_DENIED_ERROR)
+      if (spaceId !== null && spaceId !== refSpaceId) throw ctx.fail(400, 'sourceRef 与 spaceId 不一致')
+    }
     if (deptId && !canAccessDepartment(ctx.db, user, deptId)) throw ctx.fail(403, PERMISSION_DENIED_ERROR)
     if (spaceId && !canAccessSpace(ctx.db, user, spaceId)) throw ctx.fail(403, PERMISSION_DENIED_ERROR)
     try {

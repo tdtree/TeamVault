@@ -14,6 +14,7 @@ import {
 } from '../auth/permissions.js'
 import { resolveBlobPath } from '../perf/stream-blob.js'
 import { assertSafeArchiveEntryPath } from '../auth/permissions.js'
+import { canAccessDepartment } from '../departments/service.js'
 import type { Db } from '../ledger/db.js'
 import { getCompanyCert, getRegisteredStaff } from '../ledger/certs-staff.js'
 import type { CompanyCertRow, RegisteredStaffRow } from '../ledger/types.js'
@@ -207,8 +208,21 @@ async function resolveSourceRefPath(
       return null
     }
     const blobMeta = db
-      .prepare(`SELECT original_name, file_ext FROM file_blobs WHERE hash = ?`)
-      .get(hash) as { original_name?: string; file_ext?: string } | undefined
+      .prepare(`SELECT original_name, file_ext, space_id, department_id FROM file_blobs WHERE hash = ?`)
+      .get(hash.toLowerCase()) as
+      | { original_name?: string; file_ext?: string; space_id?: number | null; department_id?: number | null }
+      | undefined
+    const isAdm = Number(user?.is_admin) === 1
+    if (!isAdm && blobMeta) {
+      const sid = Number(blobMeta.space_id ?? 0)
+      const did = Number(blobMeta.department_id ?? 0)
+      if (Number.isInteger(sid) && sid > 0 && !canAccessSpace(db, user, sid)) {
+        throw forbidden('无权打包该空间下的文件')
+      }
+      if (Number.isInteger(did) && did > 0 && !canAccessDepartment(db, user, did)) {
+        throw forbidden('无权打包该部门下的文件')
+      }
+    }
     const orig = blobMeta?.original_name
       ? basename(String(blobMeta.original_name).replace(/\\/g, '/'))
       : ''
@@ -429,6 +443,10 @@ export async function packCertsZipToFile(
 
   const zipfile = new yazl.ZipFile()
   const ws = createWriteStream(tmpPath)
+  // 监听 yazl 异步读取/压包错误，防止未捕获 'error' 事件崩溃进程
+  zipfile.on('error', (err: Error) => {
+    zipfile.outputStream.destroy(err)
+  })
   const pipePromise = pipeline(zipfile.outputStream, ws)
   // 提前吞掉未 await 时的 unhandledRejection，由末尾 await pipePromise 统一抛出
   pipePromise.catch(() => {})

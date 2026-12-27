@@ -153,7 +153,7 @@ function openBatchDraftsModal(onChanged, opts){
     var html = '<b>' + esc(text) + '</b>';
     if (failedList && failedList.length) {
       html += '<div class="tv-muted" style="margin-top:4px;max-height:90px;overflow:auto">'
-        + failedList.slice(0, 15).map(function(f){ return '#' + f.id + '：' + esc(f.reason); }).join('<br>')
+        + failedList.slice(0, 15).map(function(f){ return '#' + esc(f.id) + '：' + esc(f.reason); }).join('<br>')
         + (failedList.length > 15 ? ('<br>…另有 ' + (failedList.length - 15) + ' 条') : '') + '</div>';
     }
     box.innerHTML = html;

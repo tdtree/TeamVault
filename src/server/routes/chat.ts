@@ -344,6 +344,8 @@ export function registerChatRoutes(router: Router, _appCtx: AppContext): void {
       | ChatMessageRow
       | undefined
     if (!message) throw ctx.fail(404, '消息不存在')
+    // 校验消息所属会话归当前用户所有，防跨用户反馈或复制他人提问
+    loadOwnedSession(ctx, user, Number(message.session_id))
 
     const prev = ctx.db
       .prepare(

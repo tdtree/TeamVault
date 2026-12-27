@@ -20,6 +20,8 @@ export function escapeCsvCell(v: unknown): string {
       text = String(v)
     }
   }
+  // 防 CSV 公式注入（Excel/WPS 打开 =/+/-/@/\t/\r 开头内容时可能执行公式）
+  if (/^[=+\-@\t\r]/.test(text)) text = `'${text}`
   if (/[",\r\n]/.test(text)) return `"${text.replace(/"/g, '""')}"`
   return text
 }
