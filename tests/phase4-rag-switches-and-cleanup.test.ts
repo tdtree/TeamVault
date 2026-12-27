@@ -452,6 +452,63 @@ describe('Phase 4: RAG 范围开关与宽限期自动清理', () => {
       const r2 = db.prepare(`SELECT index_mode, ingest_mode, allow_cloud_ocr FROM mount_spaces WHERE id = ?`).get(sp2) as any
       expect(r1).toEqual({ index_mode: 'meta_only', ingest_mode: 'kb_only', allow_cloud_ocr: 0 })
       expect(r2).toEqual({ index_mode: 'meta_only', ingest_mode: 'both', allow_cloud_ocr: 0 })
+
+      // 人工待处理文件列表 + 一键批量处理（转 L1 / 重新入队识字 / 忽略移除索引）
+      const mkIssue = (sid: number, rel: string, status: string) =>
+        Number(
+          db
+            .prepare(
+              `INSERT INTO indexed_files
+                 (space_id, rel_path, archive_parent, file_ext, mtime_ms, file_size, content_hash,
+                  ocr_pages_used, status, error_msg, updated_at, effective_index_level, parse_status)
+               VALUES (?, ?, '', 'pdf', ?, 1024, ?, 0, ?, '需人工处理', ?, 'full_rag', 'ocr_capped')`,
+            )
+            .run(sid, rel, now, `h-${rel}`, status, now).lastInsertRowid,
+        )
+      const i1 = mkIssue(sp1, 'scan1.pdf', 'ocr_capped')
+      const i2 = mkIssue(sp1, 'scan2.pdf', 'ocr_capped')
+      const i3 = mkIssue(sp2, 'locked.zip', 'encrypted_skipped')
+
+      const pgIss = await (await fetch(`${url}/api/progress?full=1`, { headers })).json()
+      expect(pgIss.data.issuesTotal).toBe(3)
+
+      const issList = await (await fetch(`${url}/api/kb/issues`, { headers })).json()
+      expect(issList.data.total).toBe(3)
+      expect(issList.data.byStatus).toEqual({ ocr_capped: 2, encrypted_skipped: 1 })
+
+      // 批量转 L1（按筛选范围清理 sp1 的 ocr_capped）
+      const toL1 = await (
+        await fetch(`${url}/api/kb/issues/batch-action`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ action: 'set_meta_only', scope: { spaceId: sp1, status: 'ocr_capped' } }),
+        })
+      ).json()
+      expect(toL1.data.affected).toBe(2)
+      expect((db.prepare(`SELECT status, effective_index_level FROM indexed_files WHERE id = ?`).get(i1) as any).effective_index_level).toBe('meta_only')
+      expect((db.prepare(`SELECT status FROM indexed_files WHERE id = ?`).get(i2) as any).status).toBe('skipped')
+
+      // 加密跳过项执行 requeue_ocr 会自动跳过，不入队
+      const rqEnc = await (
+        await fetch(`${url}/api/kb/issues/batch-action`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ action: 'requeue_ocr', fileIds: [i3] }),
+        })
+      ).json()
+      expect(rqEnc.data.queued).toBe(0)
+      expect(rqEnc.data.skipped).toBe(1)
+
+      // 忽略移除索引
+      const ig = await (
+        await fetch(`${url}/api/kb/issues/batch-action`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ action: 'ignore', fileIds: [i3] }),
+        })
+      ).json()
+      expect(ig.data.affected).toBe(1)
+      expect(db.prepare(`SELECT id FROM indexed_files WHERE id = ?`).get(i3)).toBeUndefined()
     } finally {
       await new Promise<void>((resolve) => {
         server.close(() => resolve())

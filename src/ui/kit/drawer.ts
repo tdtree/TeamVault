@@ -123,10 +123,11 @@ function issueRow(spaceId, kind, f){
     + '<span class="tv-badge amber">' + badge + '</span>'
     + '<span style="flex:1;word-break:break-all">' + esc(relLabel(f.rel_path)) + '</span>';
   if(isCapped){
-    html += '<button type="button" class="tv-btn tv-btn-primary" data-pg-file="' + esc(f.id)
-      + '" data-pg-space="' + esc(spaceId) + '">手动识字</button>';
+    html += '<button type="button" class="tv-btn tv-btn-primary tv-btn-sm" data-pg-file="' + esc(f.id)
+      + '" data-pg-space="' + esc(spaceId) + '">手动识字</button> '
+      + '<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-pg-l1="' + esc(f.id) + '">转L1</button>';
   }else{
-    html += '<span class="tv-muted">请解压后再放入目录</span>';
+    html += '<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-pg-l1="' + esc(f.id) + '">消提示</button>';
   }
   return html + '</div>';
 }
@@ -156,7 +157,11 @@ function renderDrawer(snap){
   html += '</div>';
   html += jobsSectionHtml(jobRes);
 
-  html += '<div class="tv-drawer-section"><h4>需要人工处理的文件</h4>';
+  var issuesTotal = Number((snap && snap.issuesTotal !== undefined) ? snap.issuesTotal : issues.length);
+  html += '<div class="tv-drawer-section"><div class="tv-row" style="justify-content:space-between;align-items:center;margin-bottom:6px">'
+    + '<h4 style="margin:0">需要人工处理的文件' + (issuesTotal > 0 ? ('（共 ' + issuesTotal + '）') : '') + '</h4>'
+    + (issuesTotal > 0 ? '<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" id="tvIssuesBatchBtn">批量一键处理</button>' : '')
+    + '</div>';
   if(!issues.length){
     html += '<p class="tv-muted">暂时没有加密跳过或超页待识字的文件。</p>';
   }else{
@@ -174,6 +179,20 @@ function renderDrawer(snap){
   body.onclick = function(ev){
     var t = ev.target;
     if(!t || !t.closest) return;
+    if(t.closest('#tvIssuesBatchBtn') && TV.openIssuesBatchModal){
+      TV.openIssuesBatchModal(function(){ if(openFlag) loadDrawer(); refresh(); });
+      return;
+    }
+    var l1Btn = t.closest('[data-pg-l1]');
+    if(l1Btn && !l1Btn.disabled){
+      var lid = Number(l1Btn.getAttribute('data-pg-l1') || 0);
+      l1Btn.disabled = true; l1Btn.textContent = '处理中…';
+      TV.api('POST','/api/kb/issues/batch-action',{ action:'set_meta_only', fileIds:[lid] }).then(function(){
+        TV.toast('已转为 L1 仅文件（保留文件搜索）','ok');
+        if(openFlag) loadDrawer();
+      }).catch(function(e){ l1Btn.disabled = false; l1Btn.textContent = '转L1'; TV.toast((e && e.message) || '处理失败','err'); });
+      return;
+    }
     var ocrBtn = t.closest('[data-job-ocr]');
     if(ocrBtn){ confirmJobOcr(ocrBtn); return; }
     var cancelBtn = t.closest('[data-job-cancel]');

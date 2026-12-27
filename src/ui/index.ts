@@ -17,6 +17,7 @@ import { filePreviewJs } from './kit/file-preview.js'
 import { fileLevelJs } from './kit/file-level.js'
 import { ragCleanupModalJs } from './kit/rag-cleanup-modal.js'
 import { draftBatchModalJs } from './kit/draft-batch-modal.js'
+import { issuesBatchModalJs } from './kit/issues-batch-modal.js'
 import { fileExplorerJs } from './kit/file-explorer.js'
 import { homeViewJs } from './views/home.js'
 import { alertsViewJs } from './views/alerts.js'
@@ -106,6 +107,7 @@ const STATIC_APP_HTML = (() => {
     fileLevelJs,
     ragCleanupModalJs,
     draftBatchModalJs,
+    issuesBatchModalJs,
     fileExplorerJs,
     searchModalJs,
     homeViewJs,

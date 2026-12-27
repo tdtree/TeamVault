@@ -1517,16 +1517,11 @@ async function processFileReindex(
     | { id: number; content_hash?: string }
     | undefined
   if (row) {
-    const docRows = db
-      .prepare(
-        `SELECT id FROM kb_documents WHERE indexed_file_id = ? OR (space_id = ? AND source_path = ?)`,
-      )
-      .all(Number(row.id), spaceId, relPath) as Array<{ id: number }>
-    for (const doc of docRows) deleteDocument(db, Number(doc.id))
-    db.prepare(`DELETE FROM indexed_files WHERE id = ?`).run(Number(row.id))
+    // 保留 indexed_files 行（及 index_level_override 设定），仅清除旧缓存并标记 pending，交由 onlyRelPath 精准重扫
     if (row.content_hash) {
       db.prepare(`DELETE FROM parse_cache WHERE content_hash = ?`).run(row.content_hash)
     }
+    db.prepare(`UPDATE indexed_files SET parse_status = 'pending' WHERE id = ?`).run(Number(row.id))
   }
 
   const callback = createNasLedgerCallback(db, {
@@ -1536,6 +1531,7 @@ async function processFileReindex(
     userName: asText(job.created_by) || 'system',
   })
   await scanSpace(db, spaceId, {
+    onlyRelPath: relPath,
     ...(opts.parserOptions ? { parserOptions: opts.parserOptions } : {}),
     onLedgerCandidate: callback,
   })

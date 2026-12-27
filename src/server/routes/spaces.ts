@@ -67,6 +67,7 @@ import { chunkMarkdown } from '../../kb/chunker.js'
 import {
   bumpKbVectorEpoch,
   deleteDocument,
+  deleteDocumentsBatch,
   getChunkRows,
   getDocument,
   insertDocumentWithChunks,
@@ -1667,8 +1668,16 @@ export function registerSpacesRoutes(router: Router, _appCtx: AppContext): void 
       : rawJobs.filter((j) => j.space_id === null || allowedSet.has(Number(j.space_id)))
     const stats = getIngestJobStats(ctx.db)
     let issues: Array<{ id: number; space_id: number; space_name: string; rel_path: string; status: string }> = []
+    let issuesTotal = 0
     if (spaceIds.length > 0) {
       const ph = spaceIds.map(() => '?').join(',')
+      const totRow = ctx.db
+        .prepare(
+          `SELECT COUNT(*) AS cnt FROM indexed_files
+           WHERE space_id IN (${ph}) AND status IN ('ocr_capped', 'encrypted_skipped')`,
+        )
+        .get(...spaceIds) as { cnt?: number } | undefined
+      issuesTotal = Number(totRow?.cnt ?? 0)
       const rows = ctx.db
         .prepare(
           `SELECT id, space_id, rel_path, status FROM indexed_files
@@ -1695,7 +1704,258 @@ export function registerSpacesRoutes(router: Router, _appCtx: AppContext): void 
         daily_ocr_page_budget: Number(sRow?.daily_ocr_page_budget ?? 0),
       }
     }
-    ctx.ok({ progress, cleanup, spaces: spaceRows, jobs, stats, issues, ocrBudget })
+    ctx.ok({ progress, cleanup, spaces: spaceRows, jobs, stats, issues, issuesTotal, ocrBudget })
+  })
+
+  // ==================== 人工待处理文件（ocr_capped / encrypted_skipped）列表与一键批量处理 ====================
+
+  router.add('GET', '/api/kb/issues', async (ctx) => {
+    const user = ctx.requireUser()
+    const isAdm = Number(user.is_admin) === 1
+    const spaceIdsAll = isAdm
+      ? (ctx.db.prepare(`SELECT id FROM mount_spaces ORDER BY id ASC`).all() as Array<{ id: number }>).map((r) => Number(r.id))
+      : getSpaceScope(ctx.db, user)
+    if (spaceIdsAll.length === 0) {
+      ctx.ok({ total: 0, byStatus: { ocr_capped: 0, encrypted_skipped: 0 }, spaces: [], items: [] })
+      return
+    }
+    const rawSpaceId = Number(ctx.query.get('spaceId') ?? '0')
+    const filterSpaceId = Number.isInteger(rawSpaceId) && rawSpaceId > 0 ? rawSpaceId : 0
+    if (filterSpaceId && !spaceIdsAll.includes(filterSpaceId)) {
+      throw ctx.fail(403, PERMISSION_DENIED_ERROR)
+    }
+    const statusParam = asText(ctx.query.get('status'))
+    if (statusParam && statusParam !== 'ocr_capped' && statusParam !== 'encrypted_skipped') {
+      throw ctx.fail(400, '状态筛选只能为 ocr_capped 或 encrypted_skipped')
+    }
+    const limitRaw = Number(ctx.query.get('limit') ?? '50')
+    const offsetRaw = Number(ctx.query.get('offset') ?? '0')
+    const limit = Number.isFinite(limitRaw) ? Math.max(1, Math.min(200, Math.floor(limitRaw))) : 50
+    const offset = Number.isFinite(offsetRaw) ? Math.max(0, Math.floor(offsetRaw)) : 0
+
+    const phAll = spaceIdsAll.map(() => '?').join(',')
+    const spaceCountRows = ctx.db
+      .prepare(
+        `SELECT f.space_id, s.name AS space_name, COUNT(*) AS cnt
+         FROM indexed_files f
+         LEFT JOIN mount_spaces s ON s.id = f.space_id
+         WHERE f.space_id IN (${phAll}) AND f.status IN ('ocr_capped', 'encrypted_skipped')
+         GROUP BY f.space_id
+         ORDER BY cnt DESC, f.space_id ASC`,
+      )
+      .all(...spaceIdsAll) as Array<{ space_id: number; space_name?: string; cnt: number }>
+
+    const scopeIds = filterSpaceId ? [filterSpaceId] : spaceIdsAll
+    const phScope = scopeIds.map(() => '?').join(',')
+    const byStatusRows = ctx.db
+      .prepare(
+        `SELECT status, COUNT(*) AS cnt FROM indexed_files
+         WHERE space_id IN (${phScope}) AND status IN ('ocr_capped', 'encrypted_skipped')
+         GROUP BY status`,
+      )
+      .all(...scopeIds) as Array<{ status: string; cnt: number }>
+    const byStatus = { ocr_capped: 0, encrypted_skipped: 0 }
+    for (const r of byStatusRows) {
+      if (r.status === 'ocr_capped') byStatus.ocr_capped = Number(r.cnt ?? 0)
+      if (r.status === 'encrypted_skipped') byStatus.encrypted_skipped = Number(r.cnt ?? 0)
+    }
+
+    const whereStatuses = statusParam ? [statusParam] : ['ocr_capped', 'encrypted_skipped']
+    const phStatus = whereStatuses.map(() => '?').join(',')
+    const total = statusParam ? byStatus[statusParam as 'ocr_capped' | 'encrypted_skipped'] : byStatus.ocr_capped + byStatus.encrypted_skipped
+    const items = ctx.db
+      .prepare(
+        `SELECT f.id, f.space_id, s.name AS space_name, f.rel_path, f.file_ext, f.status,
+                f.error_msg, f.ocr_pages_used, f.updated_at
+         FROM indexed_files f
+         LEFT JOIN mount_spaces s ON s.id = f.space_id
+         WHERE f.space_id IN (${phScope}) AND f.status IN (${phStatus})
+         ORDER BY f.updated_at DESC, f.id DESC
+         LIMIT ? OFFSET ?`,
+      )
+      .all(...scopeIds, ...whereStatuses, limit, offset) as Array<Record<string, unknown>>
+
+    ctx.ok({
+      total,
+      byStatus,
+      spaces: spaceCountRows.map((r) => ({
+        id: Number(r.space_id),
+        name: String(r.space_name || `空间 #${r.space_id}`),
+        count: Number(r.cnt ?? 0),
+      })),
+      items,
+      limit,
+      offset,
+    })
+  })
+
+  router.add('POST', '/api/kb/issues/batch-action', async (ctx) => {
+    const user = requireKbManager(ctx)
+    const isAdm = Number(user.is_admin) === 1
+    const body = await ctx.readJson<{
+      action?: string
+      fileIds?: unknown
+      scope?: { spaceId?: number; status?: string }
+    }>()
+    const action = asText(body?.action)
+    if (!['set_meta_only', 'set_text_only', 'requeue_ocr', 'ignore'].includes(action)) {
+      throw ctx.fail(400, '无效的批量处理动作')
+    }
+
+    const allowedSpaces = isAdm
+      ? (ctx.db.prepare(`SELECT id FROM mount_spaces ORDER BY id ASC`).all() as Array<{ id: number }>).map((r) => Number(r.id))
+      : getSpaceScope(ctx.db, user)
+    if (allowedSpaces.length === 0) throw ctx.fail(403, PERMISSION_DENIED_ERROR)
+
+    const rawIds = Array.isArray(body?.fileIds) ? body.fileIds : []
+    const fileIds = Array.from(
+      new Set(rawIds.map((x) => Number(x)).filter((n) => Number.isSafeInteger(n) && n > 0)),
+    ).slice(0, 500)
+
+    let targetRows: Array<{ id: number; space_id: number; rel_path: string; status: string; content_hash: string }> = []
+    if (fileIds.length > 0) {
+      const phIds = fileIds.map(() => '?').join(',')
+      const phSp = allowedSpaces.map(() => '?').join(',')
+      targetRows = ctx.db
+        .prepare(
+          `SELECT id, space_id, rel_path, status, content_hash FROM indexed_files
+           WHERE id IN (${phIds}) AND space_id IN (${phSp}) AND status IN ('ocr_capped', 'encrypted_skipped')`,
+        )
+        .all(...fileIds, ...allowedSpaces) as typeof targetRows
+    } else if (body?.scope) {
+      const rawSid = Number(body.scope.spaceId ?? 0)
+      const sid = Number.isInteger(rawSid) && rawSid > 0 ? rawSid : 0
+      if (sid && !allowedSpaces.includes(sid)) throw ctx.fail(403, PERMISSION_DENIED_ERROR)
+      const statusParam = asText(body.scope.status)
+      if (statusParam && statusParam !== 'ocr_capped' && statusParam !== 'encrypted_skipped') {
+        throw ctx.fail(400, '无效的状态筛选')
+      }
+      const scopeIds = sid ? [sid] : allowedSpaces
+      const statuses = statusParam ? [statusParam] : ['ocr_capped', 'encrypted_skipped']
+      const phSp = scopeIds.map(() => '?').join(',')
+      const phSt = statuses.map(() => '?').join(',')
+      targetRows = ctx.db
+        .prepare(
+          `SELECT id, space_id, rel_path, status, content_hash FROM indexed_files
+           WHERE space_id IN (${phSp}) AND status IN (${phSt})
+           ORDER BY updated_at DESC, id DESC`,
+        )
+        .all(...scopeIds, ...statuses) as typeof targetRows
+    } else {
+      throw ctx.fail(400, '请先勾选文件或指定筛选范围')
+    }
+
+    if (targetRows.length === 0) {
+      ctx.ok({ action, affected: 0, queued: 0, skipped: 0 })
+      return
+    }
+
+    const now = ctx.nowMs()
+    let affected = 0
+    let queued = 0
+    let skipped = 0
+
+    if (action === 'set_meta_only') {
+      const ids = targetRows.map((r) => Number(r.id))
+      for (let i = 0; i < ids.length; i += 200) {
+        const slice = ids.slice(i, i + 200)
+        const ph = slice.map(() => '?').join(',')
+        const info = ctx.db
+          .prepare(
+            `UPDATE indexed_files
+             SET status = 'skipped',
+                 effective_index_level = 'meta_only',
+                 parse_status = 'meta_only',
+                 error_msg = '已批量设为仅文件索引（L1），保留文件搜索',
+                 updated_at = ?
+             WHERE id IN (${ph})`,
+          )
+          .run(now, ...slice)
+        affected += Number(info.changes ?? 0)
+      }
+      // 若已有文档记录，软停用进入 14/30 天宽限期（保留文件索引）
+      for (const r of targetRows) {
+        markFileOutOfScope(ctx.db, {
+          indexedFileId: Number(r.id),
+          spaceId: Number(r.space_id),
+          relPath: r.rel_path,
+          nowMs: now,
+        })
+      }
+    } else if (action === 'ignore') {
+      const docIdSet = new Set<number>()
+      const ids = targetRows.map((r) => Number(r.id))
+      for (let i = 0; i < targetRows.length; i += 200) {
+        const slice = targetRows.slice(i, i + 200)
+        for (const r of slice) {
+          const docs = ctx.db
+            .prepare(`SELECT id FROM kb_documents WHERE indexed_file_id = ? OR (space_id = ? AND source_path = ?)`)
+            .all(Number(r.id), Number(r.space_id), r.rel_path) as Array<{ id: number }>
+          for (const d of docs) docIdSet.add(Number(d.id))
+        }
+      }
+      if (docIdSet.size > 0) deleteDocumentsBatch(ctx.db, Array.from(docIdSet))
+      for (let i = 0; i < ids.length; i += 200) {
+        const slice = ids.slice(i, i + 200)
+        const ph = slice.map(() => '?').join(',')
+        const info = ctx.db.prepare(`DELETE FROM indexed_files WHERE id IN (${ph})`).run(...slice)
+        affected += Number(info.changes ?? 0)
+      }
+    } else {
+      // requeue_ocr / set_text_only：加密包不能重识别；单批最多入队 100 个异步任务防打爆接口
+      const isOcr = action === 'requeue_ocr'
+      const targetLevel: IndexLevel = isOcr ? 'full_rag' : 'text_only'
+      const eligible = targetRows.filter((r) => r.status === 'ocr_capped')
+      skipped = targetRows.length - eligible.length
+      const toQueue = eligible.slice(0, 100)
+      const rest = eligible.slice(100)
+      for (const r of toQueue) {
+        if (r.content_hash) {
+          ctx.db.prepare(`DELETE FROM parse_cache WHERE content_hash = ?`).run(r.content_hash)
+        }
+        ctx.db
+          .prepare(
+            `UPDATE indexed_files
+             SET index_level_override = ?, parse_status = 'pending', updated_at = ?
+             WHERE id = ?`,
+          )
+          .run(targetLevel, now, Number(r.id))
+        enqueueIngestJob(ctx.db, {
+          job_type: 'file_reindex',
+          space_id: Number(r.space_id),
+          rel_path: r.rel_path,
+          priority: 10,
+          created_by: user.username,
+          nowMs: now,
+        })
+        queued++
+        affected++
+      }
+      for (const r of rest) {
+        ctx.db
+          .prepare(
+            `UPDATE indexed_files
+             SET index_level_override = ?, parse_status = 'pending', updated_at = ?
+             WHERE id = ?`,
+          )
+          .run(targetLevel, now, Number(r.id))
+        affected++
+      }
+    }
+
+    writeAuditLog(
+      ctx.db,
+      {
+        username: user.username,
+        action: 'kb_issues_batch',
+        target_type: 'indexed_file',
+        target_id: 0,
+        summary: `批量处理人工待处理文件：${action}，影响 ${affected} 项，入队 ${queued} 项`,
+        snapshot: { action, affected, queued, skipped, scoped: fileIds.length === 0 ? body?.scope : undefined },
+      },
+      now,
+    )
+    ctx.ok({ action, affected, queued, skipped })
   })
 
   router.add('POST', '/api/kb/rag-cleanup/run', async (ctx) => {
