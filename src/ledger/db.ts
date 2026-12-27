@@ -1054,8 +1054,11 @@ function migrateMountSpaceIndexDefaults(db: Db): void {
 }
 
 // 存量 indexed_files 解析状态与生效级别回填（仅在首次新增列时执行一次）
+// 使用索引 + 集合 IN 子查询（O(N)），避免在万级文档 / 百万切片库上触发相关 EXISTS OR 笛卡尔扫描
 function migrateIndexedFilesParseStatus(db: Db): void {
   db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_kb_docs_indexed_file ON kb_documents(indexed_file_id);
+    CREATE INDEX IF NOT EXISTS idx_kb_docs_space_source ON kb_documents(space_id, source_path);
     UPDATE indexed_files
        SET parse_status = 'ocr_capped', effective_index_level = 'full_rag'
      WHERE status = 'ocr_capped';
@@ -1066,33 +1069,30 @@ function migrateIndexedFilesParseStatus(db: Db): void {
        SET parse_status = 'meta_only', effective_index_level = 'meta_only'
      WHERE status IN ('skipped', 'encrypted_skipped');
     UPDATE indexed_files
-       SET parse_status = CASE
-         WHEN EXISTS (
-           SELECT 1 FROM kb_documents d
+       SET parse_status = 'indexed_l2', effective_index_level = 'text_only'
+     WHERE status = 'indexed'
+       AND (
+         id IN (SELECT indexed_file_id FROM kb_documents WHERE indexed_file_id IS NOT NULL)
+         OR (space_id, rel_path) IN (SELECT space_id, source_path FROM kb_documents WHERE source_path != '')
+       );
+    UPDATE indexed_files
+       SET parse_status = 'indexed_l3', effective_index_level = 'full_rag'
+     WHERE status = 'indexed'
+       AND (
+         id IN (
+           SELECT d.indexed_file_id FROM kb_documents d
            JOIN kb_chunks c ON c.doc_id = d.id
-           WHERE (d.indexed_file_id = indexed_files.id OR (d.space_id = indexed_files.space_id AND d.source_path = indexed_files.rel_path))
-             AND c.embedding IS NOT NULL AND c.embed_dim > 0
-         ) THEN 'indexed_l3'
-         WHEN EXISTS (
-           SELECT 1 FROM kb_documents d
-           WHERE d.indexed_file_id = indexed_files.id OR (d.space_id = indexed_files.space_id AND d.source_path = indexed_files.rel_path)
-         ) THEN 'indexed_l2'
-         ELSE 'meta_only'
-       END,
-       effective_index_level = CASE
-         WHEN EXISTS (
-           SELECT 1 FROM kb_documents d
+           WHERE d.indexed_file_id IS NOT NULL AND c.embedding IS NOT NULL AND c.embed_dim > 0
+         )
+         OR (space_id, rel_path) IN (
+           SELECT d.space_id, d.source_path FROM kb_documents d
            JOIN kb_chunks c ON c.doc_id = d.id
-           WHERE (d.indexed_file_id = indexed_files.id OR (d.space_id = indexed_files.space_id AND d.source_path = indexed_files.rel_path))
-             AND c.embedding IS NOT NULL AND c.embed_dim > 0
-         ) THEN 'full_rag'
-         WHEN EXISTS (
-           SELECT 1 FROM kb_documents d
-           WHERE d.indexed_file_id = indexed_files.id OR (d.space_id = indexed_files.space_id AND d.source_path = indexed_files.rel_path)
-         ) THEN 'text_only'
-         ELSE 'meta_only'
-       END
-     WHERE status = 'indexed';
+           WHERE d.source_path != '' AND c.embedding IS NOT NULL AND c.embed_dim > 0
+         )
+       );
+    UPDATE indexed_files
+       SET parse_status = 'meta_only', effective_index_level = 'meta_only'
+     WHERE status = 'indexed' AND parse_status = 'pending';
   `)
 }
 
