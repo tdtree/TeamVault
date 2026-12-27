@@ -23,7 +23,7 @@ var ST_CAPPED='ocr'+'_capped',ST_ENCRYPTED='encrypted'+'_skipped',F_ALLOW_OCR='a
 var MODE_LABEL={};MODE_LABEL[MODE_SEARCH]='仅查资料';MODE_LABEL[MODE_LEDGER]='自动识别入账';MODE_LABEL[MODE_BOTH]='资料与入账双开启';
 var FILE_STATUS_LABEL={indexed:'已生效',skipped:'已跳过'};
 FILE_STATUS_LABEL[ST_ENCRYPTED]='加密跳过';FILE_STATUS_LABEL[ST_CAPPED]='超页待手动识字';FILE_STATUS_LABEL['error']='失败';
-var kbState={tab:'spaces',spaces:[],files:{},docs:[],activeId:0,active:null,spacesTried:false,spacesLoading:null,spaceDeptFilter:'',docDeptFilter:'',selectedSpaceId:0};
+var kbState={tab:'spaces',spaces:[],files:{},docs:[],activeId:0,active:null,spacesTried:false,spacesLoading:null,spaceDeptFilter:'',docDeptFilter:'',selectedSpaceId:0,selectedSpaceIds:{}};
 function kbDepts(){return (TV.state&&Array.isArray(TV.state.departments))?TV.state.departments:[]}
 function kbDeptName(id){
   if(id===null||id===undefined||id===''||id==='public'||Number(id)<=0)return '全员公共';
@@ -49,6 +49,8 @@ var KB_HTML='<div class="tv-tabs" id="kbTabs">'
  +'<select class="tv-select" id="kbSpaceDeptFilter" aria-label="按部门筛选"></select>'
  +'<span class="tv-kb-tip" title="模式说明：仅查资料 / 自动识别入账 / 资料与入账双开启；拖放文件到页面任意位置即可上传入队。">?</span>'
  +'<span style="flex:1"></span>'
+ +'<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" id="kbSpaceSelAll" hidden>全选</button>'
+ +'<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" id="kbSpaceBatchSet" hidden>批量设置</button>'
  +'<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" id="kbRagCleanup" hidden>超期清理</button>'
  +'<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" id="kbSpaceBatch" hidden>批量挂载</button>'
  +'<button type="button" class="tv-btn tv-btn-primary tv-btn-sm" id="kbSpaceAdd" hidden>+ 新增空间</button>'
@@ -134,9 +136,11 @@ function kbWire(){
     if(b)kbSwitchTab(b.getAttribute('data-ktab'));
   };
   var isAdm=can('is_admin');
-  var addBtn=$('#kbSpaceAdd'),batchBtn=$('#kbSpaceBatch'),clBtn=$('#kbRagCleanup');
+  var addBtn=$('#kbSpaceAdd'),batchBtn=$('#kbSpaceBatch'),clBtn=$('#kbRagCleanup'),selAllBtn=$('#kbSpaceSelAll'),bSetBtn=$('#kbSpaceBatchSet');
   if(addBtn){if(isAdm)addBtn.removeAttribute('hidden');addBtn.onclick=function(){if(!can('is_admin')){TV.toast('权限不足，请联系管理员开通','warn');return}kbSpaceModal(null)}}
   if(batchBtn){if(isAdm)batchBtn.removeAttribute('hidden');batchBtn.onclick=function(){kbBatchMountModal()}}
+  if(selAllBtn){if(isAdm)selAllBtn.removeAttribute('hidden');selAllBtn.onclick=function(){kbToggleSelectAllSpaces()}}
+  if(bSetBtn){if(isAdm)bSetBtn.removeAttribute('hidden');bSetBtn.onclick=function(){kbBatchSpaceSettingsModal()}}
   if(clBtn){if(isAdm||can('can_manage_kb'))clBtn.removeAttribute('hidden');clBtn.onclick=function(){if(TV.ragCleanupModal)TV.ragCleanupModal()}}
   var sf=$('#kbSpaceDeptFilter');if(sf)sf.onchange=function(){kbState.spaceDeptFilter=String(sf.value||'');kbRenderSpacesList()};
   var df=$('#kbDocDeptFilter');if(df)df.onchange=function(){kbState.docDeptFilter=String(df.value||'');kbLoadDocs()};
@@ -199,6 +203,8 @@ function kbWire(){
   };
   var listEl=$('#kbSpaceList');
   if(listEl)listEl.addEventListener('change',function(ev){
+    var chk=ev.target&&ev.target.closest?ev.target.closest('[data-sp-chk]'):null;
+    if(chk){kbState.selectedSpaceIds[chk.getAttribute('data-sp-chk')]=Boolean(chk.checked);kbUpdateBatchBtn();return}
     var sel=ev.target&&ev.target.closest?ev.target.closest('[data-file-status]'):null;
     if(!sel)return;
     var sid=Number(sel.getAttribute('data-file-status'));

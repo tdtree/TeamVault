@@ -1157,6 +1157,93 @@ export function registerSpacesRoutes(router: Router, _appCtx: AppContext): void 
   router.add('PUT', '/api/spaces/:id', handleUpdateSpace)
   router.add('PATCH', '/api/spaces/:id', handleUpdateSpace)
 
+  // 批量更新多个挂载空间的常规参数与 L 索引等级（仅更新勾选的字段）
+  router.add('POST', '/api/spaces/batch-update', async (ctx) => {
+    const user = requireAdmin(ctx)
+    const body = await ctx.readJson<{
+      spaceIds?: unknown
+      patch?: Record<string, unknown>
+    }>()
+    const rawIds = Array.isArray(body?.spaceIds) ? body.spaceIds : []
+    const spaceIds = Array.from(
+      new Set(rawIds.map((x) => Number(x)).filter((n) => Number.isSafeInteger(n) && n > 0)),
+    ).slice(0, 100)
+    if (spaceIds.length === 0) throw ctx.fail(400, '请至少选择 1 个挂载空间')
+    const patch = body?.patch && typeof body.patch === 'object' ? body.patch : {}
+
+    const sets: string[] = []
+    const vals: Array<string | number> = []
+    const appliedKeys: string[] = []
+    const has = (k: string) => Object.prototype.hasOwnProperty.call(patch, k)
+
+    if (has('index_mode') || has('indexMode')) {
+      const mode = asText(patch.index_mode ?? patch.indexMode)
+      if (!SPACE_INDEX_MODES.includes(mode)) {
+        throw ctx.fail(400, '索引级别只能为 meta_only、text_only 或 full_rag')
+      }
+      sets.push('index_mode = ?')
+      vals.push(mode)
+      appliedKeys.push('index_mode')
+    }
+    if (has('ingest_mode') || has('ingestMode')) {
+      const mode = asText(patch.ingest_mode ?? patch.ingestMode)
+      if (!INGEST_MODES.includes(mode)) {
+        throw ctx.fail(400, '空间模式只能为 kb_only、ledger_inbox 或 both')
+      }
+      sets.push('ingest_mode = ?')
+      vals.push(mode)
+      appliedKeys.push('ingest_mode')
+    }
+    if (has('allow_cloud_ocr') || has('allowCloudOcr')) {
+      sets.push('allow_cloud_ocr = ?')
+      vals.push(asFlag(patch.allow_cloud_ocr ?? patch.allowCloudOcr, 0))
+      appliedKeys.push('allow_cloud_ocr')
+    }
+    if (has('auto_promote_by_tag') || has('autoPromoteByTag')) {
+      sets.push('auto_promote_by_tag = ?')
+      vals.push(asFlag(patch.auto_promote_by_tag ?? patch.autoPromoteByTag, 0))
+      appliedKeys.push('auto_promote_by_tag')
+    }
+    if (has('allow_image_ocr') || has('allowImageOcr')) {
+      sets.push('allow_image_ocr = ?')
+      vals.push(asFlag(patch.allow_image_ocr ?? patch.allowImageOcr, 0))
+      appliedKeys.push('allow_image_ocr')
+    }
+    if (has('enabled')) {
+      sets.push('enabled = ?')
+      vals.push(asFlag(patch.enabled, 1))
+      appliedKeys.push('enabled')
+    }
+    if (sets.length === 0) throw ctx.fail(400, '请至少勾选 1 项要批量修改的参数')
+
+    const policyChanged = appliedKeys.some((k) => k !== 'enabled')
+    const now = ctx.nowMs()
+    const placeholders = spaceIds.map(() => '?').join(', ')
+    const tx = ctx.db.transaction(() => {
+      const info = ctx.db
+        .prepare(`UPDATE mount_spaces SET ${sets.join(', ')} WHERE id IN (${placeholders})`)
+        .run(...vals, ...spaceIds)
+      if (policyChanged) {
+        for (const sid of spaceIds) markSpaceFilesPendingReeval(ctx.db, sid)
+      }
+      return Number(info.changes ?? 0)
+    })
+    const updated = tx()
+    writeAuditLog(
+      ctx.db,
+      {
+        username: user.username,
+        action: 'space_batch_config',
+        target_type: 'mount_space',
+        target_id: 0,
+        summary: `批量更新 ${updated} 个挂载空间：${appliedKeys.join(', ')}`,
+        snapshot: { spaceIds, patch },
+      },
+      now,
+    )
+    ctx.ok({ updated, spaceIds, appliedKeys })
+  })
+
   // ==================== 空间目录级分级规则 CRUD 与路径预览 ====================
 
   router.add('GET', '/api/spaces/:id/rules', async (ctx) => {

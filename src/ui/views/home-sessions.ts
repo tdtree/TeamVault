@@ -8,26 +8,31 @@ function hmAlertsBar(kind, badgeCls, badgeText, text, btnLabel){
     +'<span>'+text+'</span><span class="tv-topbar-spacer"></span>'
     +'<button type="button" class="tv-btn tv-btn-primary tv-btn-sm" data-alert="'+kind+'">'+esc(btnLabel)+'</button></div>';
 }
-function hmRenderAlerts(expCount,pending){
+function hmRenderAlerts(expCount,pendingInfo){
   var box=$('#hmAlerts');if(!box)return;
   var html='';
   var exp=Number(expCount||0);
   if(exp>0){
     html+=hmAlertsBar('exp','amber','到期提醒','30 天内有 <b class="tv-num">'+esc(exp)+'</b> 项人员或资质即将到期','去查看');
   }
-  var list=pending||[];
-  if(list.length>0){
-    var nas=0;
-    for(var i=0;i<list.length;i++){if(list[i]&&list[i].source_origin==='nas_auto')nas++}
-    var text=nas>0?('NAS 资料夹新识别出 <b class="tv-num">'+esc(nas)+'</b> 份发票/合同待确认'):('有 <b class="tv-num">'+esc(list.length)+'</b> 份票据/合同待确认入账');
-    html+=hmAlertsBar('draft','blue','待确认',text,'去核对');
+  var total=Array.isArray(pendingInfo)?pendingInfo.length:Number((pendingInfo&&pendingInfo.total)||0);
+  var nas=Array.isArray(pendingInfo)
+    ? pendingInfo.filter(function(x){return x&&x.source_origin==='nas_auto'}).length
+    : Number((pendingInfo&&pendingInfo.nasCount)||0);
+  if(total>0){
+    var text=nas>0?('NAS 资料夹新识别出 <b class="tv-num">'+esc(nas)+'</b> 份发票/合同待确认（共 '+esc(total)+' 份）'):('有 <b class="tv-num">'+esc(total)+'</b> 份票据/合同待确认入账');
+    html+=hmAlertsBar('draft','blue','待确认',text,'多选入库 / 核对');
   }
   box.innerHTML=html;
   box.onclick=function(ev){
     var b=ev.target&&ev.target.closest?ev.target.closest('[data-alert]'):null;
     if(!b)return;
     if(b.getAttribute('data-alert')==='exp'){TV.ledgerFocus='exp';nav('#/ledger');return}
-    hmOpenDraftDrawer(function(){hmRefreshAlerts()});
+    if(TV.openBatchDraftsModal){
+      TV.openBatchDraftsModal(function(){hmRefreshAlerts()},{onOpenCards:function(){hmOpenDraftDrawer(function(){hmRefreshAlerts()})}});
+    }else{
+      hmOpenDraftDrawer(function(){hmRefreshAlerts()});
+    }
   };
 }
 async function hmRefreshAlerts(){
@@ -36,8 +41,8 @@ async function hmRefreshAlerts(){
   if(!exp&&m.expiring_soon_count===undefined){
     try{var fresh=await TV.api('GET','/api/auth/me');exp=Number(fresh&&fresh.expiring_soon_count||0)}catch(e){}
   }
-  var pending=[];
-  try{pending=(await TV.api('GET','/api/drafts?status=pending'))||[]}catch(e){pending=[]}
+  var pending={total:0,nasCount:0};
+  try{pending=(await TV.api('GET','/api/drafts?status=pending&withMeta=1&limit=1'))||pending}catch(e){}
   hmRenderAlerts(exp,pending);
   return pending;
 }

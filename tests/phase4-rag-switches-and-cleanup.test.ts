@@ -352,4 +352,112 @@ describe('Phase 4: RAG 范围开关与宽限期自动清理', () => {
       db.close()
     }
   })
+
+  it('支持草稿列表元信息、多选一键入库/丢弃及挂载空间批量更新参数', async () => {
+    const dir = makeTempDir()
+    const db = openDatabase(join(dir, 'batch.sqlite'))
+    const secretKey = loadOrCreateSecretKey(dir)
+    ensureInitialAdmin(db, { username: 'admin', passwordHash: hashPassword('pass123456'), displayName: '管理员' })
+    const now = Date.now()
+    const sp1 = Number(
+      db
+        .prepare(
+          `INSERT INTO mount_spaces (code, name, host_mount_path, lan_path_prefix, ingest_mode, index_mode, allow_cloud_ocr, enabled, created_at)
+           VALUES ('b1', '空间一', '', '', 'kb_only', 'text_only', 1, 1, ?)`,
+        )
+        .run(now).lastInsertRowid,
+    )
+    const sp2 = Number(
+      db
+        .prepare(
+          `INSERT INTO mount_spaces (code, name, host_mount_path, lan_path_prefix, ingest_mode, index_mode, allow_cloud_ocr, enabled, created_at)
+           VALUES ('b2', '空间二', '', '', 'both', 'full_rag', 1, 1, ?)`,
+        )
+        .run(now).lastInsertRowid,
+    )
+    const d1 = Number(
+      db
+        .prepare(
+          `INSERT INTO pending_drafts (record_type, source_origin, source_ref, summary, fields_json, confidence, status, created_by, created_at)
+           VALUES ('quote', 'nas_auto', 'nas:1:a.pdf', '报价A', ?, 0.9, 'pending', 'system', ?)`,
+        )
+        .run(JSON.stringify({ customer_name: '客户甲', project_or_product: '项目A', amount: 12000, quoted_date: '2026-12-01' }), now).lastInsertRowid,
+    )
+    const d2 = Number(
+      db
+        .prepare(
+          `INSERT INTO pending_drafts (record_type, source_origin, source_ref, summary, fields_json, confidence, status, created_by, created_at)
+           VALUES ('quote', 'chat', 'chat:1', '报价B', ?, 0.9, 'pending', 'system', ?)`,
+        )
+        .run(JSON.stringify({ customer_name: '客户乙', project_or_product: '项目B', amount: 8000, quoted_date: '2026-12-02' }), now).lastInsertRowid,
+    )
+    const dBad = Number(
+      db
+        .prepare(
+          `INSERT INTO pending_drafts (record_type, source_origin, source_ref, summary, fields_json, confidence, status, created_by, created_at)
+           VALUES ('invoice', 'nas_auto', 'nas:1:bad.pdf', '缺字段发票', '{}', 0.5, 'pending', 'system', ?)`,
+        )
+        .run(now).lastInsertRowid,
+    )
+
+    const { server, url } = await startServer({ db, dataDir: dir, secretKey }, 0)
+    try {
+      const loginRes = await fetch(`${url}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username: 'admin', password: 'pass123456' }),
+      })
+      const cookie = (loginRes.headers.get('set-cookie') ?? '').split(';')[0]
+      const headers = { 'Content-Type': 'application/json', Cookie: cookie }
+
+      // withMeta=1 返回真实总数与来源计数
+      const meta = await (await fetch(`${url}/api/drafts?status=pending&withMeta=1&limit=1`, { headers })).json()
+      expect(meta.data.total).toBe(3)
+      expect(meta.data.nasCount).toBe(2)
+      expect(meta.data.byType.quote).toBe(2)
+      expect(meta.data.byType.invoice).toBe(1)
+
+      // 批量确认：正常项入库，缺字段项跳过并给出原因
+      const cf = await (
+        await fetch(`${url}/api/drafts/batch-confirm`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ draftIds: [d1, dBad] }),
+        })
+      ).json()
+      expect(cf.data.confirmed).toBe(1)
+      expect(cf.data.failed.length).toBe(1)
+      expect(Number((db.prepare(`SELECT COUNT(*) AS c FROM quotes`).get() as any).c)).toBe(1)
+
+      // 批量丢弃
+      const ds = await (
+        await fetch(`${url}/api/drafts/batch-discard`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ draftIds: [d2] }),
+        })
+      ).json()
+      expect(ds.data.discarded).toBe(1)
+
+      // 批量更新空间：仅改 index_mode，保留各自原 ingest_mode
+      const bu = await (
+        await fetch(`${url}/api/spaces/batch-update`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ spaceIds: [sp1, sp2], patch: { index_mode: 'meta_only', allow_cloud_ocr: 0 } }),
+        })
+      ).json()
+      expect(bu.data.updated).toBe(2)
+      const r1 = db.prepare(`SELECT index_mode, ingest_mode, allow_cloud_ocr FROM mount_spaces WHERE id = ?`).get(sp1) as any
+      const r2 = db.prepare(`SELECT index_mode, ingest_mode, allow_cloud_ocr FROM mount_spaces WHERE id = ?`).get(sp2) as any
+      expect(r1).toEqual({ index_mode: 'meta_only', ingest_mode: 'kb_only', allow_cloud_ocr: 0 })
+      expect(r2).toEqual({ index_mode: 'meta_only', ingest_mode: 'both', allow_cloud_ocr: 0 })
+    } finally {
+      await new Promise<void>((resolve) => {
+        server.close(() => resolve())
+        server.closeIdleConnections?.()
+      })
+      db.close()
+    }
+  })
 })
