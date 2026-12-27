@@ -15,6 +15,7 @@ import {
   startAsyncRagCleanup,
   updateRagCleanupPolicy,
 } from '../src/ingest-fs/rag-retention.js'
+import { resolveScannedFileOutcome } from '../src/ingest-fs/scanner.js'
 import { chunkMarkdown } from '../src/kb/chunker.js'
 import { insertDocumentWithChunks, searchFts } from '../src/kb/db.js'
 import { float32ToBase64, toFloat32Normalized } from '../src/kb/vector.js'
@@ -476,7 +477,7 @@ describe('Phase 4: RAG 范围开关与宽限期自动清理', () => {
       expect(issList.data.total).toBe(3)
       expect(issList.data.byStatus).toEqual({ ocr_capped: 2, encrypted_skipped: 1 })
 
-      // 批量转 L1（按筛选范围清理 sp1 的 ocr_capped）
+      // 批量转 L1（按筛选范围清理 sp1 的 ocr_capped，并写入 index_level_override 防止重扫回退）
       const toL1 = await (
         await fetch(`${url}/api/kb/issues/batch-action`, {
           method: 'POST',
@@ -485,8 +486,41 @@ describe('Phase 4: RAG 范围开关与宽限期自动清理', () => {
         })
       ).json()
       expect(toL1.data.affected).toBe(2)
-      expect((db.prepare(`SELECT status, effective_index_level FROM indexed_files WHERE id = ?`).get(i1) as any).effective_index_level).toBe('meta_only')
+      expect(db.prepare(`SELECT status, effective_index_level, index_level_override FROM indexed_files WHERE id = ?`).get(i1)).toEqual({
+        status: 'skipped',
+        effective_index_level: 'meta_only',
+        index_level_override: 'meta_only',
+      })
       expect((db.prepare(`SELECT status FROM indexed_files WHERE id = ?`).get(i2) as any).status).toBe('skipped')
+
+      // 批量转 L2：立即脱离 ocr_capped 待处理清单并写入 index_level_override='text_only'
+      const i4 = mkIssue(sp1, 'scan3.pdf', 'ocr_capped')
+      const toL2 = await (
+        await fetch(`${url}/api/kb/issues/batch-action`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ action: 'set_text_only', fileIds: [i4] }),
+        })
+      ).json()
+      expect(toL2.data.affected).toBe(1)
+      expect(toL2.data.queued).toBe(1)
+      expect(db.prepare(`SELECT status, effective_index_level, index_level_override, parse_status FROM indexed_files WHERE id = ?`).get(i4)).toEqual({
+        status: 'indexed',
+        effective_index_level: 'text_only',
+        index_level_override: 'text_only',
+        parse_status: 'pending',
+      })
+
+      // L2 text_only 刻意不调 OCR：解析器报 ocr_capped/ocr_deferred 时不回流待处理列表
+      const l2Cap = resolveScannedFileOutcome({ status: 'ocr_capped', errorMsg: '该空间已关闭云端识字' }, 'text_only')
+      expect(l2Cap.status).toBe('indexed')
+      expect(l2Cap.parseStatus).toBe('indexed_l2')
+      const l2Def = resolveScannedFileOutcome({ status: 'ocr_deferred', errorMsg: '暂不可达' }, 'text_only')
+      expect(l2Def.status).toBe('indexed')
+      expect(l2Def.parseStatus).toBe('indexed_l2')
+      // L3 full_rag 保持 ocr_capped / ocr_deferred 语义以便人工介入
+      expect(resolveScannedFileOutcome({ status: 'ocr_capped', errorMsg: '超页' }, 'full_rag').status).toBe('ocr_capped')
+      expect(resolveScannedFileOutcome({ status: 'ocr_deferred', errorMsg: '暂不可达' }, 'full_rag').parseStatus).toBe('ocr_deferred')
 
       // 加密跳过项执行 requeue_ocr 会自动跳过，不入队
       const rqEnc = await (

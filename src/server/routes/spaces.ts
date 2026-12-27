@@ -1854,6 +1854,7 @@ export function registerSpacesRoutes(router: Router, _appCtx: AppContext): void 
     let affected = 0
     let queued = 0
     let skipped = 0
+    let deferred = 0
 
     if (action === 'set_meta_only') {
       const ids = targetRows.map((r) => Number(r.id))
@@ -1865,6 +1866,7 @@ export function registerSpacesRoutes(router: Router, _appCtx: AppContext): void 
             `UPDATE indexed_files
              SET status = 'skipped',
                  effective_index_level = 'meta_only',
+                 index_level_override = 'meta_only',
                  parse_status = 'meta_only',
                  error_msg = '已批量设为仅文件索引（L1），保留文件搜索',
                  updated_at = ?
@@ -1913,13 +1915,28 @@ export function registerSpacesRoutes(router: Router, _appCtx: AppContext): void 
         if (r.content_hash) {
           ctx.db.prepare(`DELETE FROM parse_cache WHERE content_hash = ?`).run(r.content_hash)
         }
-        ctx.db
-          .prepare(
-            `UPDATE indexed_files
-             SET index_level_override = ?, parse_status = 'pending', updated_at = ?
-             WHERE id = ?`,
-          )
-          .run(targetLevel, now, Number(r.id))
+        if (isOcr) {
+          ctx.db
+            .prepare(
+              `UPDATE indexed_files
+               SET index_level_override = ?, parse_status = 'pending', updated_at = ?
+               WHERE id = ?`,
+            )
+            .run(targetLevel, now, Number(r.id))
+        } else {
+          ctx.db
+            .prepare(
+              `UPDATE indexed_files
+               SET status = 'indexed',
+                   effective_index_level = 'text_only',
+                   index_level_override = 'text_only',
+                   parse_status = 'pending',
+                   error_msg = '已转为 L2 全文，正在后台提取可用文本层（跳过扫描页识字）',
+                   updated_at = ?
+               WHERE id = ?`,
+            )
+            .run(now, Number(r.id))
+        }
         enqueueIngestJob(ctx.db, {
           job_type: 'file_reindex',
           space_id: Number(r.space_id),
@@ -1932,13 +1949,29 @@ export function registerSpacesRoutes(router: Router, _appCtx: AppContext): void 
         affected++
       }
       for (const r of rest) {
-        ctx.db
-          .prepare(
-            `UPDATE indexed_files
-             SET index_level_override = ?, parse_status = 'pending', updated_at = ?
-             WHERE id = ?`,
-          )
-          .run(targetLevel, now, Number(r.id))
+        if (isOcr) {
+          ctx.db
+            .prepare(
+              `UPDATE indexed_files
+               SET index_level_override = ?, parse_status = 'pending', updated_at = ?
+               WHERE id = ?`,
+            )
+            .run(targetLevel, now, Number(r.id))
+        } else {
+          ctx.db
+            .prepare(
+              `UPDATE indexed_files
+               SET status = 'indexed',
+                   effective_index_level = 'text_only',
+                   index_level_override = 'text_only',
+                   parse_status = 'pending',
+                   error_msg = '已转为 L2 全文，等待自动扫描提取可用文本层（跳过扫描页识字）',
+                   updated_at = ?
+               WHERE id = ?`,
+            )
+            .run(now, Number(r.id))
+        }
+        deferred++
         affected++
       }
     }
@@ -1951,11 +1984,11 @@ export function registerSpacesRoutes(router: Router, _appCtx: AppContext): void 
         target_type: 'indexed_file',
         target_id: 0,
         summary: `批量处理人工待处理文件：${action}，影响 ${affected} 项，入队 ${queued} 项`,
-        snapshot: { action, affected, queued, skipped, scoped: fileIds.length === 0 ? body?.scope : undefined },
+        snapshot: { action, affected, queued, skipped, deferred, scoped: fileIds.length === 0 ? body?.scope : undefined },
       },
       now,
     )
-    ctx.ok({ action, affected, queued, skipped })
+    ctx.ok({ action, affected, queued, skipped, deferred })
   })
 
   router.add('POST', '/api/kb/rag-cleanup/run', async (ctx) => {

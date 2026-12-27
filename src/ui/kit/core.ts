@@ -111,23 +111,26 @@ TV.modal = function(title, html, opts){
 };
 TV.confirmDialog = function(title, message){
   return new Promise(function(resolve){
-    var root = $('tv-modal-root');
-    if(!root){ resolve(false); return; }
-    root.innerHTML = '<div class="tv-modal-mask" data-cf="cancel"></div>'
-      + '<div class="tv-modal" role="dialog" aria-modal="true">'
+    var oldOv = $('tv-confirm-overlay');
+    if(oldOv && oldOv.parentNode) oldOv.parentNode.removeChild(oldOv);
+    if(pendingConfirm){ var prev = pendingConfirm; pendingConfirm = null; prev(false); }
+    var ov = document.createElement('div');
+    ov.id = 'tv-confirm-overlay';
+    ov.style.cssText = 'position:fixed;inset:0;z-index:95;display:flex;align-items:center;justify-content:center;padding:16px';
+    ov.innerHTML = '<div class="tv-modal-mask" data-cf="cancel"></div>'
+      + '<div class="tv-modal" role="dialog" aria-modal="true" style="margin:0;width:min(460px,94vw)">'
       + '<div class="tv-modal-head"><div class="tv-modal-title">' + TV.esc(title || '请确认') + '</div>'
       + '<button type="button" class="tv-btn tv-btn-ghost" data-cf="cancel">×</button></div>'
       + '<div class="tv-modal-body"><p style="margin:0">' + TV.esc(message || '') + '</p></div>'
       + '<div class="tv-modal-foot"><button type="button" class="tv-btn tv-btn-ghost" data-cf="cancel">取消</button>'
       + '<button type="button" class="tv-btn tv-btn-primary" data-cf="ok">确定</button></div></div>';
-    root.classList.add('open');
+    document.body.appendChild(ov);
     pendingConfirm = function(v){
       pendingConfirm = null;
-      root.classList.remove('open');
-      root.innerHTML = '';
+      if(ov.parentNode) ov.parentNode.removeChild(ov);
       resolve(Boolean(v));
     };
-    var els = root.querySelectorAll('[data-cf]');
+    var els = ov.querySelectorAll('[data-cf]');
     for(var i=0;i<els.length;i++){
       els[i].onclick = function(){
         var fn = pendingConfirm; if(!fn) return;

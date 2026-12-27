@@ -498,6 +498,39 @@ async function collectItems(
 
 // ==================== indexed_files / kb_documents 写入辅助 ====================
 
+export function resolveScannedFileOutcome(
+  parsed: Pick<ParseResult, 'status' | 'errorMsg' | 'notice'>,
+  policyLevel: IndexLevel,
+): { status: 'indexed' | 'ocr_capped' | 'error'; parseStatus: FileParseStatus; errorMsg: string } {
+  const l2SkippedOcr =
+    policyLevel === 'text_only' &&
+    (parsed.status === 'ocr_capped' || parsed.status === 'ocr_deferred')
+  const status =
+    parsed.status === 'error'
+      ? 'error'
+      : l2SkippedOcr
+        ? 'indexed'
+        : parsed.status === 'ocr_capped' || parsed.status === 'ocr_deferred'
+          ? 'ocr_capped'
+          : 'indexed'
+  const parseStatus: FileParseStatus =
+    status === 'error'
+      ? 'failed'
+      : l2SkippedOcr
+        ? 'indexed_l2'
+        : parsed.status === 'ocr_deferred'
+          ? 'ocr_deferred'
+          : parsed.status === 'ocr_capped'
+            ? 'ocr_capped'
+            : policyLevel === 'full_rag'
+              ? 'indexed_l3'
+              : 'indexed_l2'
+  const errorMsg = l2SkippedOcr
+    ? '已按 L2 仅提取可用文本层（跳过扫描页识字；如需识别扫描页请改为 L3）'
+    : (parsed.errorMsg ?? parsed.notice ?? '')
+  return { status, parseStatus, errorMsg }
+}
+
 function upsertIndexedFile(
   db: Database.Database,
   input: {
@@ -1203,22 +1236,7 @@ async function scanSpaceWithWorker(
         const task = parseSlots.run(async () => {
           try {
             const parsed = await parseFileToMarkdown(physicalPath, parseOpts)
-            const status =
-              parsed.status === 'error'
-                ? 'error'
-                : parsed.status === 'ocr_capped' || parsed.status === 'ocr_deferred'
-                  ? 'ocr_capped'
-                  : 'indexed'
-            const parseStatus: FileParseStatus =
-              status === 'error'
-                ? 'failed'
-                : parsed.status === 'ocr_deferred'
-                  ? 'ocr_deferred'
-                  : parsed.status === 'ocr_capped'
-                    ? 'ocr_capped'
-                    : policy.level === 'full_rag'
-                      ? 'indexed_l3'
-                      : 'indexed_l2'
+            const { status, parseStatus, errorMsg } = resolveScannedFileOutcome(parsed, policy.level)
             const indexedFileId = upsertIndexedFile(db, {
               space_id: spaceId,
               rel_path: row.rel_path,
@@ -1231,7 +1249,7 @@ async function scanSpaceWithWorker(
               status,
               effective_index_level: policy.level,
               parse_status: parseStatus,
-              error_msg: parsed.errorMsg ?? parsed.notice ?? '',
+              error_msg: errorMsg,
               updated_at: nowMs,
             })
             if (status === 'error') {
@@ -1962,23 +1980,7 @@ async function runScanSpace(
               }
             }),
           finish: async (parseResult: ParseResult) => {
-            const status =
-              parseResult.status === 'error'
-                ? 'error'
-                : parseResult.status === 'ocr_capped' || parseResult.status === 'ocr_deferred'
-                  ? 'ocr_capped'
-                  : 'indexed'
-
-            const parseStatus: FileParseStatus =
-              status === 'error'
-                ? 'failed'
-                : parseResult.status === 'ocr_deferred'
-                  ? 'ocr_deferred'
-                  : parseResult.status === 'ocr_capped'
-                    ? 'ocr_capped'
-                    : policy.level === 'full_rag'
-                      ? 'indexed_l3'
-                      : 'indexed_l2'
+            const { status, parseStatus, errorMsg } = resolveScannedFileOutcome(parseResult, policy.level)
 
             const indexedFileId = upsertIndexedFile(db, {
               space_id: spaceId,
@@ -1992,7 +1994,7 @@ async function runScanSpace(
               status,
               effective_index_level: policy.level,
               parse_status: parseStatus,
-              error_msg: parseResult.errorMsg ?? parseResult.notice ?? '',
+              error_msg: errorMsg,
               updated_at: nowMs,
             })
 
