@@ -14,10 +14,16 @@ import {
   extractPagesMarkdownAsync,
   processPdf,
 } from '@firecrawl/pdf-inspector'
+import { createSemaphore } from '../perf/concurrency.js'
 import { sha256Buffer, sha256File } from '../perf/stream-blob.js'
 import { LruCache } from '../perf/lru-cache.js'
 import { runExternalCli } from '../perf/worker-bridge.js'
-import { applyChunkContextPrefix, chunkMarkdown, extractMarkdownToc } from '../kb/chunker.js'
+import {
+  applyChunkContextPrefix,
+  chunkMarkdownStream,
+  compactSpreadsheetMarkdown,
+  extractMarkdownToc,
+} from '../kb/chunker.js'
 import { segmentText } from '../kb/tokenizer.js'
 import { hydrateChunkEmbeddingsFromDb } from '../kb/vec-prewarm.js'
 import { float32ToBase64, toFloat32Normalized } from '../kb/vector.js'
@@ -105,8 +111,28 @@ const MAX_IMAGE_BYTES_HARD = 8 * 1024 * 1024
 const MAX_PARSE_FILE_BYTES_DEFAULT = 20 * 1024 * 1024
 const DEFAULT_MAX_OCR_PAGES_PER_FILE = 20
 const DEFAULT_DAILY_OCR_BUDGET = 2000
+// 防巨型 Excel/LSP/XML 撑爆 192MB 堆与 SQLite：正文/切片数/缓存 JSON 硬上限
+export const MAX_PARSED_MD_CHARS = 500_000
+export const MAX_CHUNKS_PER_DOC = 1_500
+export const MAX_PARSE_CACHE_JSON_BYTES = 2 * 1024 * 1024
+const SPREADSHEET_EXTS = new Set(['xlsx', 'xls', 'ods'])
+// 电子表格解析单并发信号量：避免多份大 xlsx 同时在 anydoc 原生堆解压导致 RSS 飙升
+const spreadsheetParseSlots = createSemaphore(1)
 
 const DEFAULT_AUTO_RAISE_OCR_CEILING = 200
+
+function truncateParsedMarkdown(
+  markdown: string,
+  maxChars: number = MAX_PARSED_MD_CHARS,
+): { text: string; truncated: boolean } {
+  const raw = String(markdown ?? '')
+  if (raw.length <= maxChars) return { text: raw, truncated: false }
+  const minCut = Math.floor(maxChars * 0.8)
+  const nl = raw.lastIndexOf('\n', maxChars)
+  const cut = nl >= minCut ? nl : maxChars
+  const text = `${raw.slice(0, cut).trimEnd()}\n\n> [文档正文过长，已截断保留前 ${cut} 字符；完整内容请下载或预览原文件]`
+  return { text, truncated: true }
+}
 
 const VISION_PDF_PAGE_PROMPT = [
   '请识别这一页图片中的全部文字，按原有阅读顺序输出为 Markdown（保留标题层级，表格输出为 Markdown 表格），不要添加任何解释或额外说明。',
@@ -226,21 +252,30 @@ interface ParseCacheRow {
   chunks_json: string
   embed_model: string
   updated_at: number
+  oversized_chunks?: boolean
 }
 
 const PARSE_CACHE_MAX_ROWS = 5000
 let parseCacheWritesSincePrune = 0
 
-// 拆列读取：先验元数据（embed_model + chunks_json 非空），命中后再取正文与切片，避免无效大列搬运
+// 拆列读取：先验元数据（embed_model + chunks_json 字节长度），超大存量 JSON 跳过反序列化并改为按上限重切
 function readCacheRow(db: Database.Database, contentHash: string, opts: ParseOptions): ParseCacheRow | null {
   const meta = db
     .prepare(
       `SELECT content_hash, ocr_pages, embed_model, updated_at,
-              (chunks_json IS NOT NULL AND chunks_json != '' AND chunks_json != '[]') AS has_chunks
+              (chunks_json IS NOT NULL AND chunks_json != '' AND chunks_json != '[]') AS has_chunks,
+              COALESCE(LENGTH(chunks_json), 0) AS chunks_len
        FROM parse_cache WHERE content_hash = ?`,
     )
     .get(contentHash) as
-    | { content_hash: string; ocr_pages: number; embed_model: string; updated_at: number; has_chunks: number }
+    | {
+        content_hash: string
+        ocr_pages: number
+        embed_model: string
+        updated_at: number
+        has_chunks: number
+        chunks_len: number
+      }
     | undefined
   if (!meta) return null
   const wantsEmbed = Boolean(opts.embed) && opts.allowEmbed !== false
@@ -248,17 +283,23 @@ function readCacheRow(db: Database.Database, contentHash: string, opts: ParseOpt
     if (opts.embedModel && meta.embed_model !== opts.embedModel) return null
     if (!meta.has_chunks) return null
   }
-  const row = db
-    .prepare(`SELECT parsed_md, chunks_json FROM parse_cache WHERE content_hash = ?`)
-    .get(contentHash) as { parsed_md: string; chunks_json: string } | undefined
+  const oversized = Number(meta.chunks_len ?? 0) > MAX_PARSE_CACHE_JSON_BYTES
+  const row = oversized
+    ? (db.prepare(`SELECT parsed_md FROM parse_cache WHERE content_hash = ?`).get(contentHash) as
+        | { parsed_md: string }
+        | undefined)
+    : (db
+        .prepare(`SELECT parsed_md, chunks_json FROM parse_cache WHERE content_hash = ?`)
+        .get(contentHash) as { parsed_md: string; chunks_json: string } | undefined)
   if (!row || typeof row.parsed_md !== 'string') return null
   return {
     content_hash: meta.content_hash,
     parsed_md: row.parsed_md,
     ocr_pages: meta.ocr_pages,
-    chunks_json: row.chunks_json,
+    chunks_json: oversized ? '[]' : String((row as { chunks_json?: string }).chunks_json ?? '[]'),
     embed_model: meta.embed_model,
     updated_at: meta.updated_at,
+    oversized_chunks: oversized,
   }
 }
 
@@ -357,7 +398,7 @@ function writeParseCache(
   embedModel: string,
   nowMs: number,
 ): void {
-  // 持久化副本剥离 embedding 与可重建的 segmented_text，降低 parse_cache 体积
+  // 持久化副本剥离 embedding 与可重建的 segmented_text，且超过 2MB 不落盘 chunks_json 防止缓存膨胀爆堆
   const persistedChunks = chunks.map((c) => ({
     chunk_index: c.chunk_index,
     heading_path: c.heading_path,
@@ -367,11 +408,13 @@ function writeParseCache(
     embedding: null,
     embed_dim: c.embed_dim,
   }))
+  const serialized = JSON.stringify(persistedChunks)
+  const storedJson = serialized.length <= MAX_PARSE_CACHE_JSON_BYTES ? serialized : '[]'
   rememberChunks(contentHash, embedModel, chunks)
   db.prepare(
     `INSERT OR REPLACE INTO parse_cache (content_hash, parsed_md, ocr_pages, chunks_json, embed_model, updated_at)
      VALUES (?, ?, ?, ?, ?, ?)`,
-  ).run(contentHash, markdown, ocrPages, JSON.stringify(persistedChunks), embedModel, nowMs)
+  ).run(contentHash, markdown, ocrPages, storedJson, embedModel, nowMs)
   parseCacheWritesSincePrune += 1
   if (parseCacheWritesSincePrune >= 50) {
     parseCacheWritesSincePrune = 0
@@ -533,18 +576,23 @@ interface UsageCounter {
 }
 
 async function parseOfficeSource(source: ParseSource, ext: string): Promise<ParsedContent> {
-  try {
-    let md: string
-    if (source.kind === 'file') {
-      md = await toMarkdown(source.filePath)
-    } else {
-      const format = ext ? formatFromExtension(ext) : null
-      md = await toMarkdownBytes(source.buffer, format ?? null)
+  const isSpreadsheet = SPREADSHEET_EXTS.has(ext)
+  const run = async (): Promise<ParsedContent> => {
+    try {
+      let md: string
+      if (source.kind === 'file') {
+        md = await toMarkdown(source.filePath)
+      } else {
+        const format = ext ? formatFromExtension(ext) : null
+        md = await toMarkdownBytes(source.buffer, format ?? null)
+      }
+      const cleaned = isSpreadsheet ? compactSpreadsheetMarkdown(md ?? '') : (md ?? '')
+      return { markdown: cleaned, ocrPagesUsed: 0, pagesNeedingOcr: [], status: 'indexed' }
+    } catch (err: any) {
+      throw new Error(`文档解析失败（${ext || '未知格式'}）：${String(err?.message ?? err)}`)
     }
-    return { markdown: md ?? '', ocrPagesUsed: 0, pagesNeedingOcr: [], status: 'indexed' }
-  } catch (err: any) {
-    throw new Error(`文档解析失败（${ext || '未知格式'}）：${String(err?.message ?? err)}`)
   }
+  return isSpreadsheet ? spreadsheetParseSlots.run(run) : run()
 }
 
 async function parseImageSource(
@@ -1089,20 +1137,24 @@ async function parseSource(
 
 // ==================== 主流程 ====================
 
-async function buildChunks(
-  drafts: ReturnType<typeof chunkMarkdown>,
+// 流式构造切片数组（免除 drafts + chunks 双数组峰值），并在允许时批量向量化
+async function buildChunksFromStream(
+  stream: ReturnType<typeof chunkMarkdownStream>,
   opts: ParseOptions,
 ): Promise<CachedChunk[]> {
-  const chunks: CachedChunk[] = drafts.map((d, i) => ({
-    chunk_index: Number.isFinite(Number(d.chunk_index)) ? Number(d.chunk_index) : i,
-    heading_path: String(d.heading_path ?? ''),
-    page_hint: String(d.page_hint ?? ''),
-    content: String(d.content ?? ''),
-    context_text: String(d.context_text ?? ''),
-    segmented_text: String(d.segmented_text ?? ''),
-    embedding: null,
-    embed_dim: 0,
-  }))
+  const chunks: CachedChunk[] = []
+  for (const d of stream) {
+    chunks.push({
+      chunk_index: Number.isFinite(Number(d.chunk_index)) ? Number(d.chunk_index) : chunks.length,
+      heading_path: String(d.heading_path ?? ''),
+      page_hint: String(d.page_hint ?? ''),
+      content: String(d.content ?? ''),
+      context_text: String(d.context_text ?? ''),
+      segmented_text: String(d.segmented_text ?? ''),
+      embedding: null,
+      embed_dim: 0,
+    })
+  }
 
   const wantsEmbed = Boolean(opts.embed) && opts.allowEmbed !== false
   if (wantsEmbed && chunks.length > 0) {
@@ -1134,20 +1186,41 @@ async function parseWithHash(
   if (db) {
     const row = readCacheRow(db, contentHash, opts)
     if (row) {
-      let cachedChunks = hydrateCachedChunks(
-        contentHash,
-        row.embed_model ?? '',
-        parseCachedChunks(row.chunks_json),
-      )
-      if (opts.departmentName || opts.spaceName || opts.contextNote) {
-        cachedChunks = applyChunkContextPrefix(cachedChunks, {
-          relPath: defaultRelPath(source, opts),
-          title: defaultTitle(source, opts),
-          mtimeDate: opts.mtimeDate ?? '',
-          departmentName: opts.departmentName,
-          spaceName: opts.spaceName,
-          contextNote: opts.contextNote,
-        })
+      const cappedMd = truncateParsedMarkdown(row.parsed_md, MAX_PARSED_MD_CHARS)
+      let cachedChunks: CachedChunk[]
+      if (row.oversized_chunks) {
+        // 存量超大 chunks_json 不反序列化，改为按安全上限从正文流式重切（先不触发 embed，留给下方 DB 向量复用）
+        cachedChunks = await buildChunksFromStream(
+          chunkMarkdownStream({
+            title: defaultTitle(source, opts),
+            contentMd: cappedMd.text,
+            relPath: defaultRelPath(source, opts),
+            mtimeDate: opts.mtimeDate ?? '',
+            departmentName: opts.departmentName,
+            spaceName: opts.spaceName,
+            contextNote: opts.contextNote,
+            maxChunks: MAX_CHUNKS_PER_DOC,
+          }),
+          { ...opts, embed: undefined, allowEmbed: false },
+        )
+      } else {
+        const rawJson = row.chunks_json
+        row.chunks_json = ''
+        cachedChunks = hydrateCachedChunks(
+          contentHash,
+          row.embed_model ?? '',
+          parseCachedChunks(rawJson),
+        )
+        if (opts.departmentName || opts.spaceName || opts.contextNote) {
+          cachedChunks = applyChunkContextPrefix(cachedChunks, {
+            relPath: defaultRelPath(source, opts),
+            title: defaultTitle(source, opts),
+            mtimeDate: opts.mtimeDate ?? '',
+            departmentName: opts.departmentName,
+            spaceName: opts.spaceName,
+            contextNote: opts.contextNote,
+          })
+        }
       }
       const wantsEmbed = Boolean(opts.embed) && opts.allowEmbed !== false
       if (wantsEmbed && cachedChunks.some((c) => !c.embedding)) {
@@ -1175,10 +1248,10 @@ async function parseWithHash(
           }
         }
       }
-      const cachedToc = extractMarkdownToc(row.parsed_md)
+      const cachedToc = extractMarkdownToc(cappedMd.text)
       return {
         contentHash,
-        markdown: row.parsed_md,
+        markdown: cappedMd.text,
         ocrPagesUsed: Number(row.ocr_pages) || 0,
         pagesNeedingOcr: [],
         fromCache: true,
@@ -1194,25 +1267,35 @@ async function parseWithHash(
     const ext = resolveExt(source, opts)
     const parsed = await parseSource(source, ext, opts, usage)
     const nowMs = opts.nowMs ?? Date.now()
+    const capped = truncateParsedMarkdown(parsed.markdown, MAX_PARSED_MD_CHARS)
+    const effectiveMd = capped.text
+    const effectiveNotice = capped.truncated
+      ? parsed.notice
+        ? `${parsed.notice}；正文超长已截断`
+        : `文档正文超过 ${MAX_PARSED_MD_CHARS} 字符，已截断保留前部内容`
+      : parsed.notice
 
-    const drafts = chunkMarkdown({
-      title: defaultTitle(source, opts),
-      contentMd: parsed.markdown,
-      relPath: defaultRelPath(source, opts),
-      mtimeDate: opts.mtimeDate ?? '',
-      departmentName: opts.departmentName,
-      spaceName: opts.spaceName,
-      contextNote: opts.contextNote,
-    })
-    const tocEntries = extractMarkdownToc(parsed.markdown)
+    const tocEntries = extractMarkdownToc(effectiveMd)
     const tocJson = tocEntries.length >= 4 ? JSON.stringify(tocEntries) : ''
-    const chunks = await buildChunks(drafts, opts)
+    const chunks = await buildChunksFromStream(
+      chunkMarkdownStream({
+        title: defaultTitle(source, opts),
+        contentMd: effectiveMd,
+        relPath: defaultRelPath(source, opts),
+        mtimeDate: opts.mtimeDate ?? '',
+        departmentName: opts.departmentName,
+        spaceName: opts.spaceName,
+        contextNote: opts.contextNote,
+        maxChunks: MAX_CHUNKS_PER_DOC,
+      }),
+      opts,
+    )
 
     if (db && parsed.status === 'indexed') {
       writeParseCache(
         db,
         contentHash,
-        parsed.markdown,
+        effectiveMd,
         parsed.ocrPagesUsed,
         chunks,
         opts.embed && opts.allowEmbed !== false ? (opts.embedModel ?? '') : '',
@@ -1222,7 +1305,7 @@ async function parseWithHash(
 
     return {
       contentHash,
-      markdown: parsed.markdown,
+      markdown: effectiveMd,
       ocrPagesUsed: parsed.ocrPagesUsed,
       pagesNeedingOcr: parsed.pagesNeedingOcr,
       fromCache: false,
@@ -1231,7 +1314,7 @@ async function parseWithHash(
       ...(tocJson ? { tocJson } : {}),
       chunks,
       ...(parsed.errorMsg ? { errorMsg: parsed.errorMsg } : {}),
-      ...(parsed.notice ? { notice: parsed.notice } : {}),
+      ...(effectiveNotice ? { notice: effectiveNotice } : {}),
     }
   } catch (err: any) {
     return {

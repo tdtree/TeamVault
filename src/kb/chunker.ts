@@ -21,6 +21,8 @@ export interface ChunkMarkdownInput {
   spaceName?: string
   contextNote?: string
   maxChars?: number
+  /** 单文档最大切片数上限（防止超大型表格/日志产生数万切片撑爆内存与数据库） */
+  maxChunks?: number
 }
 
 export interface ChunkHeaderContext {
@@ -90,7 +92,87 @@ export function applyChunkContextPrefix<T extends { heading_path: string; conten
   })
 }
 
-// 为 Excel / CSV 工作簿生成轻量 Sheet 摘要块（提升台账表召回率）
+const MAX_SUMMARY_SCAN_CHARS = 200_000
+const MAX_COMPACT_SEP_COLS = 40
+
+// 压缩电子表格 Markdown：逐行扫描（不 split 整文），剥离尾部空列与全空数据行，防止空列把数 MB 表格放大成千万字符
+export function compactSpreadsheetMarkdown(contentMd: string): string {
+  const raw = normalizeContent(contentMd ?? '')
+  if (!raw) return ''
+  const out: string[] = []
+  let pos = 0
+  let prevHeaderCols = 0
+  let blankRun = 0
+  while (pos <= raw.length) {
+    const nl = raw.indexOf('\n', pos)
+    const line = nl >= 0 ? raw.slice(pos, nl) : raw.slice(pos)
+    const trimmed = line.trim()
+    if (trimmed.startsWith('|')) {
+      blankRun = 0
+      // 剥离末尾连续空单元格（|  |  | ...）
+      let end = trimmed.length
+      while (end > 0) {
+        let p = end - 1
+        while (p >= 0 && trimmed.charCodeAt(p) <= 32) p--
+        if (p < 0 || trimmed[p] !== '|') break
+        let q = p - 1
+        while (q >= 0 && trimmed.charCodeAt(q) <= 32) q--
+        if (q >= 0 && trimmed[q] === '|') {
+          end = q + 1
+          continue
+        }
+        break
+      }
+      const slim = trimmed.slice(0, end).trim()
+      if (!slim || slim === '|') {
+        if (nl < 0) break
+        pos = nl + 1
+        continue
+      }
+      // 判定是否为纯分隔行（只含 | - : 空白）或空行（只含 | 空白）
+      let isSepOrEmpty = true
+      let hasDash = false
+      let cols = 0
+      for (let i = 0; i < slim.length; i++) {
+        const ch = slim[i]
+        if (ch === '|') {
+          cols++
+        } else if (ch === '-') {
+          hasDash = true
+        } else if (ch !== ':' && ch !== ' ' && ch !== '\t') {
+          isSepOrEmpty = false
+        }
+      }
+      const cellCols = Math.max(0, cols - 1)
+      if (isSepOrEmpty) {
+        if (hasDash) {
+          const targetCols = Math.min(
+            MAX_COMPACT_SEP_COLS,
+            Math.max(1, prevHeaderCols > 0 ? prevHeaderCols : cellCols),
+          )
+          out.push(`| ${Array(targetCols).fill('---').join(' | ')} |`)
+          prevHeaderCols = 0
+        }
+      } else {
+        out.push(slim)
+        prevHeaderCols = Math.max(1, cellCols)
+      }
+    } else if (trimmed === '') {
+      prevHeaderCols = 0
+      blankRun++
+      if (blankRun <= 1) out.push('')
+    } else {
+      prevHeaderCols = 0
+      blankRun = 0
+      out.push(line)
+    }
+    if (nl < 0) break
+    pos = nl + 1
+  }
+  return out.join('\n').trim()
+}
+
+// 为 Excel / CSV 工作簿生成轻量 Sheet 摘要块（提升台账表召回率，按游标扫描防大表 split 爆堆）
 export function buildExcelSheetSummary(input: {
   title: string
   relPath?: string
@@ -101,43 +183,54 @@ export function buildExcelSheetSummary(input: {
   if (!raw.trim()) return null
   if (!EXCEL_EXT_RE.test(rel) && !EXCEL_EXT_RE.test(input.title ?? '')) return null
 
-  const lines = raw.split('\n')
+  const scanEnd = Math.min(raw.length, MAX_SUMMARY_SCAN_CHARS)
+  const readLineAt = (start: number): { line: string; next: number } | null => {
+    if (start >= scanEnd) return null
+    const nl = raw.indexOf('\n', start)
+    if (nl < 0 || nl >= scanEnd) return { line: raw.slice(start, scanEnd), next: scanEnd }
+    return { line: raw.slice(start, nl), next: nl + 1 }
+  }
+
   const sheets: Array<{ name: string; columns: string[]; rows: number; amountCols: string[] }> = []
   let currentName = input.title || basename(rel) || '默认工作表'
   let inFence = false
-  let i = 0
-  while (i < lines.length) {
-    const line = lines[i]
+  let pos = 0
+  while (pos < scanEnd && sheets.length < 12) {
+    const cur = readLineAt(pos)
+    if (!cur) break
+    pos = cur.next
+    const line = cur.line
     if (FENCE_RE.test(line)) {
       inFence = !inFence
-      i++
       continue
     }
     if (!inFence) {
       const hm = HEADING_RE.exec(line)
       if (hm && hm[1].length <= 3) {
         currentName = hm[2].trim() || currentName
-        i++
         continue
       }
-      if (isTableLine(line) && i + 1 < lines.length && isTableLine(lines[i + 1]) && lines[i + 1].includes('---')) {
-        const cols = line
-          .split('|')
-          .map((c) => c.trim())
-          .filter(Boolean)
-        let dataRows = 0
-        let j = i + 2
-        while (j < lines.length && isTableLine(lines[j])) {
-          dataRows++
-          j++
+      if (isTableLine(line)) {
+        const sep = readLineAt(pos)
+        if (sep && isTableLine(sep.line) && sep.line.includes('---')) {
+          const cols = line
+            .split('|')
+            .map((c) => c.trim())
+            .filter(Boolean)
+          let dataRows = 0
+          pos = sep.next
+          while (pos < scanEnd) {
+            const row = readLineAt(pos)
+            if (!row || !isTableLine(row.line)) break
+            dataRows++
+            pos = row.next
+          }
+          const amountCols = cols.filter((c) => AMOUNT_HEADER_RE.test(c))
+          sheets.push({ name: currentName, columns: cols.slice(0, 20), rows: dataRows, amountCols })
+          continue
         }
-        const amountCols = cols.filter((c) => AMOUNT_HEADER_RE.test(c))
-        sheets.push({ name: currentName, columns: cols.slice(0, 20), rows: dataRows, amountCols })
-        i = j
-        continue
       }
     }
-    i++
   }
   if (sheets.length === 0) return null
   const out = [`表格工作簿摘要：${input.title || basename(rel)}`, `工作表数量：${sheets.length}`]
@@ -309,7 +402,7 @@ function splitLongText(text: string, maxChars: number, overlap: number): string[
   return pieces
 }
 
-// 长表格拆块：每个子块顶部复制原表格前两行（表头行 + 分隔行）
+// 长表格拆块：正常宽表头在每个子块顶部复制前两行；超宽表头（>60% maxChars）仅输出一次，防止 budget=1 逐字符放大爆堆
 function splitTable(tableText: string, maxChars: number, overlap: number): string[] {
   const lines = tableText.split('\n').filter((l) => l.trim() !== '')
   if (lines.length <= 2) return splitLongText(tableText, maxChars, overlap)
@@ -318,6 +411,14 @@ function splitTable(tableText: string, maxChars: number, overlap: number): strin
   const base = headerLines.join('\n')
   const rows = lines.slice(2)
   if (rows.length === 0) return splitLongText(tableText, maxChars, overlap)
+
+  if (base.length > Math.floor(maxChars * 0.6)) {
+    const pieces: string[] = [...splitLongText(base, maxChars, overlap)]
+    for (const row of rows) {
+      for (const part of splitLongText(row, maxChars, overlap)) pieces.push(part)
+    }
+    return pieces
+  }
 
   const pieces: string[] = []
   let currentRows: string[] = []
@@ -332,7 +433,7 @@ function splitTable(tableText: string, maxChars: number, overlap: number): strin
 
   for (const row of rows) {
     if (base.length + 1 + row.length > maxChars) {
-      // 单行本身超限：先刷出已有行，再按表头 + 行片段切分
+      // 单行本身超限：先刷出已有行，再按表头 + 行片段切分（base <= 60% maxChars，budget >= 40% maxChars）
       emit()
       const budget = Math.max(1, maxChars - base.length - 1)
       for (let p = 0; p < row.length; p += budget) {
@@ -360,6 +461,10 @@ export function* chunkMarkdownStream(input: ChunkMarkdownInput): Generator<Chunk
   if (!raw.trim()) return
 
   const maxChars = Math.max(32, Math.floor(Number(input.maxChars) || DEFAULT_MAX_CHARS))
+  const maxChunks =
+    Number.isFinite(Number(input.maxChunks)) && Number(input.maxChunks) > 0
+      ? Math.floor(Number(input.maxChunks))
+      : Number.POSITIVE_INFINITY
   // 超长文本硬切时保留 50 字符重叠（maxChars 很小时按一半收缩，保证切分始终前进）
   const overlap = Math.min(MAX_OVERLAP_CHARS, Math.floor(maxChars / 2))
   const relPath = (input.relPath ?? '').trim()
@@ -398,12 +503,13 @@ export function* chunkMarkdownStream(input: ChunkMarkdownInput): Generator<Chunk
   }
 
   const excelSummary = buildExcelSheetSummary({ title: rootTitle, relPath, contentMd: raw })
-  if (excelSummary) {
+  if (excelSummary && chunkIndex < maxChunks) {
     yield buildSummaryDraft(excelSummary)
   }
+  if (chunkIndex >= maxChunks) return
 
   function* flushSection(): Generator<ChunkDraft> {
-    if (!currentLines.some((l) => l.trim() !== '')) {
+    if (chunkIndex >= maxChunks || !currentLines.some((l) => l.trim() !== '')) {
       currentLines = []
       return
     }
@@ -434,12 +540,15 @@ export function* chunkMarkdownStream(input: ChunkMarkdownInput): Generator<Chunk
     }
 
     for (const unit of units) {
+      if (chunkIndex >= maxChunks) return
       if (unit.kind === 'table' && unit.text.length > maxChars) {
         if (buffer.trim()) {
           yield buildDraft(buffer.trim())
           buffer = ''
+          if (chunkIndex >= maxChunks) return
         }
         for (const piece of splitTable(unit.text, maxChars, overlap)) {
+          if (chunkIndex >= maxChunks) return
           const text = piece.trim()
           if (text) yield buildDraft(text)
         }
@@ -450,8 +559,10 @@ export function* chunkMarkdownStream(input: ChunkMarkdownInput): Generator<Chunk
         if (buffer.trim()) {
           yield buildDraft(buffer.trim())
           buffer = ''
+          if (chunkIndex >= maxChunks) return
         }
         for (const piece of splitLongText(unit.text, maxChars, overlap)) {
+          if (chunkIndex >= maxChunks) return
           const text = piece.trim()
           if (text) yield buildDraft(text)
         }
@@ -465,21 +576,23 @@ export function* chunkMarkdownStream(input: ChunkMarkdownInput): Generator<Chunk
       } else {
         const text = buffer.trim()
         if (text) yield buildDraft(text)
+        if (chunkIndex >= maxChunks) return
         buffer = unit.text
       }
     }
-    if (buffer.trim()) yield buildDraft(buffer.trim())
+    if (chunkIndex < maxChunks && buffer.trim()) yield buildDraft(buffer.trim())
   }
 
   let pageStart = 0
   let pageIdx = 0
-  while (pageStart <= raw.length) {
+  while (pageStart <= raw.length && chunkIndex < maxChunks) {
     const ffPos = hasFormFeed ? raw.indexOf('\f', pageStart) : -1
     const pageText = ffPos >= 0 ? raw.slice(pageStart, ffPos) : raw.slice(pageStart)
     const pageNo = hasFormFeed ? String(pageIdx + 1) : ''
     const lines = pageText.split('\n')
 
     for (const line of lines) {
+      if (chunkIndex >= maxChunks) return
       const trimmed = line.trim()
 
       if (inFence) {
