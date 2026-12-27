@@ -158,7 +158,7 @@ JSON 结构固定为：{"intent":"query|ingest|draft_update|agent_task|smalltalk
 3. summarize_finance：财务汇总（跨主体）。args: {"groupBy"?:"none"|"signing_entity"|"issuer_entity"|"receiver_entity","signingEntity"?:签约主体,"customer"?:客户名}
 4. search_quotes：查询报价记录（按权限行级隔离）。args: {"search"?:关键词,"customer"?:客户名,"limit"?:数字}
 5. list_expirations：查询到期台账。args: {"withinDays"?:剩余天数,"category"?:类别}
-6. search_kb：检索企业知识库文档。args: {"query":检索关键词}
+6. search_kb：检索企业知识库文档正文（用于制度条款、合同内容、方案细节、跨文档说明）。args: {"query":检索关键词}
 7. list_overdue_receivables：查询逾期未收款节点与超期未回款合同。args: {}
 8. search_bank_flows：查询银行流水（收支/对账状态）。args: {"search"?:对方户名/摘要/账号关键词,"direction"?:"in"|"out","reconcileStatus"?:"unmatched"|"matched"|"ignored","dateFrom"?:"YYYY-MM-DD","dateTo"?:"YYYY-MM-DD","limit"?:数字}
 9. search_branch_fees：查询分公司管理费应收与回款。args: {"search"?:分公司名,"periodLabel"?:期间,"status"?:"unpaid"|"partial"|"paid"|"waived","limit"?:数字}
@@ -168,6 +168,9 @@ JSON 结构固定为：{"intent":"query|ingest|draft_update|agent_task|smalltalk
 13. list_all_expirations：一次汇总全部到期与逾期事项（注册人员、公司资质、员工合同、逾期收款节点、超期未回款合同、到期台账）。args: {"withinDays"?:剩余天数,"limit"?:数字}
 14. list_custom_categories：查询全部自定义业务分类（含 AI 自动创建的新分类）。args: {}
 15. search_custom_records：查询任意自定义业务分类下的记录（含明细项次、扩展字段与备注）。args: {"category"?:分类名或代码,"search"?:关键词,"limit"?:数字}
+16. search_files：极速检索全局文件索引（找文件名/图纸/路径/最新版/扩展名清单，0 向量调用）。args: {"query":关键词,"ext"?:后缀如"dwg"或"pdf","dept"?:部门名,"spaceId"?:空间ID,"sortBy"?:"mtime"|"relevance","limit"?:数字}
+
+分工规则：找文件/图纸/路径/最新版/按后缀列文件一律优先用 search_files；问条款/内容/规则细节用 search_kb；精确财务汇总与统计用台账工具。
 
 规则：金额只能来自工具结果；不要编造参数；不需要参数时 args 用 {}。`
 

@@ -1,4 +1,5 @@
 // 离线向量部分索引与 sqlite-vec 预热脚本：node dist/kb/vec-prewarm.js [--db <path>] [--batch-size 200] [--skip-index]
+import { createHash } from 'node:crypto'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import Database from 'better-sqlite3'
@@ -24,6 +25,87 @@ export interface VecPrewarmResult {
   syncedChunks: number
   indexMs: number
   vecMs: number
+}
+
+export interface ChunkEmbedCarrier {
+  chunk_index: number
+  content: string
+  embedding: string | null
+  embed_dim: number
+}
+
+function hashChunkText(text: string): string {
+  return createHash('sha256').update(String(text ?? ''), 'utf8').digest('hex')
+}
+
+// 复用 kb_chunks 中同 content_hash（或同 docId）的已有向量，防止 parse_cache 内存淘汰后写入空向量覆盖 kb_chunk_vec
+export function hydrateChunkEmbeddingsFromDb<T extends ChunkEmbedCarrier>(
+  db: Database.Database,
+  contentHash: string,
+  chunks: T[],
+  docId?: number | null,
+): { chunks: T[]; hydrated: number; missingIndexes: number[] } {
+  const missingBefore = chunks.some((c) => !c.embedding)
+  if (!missingBefore || chunks.length === 0) {
+    return { chunks, hydrated: 0, missingIndexes: [] }
+  }
+  const byHash = new Map<string, { b64: string; dim: number }>()
+  try {
+    const collectRows = (rows: Array<{ content: string; embedding: Buffer | Uint8Array | null; embed_dim: number }>): void => {
+      for (const row of rows) {
+        if (!row.embedding) continue
+        const dim = Number(row.embed_dim) || 0
+        if (dim <= 0) continue
+        const key = hashChunkText(row.content)
+        if (byHash.has(key)) continue
+        const buf = Buffer.isBuffer(row.embedding)
+          ? row.embedding
+          : Buffer.from(row.embedding.buffer, row.embedding.byteOffset, row.embedding.byteLength)
+        if (buf.byteLength === 0) continue
+        byHash.set(key, { b64: buf.toString('base64'), dim })
+      }
+    }
+    if (contentHash) {
+      const rows = db
+        .prepare(
+          `SELECT c.content, c.embedding, c.embed_dim
+           FROM kb_chunks c
+           JOIN kb_documents d ON d.id = c.doc_id
+           WHERE d.content_hash = ?
+             AND c.embedding IS NOT NULL AND c.embed_dim > 0
+           LIMIT 500`,
+        )
+        .all(contentHash) as Array<{ content: string; embedding: Buffer | Uint8Array | null; embed_dim: number }>
+      collectRows(rows)
+    }
+    if (docId && Number.isInteger(docId) && docId > 0) {
+      const rows = db
+        .prepare(
+          `SELECT content, embedding, embed_dim
+           FROM kb_chunks
+           WHERE doc_id = ? AND embedding IS NOT NULL AND embed_dim > 0
+           LIMIT 500`,
+        )
+        .all(docId) as Array<{ content: string; embedding: Buffer | Uint8Array | null; embed_dim: number }>
+      collectRows(rows)
+    }
+  } catch {
+    /* 旧库或缺表时安全降级 */
+  }
+
+  let hydrated = 0
+  const missingIndexes: number[] = []
+  const next = chunks.map((c, idx) => {
+    if (c.embedding && c.embed_dim > 0) return c
+    const hit = byHash.get(hashChunkText(c.content))
+    if (hit) {
+      hydrated += 1
+      return { ...c, embedding: hit.b64, embed_dim: hit.dim }
+    }
+    missingIndexes.push(idx)
+    return c
+  })
+  return { chunks: next, hydrated, missingIndexes }
 }
 
 export async function runVecPrewarm(opts: VecPrewarmOptions): Promise<VecPrewarmResult> {

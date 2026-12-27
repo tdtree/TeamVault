@@ -30,6 +30,14 @@ services:
       TV_SCAN_MIN_AGE_MS: "3000"
       TV_MAX_PDF_SCAN_MB: "20"
       TV_MAX_PREVIEW_BYTES: "33554432"
+      # Phase 2 可选本地 OCR 路由（默认未设置 OCR_ENDPOINT 时沿用系统设置里的视觉模型）
+      # OCR_PROVIDER: "rapidocr"          # rapidocr | vision_api | hybrid
+      # OCR_ENDPOINT: "http://rapidocr:9003/ocr"  # 存量期可改指主力 PC: http://192.168.192.100:9003/ocr
+      # OCR_TIMEOUT_MS: "30000"
+      # OCR_CONCURRENCY: "2"
+      # OCR_FALLBACK_MIN_CONFIDENCE: "0.75"
+      # 可选：存量回刷期临时覆写后台 Embedding 端点
+      # EMBED_BASE_URL: ""
       # 首次启动时创建的管理员账号（仅在数据库中不存在该用户时生效）
       INIT_ADMIN_USER: "${INIT_ADMIN_USER:-admin}"
       INIT_ADMIN_PASS: "${INIT_ADMIN_PASS:-admin123456}"
@@ -58,3 +66,15 @@ services:
       timeout: 5s
       retries: 3
       start_period: 20s
+
+  # 可选轻量 CPU RapidOCR 服务（仅 docker compose --profile rapidocr up -d 时启动）
+  rapidocr:
+    image: ghcr.io/rapidai/rapidocrapi:latest
+    container_name: teamvault-rapidocr
+    profiles: ["rapidocr"]
+    restart: unless-stopped
+    mem_limit: 1536m
+    cpus: "2.0"
+    command: ["rapidocr_api", "-ip", "0.0.0.0", "-p", "9003", "-workers", "2"]
+    expose:
+      - "9003"

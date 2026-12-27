@@ -32,6 +32,7 @@ export interface DocumentWriteInput {
   content_hash: string
   created_by?: string
   enabled?: number
+  toc_json?: string
   chunks: ChunkWriteInput[]
 }
 
@@ -54,6 +55,7 @@ export interface KbDocumentRow {
   version_group_id?: string
   version_label?: string
   is_latest?: number
+  toc_json?: string
 }
 
 export interface KbDocumentMeta {
@@ -217,13 +219,14 @@ export function insertDocumentWithChunks(
   const chunks = Array.isArray(input.chunks) ? input.chunks : []
   const docSource = resolveDocSource(input.doc_source, input.indexed_file_id)
   const deptId = normalizeDeptId(input.department_id)
+  const tocJson = typeof input.toc_json === 'string' ? input.toc_json : ''
   const tx = db.transaction(() => {
     const info = db
       .prepare(
         `INSERT INTO kb_documents (
            space_id, indexed_file_id, department_id, doc_source, title, category, source_path, file_mtime_date,
-           content_md, content_hash, chunk_count, enabled, created_by, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           content_md, content_hash, chunk_count, enabled, created_by, updated_at, toc_json
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         input.space_id,
@@ -240,6 +243,7 @@ export function insertDocumentWithChunks(
         Number(input.enabled ?? 1),
         input.created_by ?? 'system',
         now,
+        tocJson,
       )
     const docId = Number(info.lastInsertRowid)
     insertChunkRows(db, docId, input.space_id, chunks, now, deptId, 1)
@@ -259,8 +263,8 @@ export function updateDocumentWithChunks(
   const chunks = Array.isArray(input.chunks) ? input.chunks : []
   const tx = db.transaction(() => {
     const existing = db
-      .prepare(`SELECT id, department_id, doc_source, is_latest FROM kb_documents WHERE id = ?`)
-      .get(docId) as { id: number; department_id?: number | null; doc_source?: string; is_latest?: number } | undefined
+      .prepare(`SELECT id, department_id, doc_source, is_latest, toc_json FROM kb_documents WHERE id = ?`)
+      .get(docId) as { id: number; department_id?: number | null; doc_source?: string; is_latest?: number; toc_json?: string } | undefined
     if (!existing) throw new Error(`kb_documents 不存在：${docId}`)
     const deptId =
       input.department_id !== undefined
@@ -270,6 +274,7 @@ export function updateDocumentWithChunks(
       input.doc_source !== undefined
         ? resolveDocSource(input.doc_source, input.indexed_file_id)
         : resolveDocSource(existing.doc_source, input.indexed_file_id)
+    const tocJson = input.toc_json !== undefined ? input.toc_json : String(existing.toc_json ?? '')
 
     deleteChunkVecByDoc(db, docId)
     db.prepare(
@@ -280,7 +285,7 @@ export function updateDocumentWithChunks(
       `UPDATE kb_documents SET
          space_id = ?, indexed_file_id = ?, department_id = ?, doc_source = ?, title = ?, category = ?, source_path = ?,
          file_mtime_date = ?, content_md = ?, content_hash = ?, chunk_count = ?,
-         enabled = ?, created_by = ?, updated_at = ?
+         enabled = ?, created_by = ?, updated_at = ?, toc_json = ?
        WHERE id = ?`,
     ).run(
       input.space_id,
@@ -297,6 +302,7 @@ export function updateDocumentWithChunks(
       Number(input.enabled ?? 1),
       input.created_by ?? 'system',
       now,
+      tocJson,
       docId,
     )
     insertChunkRows(db, docId, input.space_id, chunks, now, deptId, Number(existing.is_latest ?? 1))

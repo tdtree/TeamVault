@@ -27,6 +27,7 @@ import type {
   QuoteRow,
 } from '../ledger/types.js'
 import { hybridSearchAsync } from '../kb/hybrid-search.js'
+import { runFastSearch } from '../server/routes/search.js'
 import { blobToFloat32, dotProduct, toFloat32Normalized } from '../kb/vector.js'
 import {
   canAccessDepartment,
@@ -176,6 +177,7 @@ const TOOL_WHITELIST = new Set<string>([
   'list_all_expirations',
   'list_custom_categories',
   'search_custom_records',
+  'search_files',
 ])
 
 const FINANCE_TOOLS = new Set<string>([
@@ -688,6 +690,58 @@ export async function executeTool(
           data: { expirations: rows, count: rows.length },
           citations,
           cards,
+        }
+      }
+
+      case 'search_files': {
+        const query = argString(safeArgs, ['query', 'q', 'keyword', 'search'])
+        const ext = argString(safeArgs, ['ext', 'extension']) || undefined
+        const dept = argString(safeArgs, ['dept', 'department']) || undefined
+        const spaceId = argInt(safeArgs, ['spaceId', 'space_id'], 1, 1_000_000) ?? undefined
+        const sortRaw = (argString(safeArgs, ['sortBy', 'sort_by']) ?? '').toLowerCase()
+        const sortBy: 'mtime' | 'relevance' = sortRaw === 'mtime' ? 'mtime' : 'relevance'
+        const limit = argInt(safeArgs, ['limit'], 1, 50) ?? 20
+        const includeHistorical = argBool(safeArgs, ['includeHistorical', 'include_historical']) === true
+        if (!query && !ext && !dept && !spaceId) {
+          return { ok: false, error: '文件检索至少需要提供关键词、扩展名、部门或空间' }
+        }
+        // 直查全局文件索引（0 向量调用，复用空间与部门零感知权限过滤）
+        const res = runFastSearch(db, user, {
+          query,
+          ext,
+          dept,
+          spaceId,
+          sortBy,
+          limit,
+          includeHistorical,
+        })
+        const citations: Citation[] = res.items.map((item, i) => ({
+          index: i + 1,
+          type: 'file',
+          title: item.fullPath || item.title,
+          content: [
+            item.title,
+            item.fullPath || item.relPath,
+            item.ext ? item.ext.toUpperCase() : '',
+            item.size > 0 ? `${item.size}B` : '',
+            item.effectiveIndexLevel ? `索引:${item.effectiveIndexLevel}` : '',
+          ]
+            .filter(Boolean)
+            .join(' · '),
+          ref_id: item.id,
+          space_id: item.spaceId ?? undefined,
+          source_path: item.relPath || item.sourceRef,
+        }))
+        return {
+          ok: true,
+          data: {
+            files: res.items,
+            count: res.items.length,
+            total: res.total,
+            elapsedMs: res.elapsedMs,
+          },
+          citations,
+          cards: [],
         }
       }
 
@@ -1531,6 +1585,27 @@ function heuristicRoute(question: string): HeuristicRoute {
   if (/(全部到期|所有到期|到期事项总览|到期与逾期)/.test(q)) {
     return { tool: 'list_all_expirations', args: {} }
   }
+  // 5.2) 文件定位 / 图纸 / 后缀清单 -> 极速文件索引 search_files（0 向量调用）
+  const hasContentPolicyIntent = /(条款|规定|怎么写|内容|说了什么|汇总|对比|摘要|报销标准|违约金|付款比例)/.test(q)
+  const extMatch = /(?:^|[\s*])\.?(dwg|dxf|rvt|skp|psd|mp4|zip|rar|7z|pdf|docx?|xlsx?|pptx?|csv|md|txt)\b/i.exec(q)
+  const hasFileLookupIntent =
+    /(找|查找|搜|搜索|在哪|位置|路径|目录|文件夹|文件清单|哪些.*文件|图纸|原件|渲染图|效果图|压缩包)/.test(q)
+  if (!hasContentPolicyIntent && (hasFileLookupIntent || extMatch)) {
+    const ext = extMatch ? extMatch[1].toLowerCase() : undefined
+    const cleaned = q
+      .replace(/(帮我|请|麻烦|一下|找一下|查找|搜一下|搜索|在哪[里儿]?|路径是什么|文件夹|目录|有什么|有哪些|列出|清单|最新的?|最近修改的?|的文件|图纸)/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+    const wantsMtime = /(最新|最近|刚改|最后修改)/.test(q)
+    return {
+      tool: 'search_files',
+      args: {
+        query: cleaned || q,
+        ...(ext ? { ext } : {}),
+        ...(wantsMtime ? { sortBy: 'mtime' } : {}),
+      },
+    }
+  }
   // 6) 默认走知识库混合检索
   return { tool: 'search_kb', args: { query: q } }
 }
@@ -1550,6 +1625,7 @@ const TOOL_INTRO: Record<string, string> = {
   search_registered_staff: '已查询注册人员，结果如下：',
   search_employees: '已查询员工花名册，结果如下：',
   list_all_expirations: '已汇总全部到期与逾期事项，结果如下：',
+  search_files: '已检索全局文件索引，匹配文件如下：',
   search_kb: '已检索企业知识库，相关片段如下：',
 }
 
@@ -1597,7 +1673,7 @@ function bestKbSimilarity(db: Db, hits: any[], queryVector?: number[]): number |
   const needChunkIds: number[] = []
   const seenIds = new Set<number>()
   for (const hit of Array.isArray(hits) ? hits : []) {
-    const score = Number(hit?.score)
+    const score = Number(hit?.rerank_score ?? hit?.score)
     if (Number.isFinite(score) && score >= RERANK_SIMILARITY_MIN) {
       best = best === null ? score : Math.max(best, score)
       continue

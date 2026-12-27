@@ -79,20 +79,23 @@ impl Classifier {
             // Archives: list central directory only, extract single entry on demand
             "zip" | "rar" | "7z" | "tar" | "gz" => "archive",
 
-            // Engineering / CAD / BIM / Design / AV / Executables: metadata only
+            // Engineering / CAD / BIM / Design / AV / Executables / Unsupported by Node parser: metadata only
             "dwg" | "dxf" | "rvt" | "rfa" | "skp" | "3dm" | "3ds" | "max" | "c4d" | "ifc"
             | "nwd" | "nwc" | "plt" | "psd" | "ai" | "cdr" | "indd" | "mp4" | "mov" | "avi"
-            | "mkv" | "mp3" | "wav" | "exe" | "msi" | "dmg" | "iso" => "meta_only",
+            | "mkv" | "mp3" | "wav" | "exe" | "msi" | "dmg" | "iso" | "tif" | "tiff" | "bmp"
+            | "xlsb" | "ofd" => "meta_only",
+
+            // Raster images eligible for OCR only when Node policy enables image OCR (L3 + allow_image_ocr=1)
+            "jpg" | "jpeg" | "png" | "webp" => {
+                if size > self.max_img_bytes { "meta_only" } else { "image_candidate" }
+            }
 
             // Extractable documents subject to size thresholds
             "pdf" => {
                 if size > self.max_pdf_bytes { "meta_only" } else { "extractable" }
             }
-            "jpg" | "jpeg" | "png" | "webp" | "tif" | "tiff" | "bmp" => {
-                if size > self.max_img_bytes { "meta_only" } else { "extractable" }
-            }
-            "xlsx" | "xls" | "xlsb" | "ods" | "csv" | "docx" | "doc" | "pptx" | "txt" | "md"
-            | "json" | "xml" | "yaml" | "yml" | "ofd" => {
+            "xlsx" | "xls" | "ods" | "csv" | "docx" | "doc" | "pptx" | "txt" | "md"
+            | "json" | "xml" | "yaml" | "yml" => {
                 if size > self.max_doc_bytes { "meta_only" } else { "extractable" }
             }
 
@@ -129,4 +132,34 @@ pub fn extract_ext(file_name: &str) -> String {
         .and_then(|e| e.to_str())
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classify_tier_aligns_with_node_parser_limits() {
+        let cls = Classifier::new(3000, 20, 20, 6, &[]).unwrap();
+        let mib = 1024 * 1024;
+
+        // Unsupported formats moved to meta_only
+        for ext in ["tif", "tiff", "bmp", "xlsb", "ofd"] {
+            assert_eq!(cls.classify_tier(ext, 1024), "meta_only", "ext={ext}");
+        }
+
+        // Raster images become image_candidate under 6MB, meta_only above 6MB
+        for ext in ["jpg", "jpeg", "png", "webp"] {
+            assert_eq!(cls.classify_tier(ext, 6 * mib), "image_candidate", "ext={ext}");
+            assert_eq!(cls.classify_tier(ext, 6 * mib + 1), "meta_only", "ext={ext}");
+        }
+
+        // PDF & Office/doc unified at 20MB
+        assert_eq!(cls.classify_tier("pdf", 20 * mib), "extractable");
+        assert_eq!(cls.classify_tier("pdf", 20 * mib + 1), "meta_only");
+        assert_eq!(cls.classify_tier("docx", 20 * mib), "extractable");
+        assert_eq!(cls.classify_tier("docx", 20 * mib + 1), "meta_only");
+        assert_eq!(cls.classify_tier("xlsx", 20 * mib), "extractable");
+        assert_eq!(cls.classify_tier("xlsx", 20 * mib + 1), "meta_only");
+    }
 }

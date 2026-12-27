@@ -36,6 +36,16 @@ import {
   shouldSkipSystemDir,
 } from '../../ingest-fs/nas-connector.js'
 import { getScanProgress, scanSpace } from '../../ingest-fs/scanner.js'
+import {
+  compileSpaceRules,
+  extractTagCodesForFile,
+  loadSpaceIndexRules,
+  normalizeIndexLevel,
+  normalizeSpaceIndexMode,
+  resolveIndexPolicy,
+  toPolicySpaceInput,
+} from '../../ingest-fs/index-policy.js'
+import { loadRagIgnoreRules } from '../../ingest-fs/ignore.js'
 import type { ParseOptions } from '../../ingest-fs/parser.js'
 import { parseMultipartToFiles, type MultipartDiskFile } from '../multipart.js'
 import { saveBlobStream } from '../../perf/stream-blob.js'
@@ -56,11 +66,50 @@ import { updateChunkVecDeptForNasSpace } from '../../kb/vec-index.js'
 import { float32ToBase64, toFloat32Normalized } from '../../kb/vector.js'
 import { KB_TEMPLATES } from '../../kb/templates.js'
 import { getManualPublicSpace, writeAuditLog } from '../../ledger/db.js'
-import type { IndexedFileRow, KbDocumentRow, MountSpaceRow } from '../../ledger/types.js'
+import type { IndexedFileRow, IndexLevel, KbDocumentRow, MountSpaceRow, SpaceIndexMode, SpaceIndexRuleRow } from '../../ledger/types.js'
 import type { ApiContext, AppContext, Router } from '../http.js'
 
 const INGEST_MODES = ['kb_only', 'ledger_inbox', 'both']
+const SPACE_INDEX_MODES = ['meta_only', 'text_only', 'full_rag']
+const RULE_TARGET_LEVELS = ['ignore', 'meta_only', 'text_only', 'full_rag']
 const FILE_STATUSES = ['indexed', 'skipped', 'encrypted_skipped', 'ocr_capped', 'error']
+
+function inferSpaceIndexBaseline(
+  db: ApiContext['db'],
+  name: string,
+  deptId: number | null,
+): { index_mode: SpaceIndexMode; auto_promote_by_tag: number; allow_image_ocr: number } {
+  let deptLabel = ''
+  if (deptId) {
+    try {
+      const dept = db.prepare(`SELECT name, code FROM departments WHERE id = ?`).get(deptId) as
+        | { name?: string; code?: string }
+        | undefined
+      deptLabel = `${dept?.name ?? ''} ${dept?.code ?? ''}`
+    } catch {
+      /* ignore */
+    }
+  }
+  const combined = `${name} ${deptLabel}`
+  if (/财务|综合|finance|admin|general/i.test(combined)) {
+    return { index_mode: 'full_rag', auto_promote_by_tag: 1, allow_image_ocr: 1 }
+  }
+  if (/设计|design/i.test(combined)) {
+    return { index_mode: 'meta_only', auto_promote_by_tag: 0, allow_image_ocr: 0 }
+  }
+  return { index_mode: 'text_only', auto_promote_by_tag: 1, allow_image_ocr: 0 }
+}
+
+function markSpaceFilesPendingReeval(db: ApiContext['db'], spaceId: number): void {
+  try {
+    db.prepare(
+      `UPDATE indexed_files SET parse_status = 'pending'
+       WHERE space_id = ? AND index_level_override IS NULL`,
+    ).run(spaceId)
+  } catch {
+    /* ignore */
+  }
+}
 
 function parseDeptIdInput(
   ctx: ApiContext,
@@ -490,10 +539,16 @@ export function registerSpacesRoutes(router: Router, _appCtx: AppContext): void 
       bucket.total += count
       statsBySpace.set(sid, bucket)
     }
+    const ruleRows = ctx.db
+      .prepare(`SELECT space_id, COUNT(*) AS cnt FROM space_index_rules WHERE enabled = 1 GROUP BY space_id`)
+      .all() as Array<{ space_id: number; cnt: number }>
+    const ruleCountBySpace = new Map<number, number>()
+    for (const r of ruleRows) ruleCountBySpace.set(Number(r.space_id), Number(r.cnt) || 0)
     ctx.ok(
       rows.map((row) => ({
         ...sanitizeSpace(row),
         file_stats: statsBySpace.get(Number(row.id)) ?? emptyFileStats(),
+        rule_count: ruleCountBySpace.get(Number(row.id)) ?? 0,
       })),
     )
   })
@@ -903,12 +958,21 @@ export function registerSpacesRoutes(router: Router, _appCtx: AppContext): void 
         throw new Error('入库模式只能为 kb_only、ledger_inbox 或 both')
       }
       const departmentId = parseDeptIdInput(ctx, body?.department_id ?? body?.departmentId, user)
+      const baseline = inferSpaceIndexBaseline(ctx.db, name, departmentId)
+      const rawIndexMode = asText(body?.index_mode ?? body?.indexMode)
+      if (rawIndexMode && !SPACE_INDEX_MODES.includes(rawIndexMode)) {
+        throw new Error('索引级别只能为 meta_only、text_only 或 full_rag')
+      }
+      const indexMode: SpaceIndexMode = rawIndexMode ? normalizeSpaceIndexMode(rawIndexMode) : baseline.index_mode
+      const autoPromoteByTag = asFlag(body?.auto_promote_by_tag ?? body?.autoPromoteByTag, baseline.auto_promote_by_tag)
+      const allowImageOcr = asFlag(body?.allow_image_ocr ?? body?.allowImageOcr, baseline.allow_image_ocr)
       const now = ctx.nowMs()
       const info = ctx.db
         .prepare(
           `INSERT INTO mount_spaces (code, name, host_mount_path, lan_path_prefix, ingest_mode,
-             inbox_hints, allow_cloud_ocr, enabled, department_id, last_scan_at, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`,
+             inbox_hints, allow_cloud_ocr, enabled, department_id, last_scan_at, created_at,
+             index_mode, auto_promote_by_tag, allow_image_ocr)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)`,
         )
         .run(
           code,
@@ -921,6 +985,9 @@ export function registerSpacesRoutes(router: Router, _appCtx: AppContext): void 
           asFlag(body?.enabled, 1),
           departmentId,
           now,
+          indexMode,
+          autoPromoteByTag,
+          allowImageOcr,
         )
       const id = Number(info.lastInsertRowid)
       syncSpacePrimaryDepartment(ctx.db, id, null, departmentId, now)
@@ -943,7 +1010,7 @@ export function registerSpacesRoutes(router: Router, _appCtx: AppContext): void 
     }
   })
 
-  router.add('PUT', '/api/spaces/:id', async (ctx) => {
+  const handleUpdateSpace = async (ctx: ApiContext): Promise<void> => {
     const user = requireAdmin(ctx)
     const id = parseId(ctx)
     const existing = loadSpace(ctx, id)
@@ -961,6 +1028,21 @@ export function registerSpacesRoutes(router: Router, _appCtx: AppContext): void 
       if (!INGEST_MODES.includes(ingestMode)) {
         throw new Error('入库模式只能为 kb_only、ledger_inbox 或 both')
       }
+      const hasIndexMode = hasOwn(body, 'index_mode') || hasOwn(body, 'indexMode')
+      const indexModeRaw = hasIndexMode
+        ? asText(body?.index_mode ?? body?.indexMode)
+        : String(existing.index_mode ?? 'text_only')
+      if (!SPACE_INDEX_MODES.includes(indexModeRaw)) {
+        throw new Error('索引级别只能为 meta_only、text_only 或 full_rag')
+      }
+      const autoPromoteByTag = asFlag(
+        body?.auto_promote_by_tag ?? body?.autoPromoteByTag,
+        Number(existing.auto_promote_by_tag ?? 1),
+      )
+      const allowImageOcr = asFlag(
+        body?.allow_image_ocr ?? body?.allowImageOcr,
+        Number(existing.allow_image_ocr ?? 0),
+      )
       const hostMountPath =
         hasOwn(body, 'host_mount_path') || hasOwn(body, 'hostMountPath')
           ? asText(body?.host_mount_path ?? body?.hostMountPath)
@@ -986,11 +1068,18 @@ export function registerSpacesRoutes(router: Router, _appCtx: AppContext): void 
       const nextDeptId = hasDeptField
         ? parseDeptIdInput(ctx, body?.department_id ?? body?.departmentId, user)
         : prevDeptId
+      const policyChanged =
+        indexModeRaw !== String(existing.index_mode ?? 'text_only') ||
+        autoPromoteByTag !== Number(existing.auto_promote_by_tag ?? 1) ||
+        allowImageOcr !== Number(existing.allow_image_ocr ?? 0) ||
+        allowCloudOcr !== Number(existing.allow_cloud_ocr) ||
+        ingestMode !== existing.ingest_mode
       const now = ctx.nowMs()
       ctx.db
         .prepare(
           `UPDATE mount_spaces SET code = ?, name = ?, host_mount_path = ?, lan_path_prefix = ?,
-             ingest_mode = ?, inbox_hints = ?, allow_cloud_ocr = ?, enabled = ?, department_id = ?
+             ingest_mode = ?, inbox_hints = ?, allow_cloud_ocr = ?, enabled = ?, department_id = ?,
+             index_mode = ?, auto_promote_by_tag = ?, allow_image_ocr = ?
            WHERE id = ?`,
         )
         .run(
@@ -1003,8 +1092,12 @@ export function registerSpacesRoutes(router: Router, _appCtx: AppContext): void 
           allowCloudOcr,
           enabled,
           nextDeptId,
+          indexModeRaw,
+          autoPromoteByTag,
+          allowImageOcr,
           id,
         )
+      if (policyChanged) markSpaceFilesPendingReeval(ctx.db, id)
       if (hasDeptField && prevDeptId !== nextDeptId) {
         syncSpacePrimaryDepartment(ctx.db, id, prevDeptId, nextDeptId, now)
         ctx.db
@@ -1024,7 +1117,19 @@ export function registerSpacesRoutes(router: Router, _appCtx: AppContext): void 
           target_type: 'mount_space',
           target_id: id,
           summary: `更新挂载空间 #${id}（${code} / ${name}）`,
-          snapshot: { before: existing, after: { code, name, ingest_mode: ingestMode, enabled, department_id: nextDeptId } },
+          snapshot: {
+            before: existing,
+            after: {
+              code,
+              name,
+              ingest_mode: ingestMode,
+              index_mode: indexModeRaw,
+              auto_promote_by_tag: autoPromoteByTag,
+              allow_image_ocr: allowImageOcr,
+              enabled,
+              department_id: nextDeptId,
+            },
+          },
         },
         now,
       )
@@ -1033,6 +1138,175 @@ export function registerSpacesRoutes(router: Router, _appCtx: AppContext): void 
       if (err?.status) throw err
       throw ctx.fail(400, String(err?.message ?? '更新空间失败'))
     }
+  }
+
+  router.add('PUT', '/api/spaces/:id', handleUpdateSpace)
+  router.add('PATCH', '/api/spaces/:id', handleUpdateSpace)
+
+  // ==================== 空间目录级分级规则 CRUD 与路径预览 ====================
+
+  router.add('GET', '/api/spaces/:id/rules', async (ctx) => {
+    const user = ctx.requireUser()
+    const id = parseId(ctx)
+    loadSpace(ctx, id)
+    if (!canAccessSpace(ctx.db, user, id)) throw ctx.fail(403, PERMISSION_DENIED_ERROR)
+    const rules = ctx.db
+      .prepare(
+        `SELECT * FROM space_index_rules
+         WHERE space_id = ?
+         ORDER BY priority ASC, LENGTH(path_pattern) DESC, id DESC`,
+      )
+      .all(id) as SpaceIndexRuleRow[]
+    ctx.ok({ rules, items: rules })
+  })
+
+  router.add('POST', '/api/spaces/:id/rules', async (ctx) => {
+    const user = requireKbManager(ctx)
+    const id = parseId(ctx)
+    const space = loadSpace(ctx, id)
+    if (!canAccessSpace(ctx.db, user, id)) throw ctx.fail(403, PERMISSION_DENIED_ERROR)
+    const body = await ctx.readJson()
+    const pathPattern = asText(body?.path_pattern ?? body?.pathPattern).replace(/\\/g, '/')
+    if (!pathPattern) throw ctx.fail(400, '规则路径或 Glob 不能为空')
+    if (pathPattern.split('/').some((seg) => seg === '..')) {
+      throw ctx.fail(400, '规则路径不允许包含上跳目录')
+    }
+    const targetLevel = asText(body?.target_level ?? body?.targetLevel)
+    if (!RULE_TARGET_LEVELS.includes(targetLevel)) {
+      throw ctx.fail(400, '目标级别只能为 ignore、meta_only、text_only 或 full_rag')
+    }
+    const allowOcr = asFlag(body?.allow_ocr ?? body?.allowOcr, targetLevel === 'full_rag' ? 1 : 0)
+    const allowLedger = asFlag(body?.allow_ledger ?? body?.allowLedger, 0)
+    const contextNote = asText(body?.context_note ?? body?.contextNote).slice(0, 500)
+    const prioRaw = Number(body?.priority ?? 100)
+    const priority = Number.isFinite(prioRaw) ? Math.max(1, Math.min(9999, Math.floor(prioRaw))) : 100
+    const enabled = asFlag(body?.enabled, 1)
+    const rawDept = body?.dept_id ?? body?.deptId ?? space.department_id ?? null
+    const deptId = rawDept !== null && rawDept !== '' && Number.isInteger(Number(rawDept)) && Number(rawDept) > 0
+      ? Number(rawDept)
+      : null
+    const now = ctx.nowMs()
+    const info = ctx.db
+      .prepare(
+        `INSERT INTO space_index_rules
+           (space_id, dept_id, path_pattern, target_level, allow_ocr, allow_ledger, context_note, priority, enabled, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(id, deptId, pathPattern, targetLevel, allowOcr, allowLedger, contextNote, priority, enabled, now)
+    markSpaceFilesPendingReeval(ctx.db, id)
+    const rule = ctx.db.prepare(`SELECT * FROM space_index_rules WHERE id = ?`).get(Number(info.lastInsertRowid))
+    writeAuditLog(
+      ctx.db,
+      {
+        username: user.username,
+        action: 'space_rule_config',
+        target_type: 'space_index_rule',
+        target_id: Number(info.lastInsertRowid),
+        summary: `新增空间 #${id} 索引规则：${pathPattern} -> ${targetLevel}`,
+        snapshot: { space_id: id, path_pattern: pathPattern, target_level: targetLevel },
+      },
+      now,
+    )
+    ctx.ok(rule)
+  })
+
+  router.add('PUT', '/api/spaces/:id/rules/:ruleId', async (ctx) => {
+    const user = requireKbManager(ctx)
+    const id = parseId(ctx)
+    const ruleId = parseId(ctx, 'ruleId')
+    loadSpace(ctx, id)
+    if (!canAccessSpace(ctx.db, user, id)) throw ctx.fail(403, PERMISSION_DENIED_ERROR)
+    const existing = ctx.db
+      .prepare(`SELECT * FROM space_index_rules WHERE id = ? AND space_id = ?`)
+      .get(ruleId, id) as SpaceIndexRuleRow | undefined
+    if (!existing) throw ctx.fail(404, `规则 #${ruleId} 不存在`)
+    const body = await ctx.readJson()
+    const pathPattern =
+      hasOwn(body, 'path_pattern') || hasOwn(body, 'pathPattern')
+        ? asText(body?.path_pattern ?? body?.pathPattern).replace(/\\/g, '/')
+        : existing.path_pattern
+    if (!pathPattern) throw ctx.fail(400, '规则路径或 Glob 不能为空')
+    if (pathPattern.split('/').some((seg) => seg === '..')) {
+      throw ctx.fail(400, '规则路径不允许包含上跳目录')
+    }
+    const targetLevel =
+      hasOwn(body, 'target_level') || hasOwn(body, 'targetLevel')
+        ? asText(body?.target_level ?? body?.targetLevel)
+        : existing.target_level
+    if (!RULE_TARGET_LEVELS.includes(targetLevel)) {
+      throw ctx.fail(400, '目标级别只能为 ignore、meta_only、text_only 或 full_rag')
+    }
+    const allowOcr = asFlag(body?.allow_ocr ?? body?.allowOcr, Number(existing.allow_ocr))
+    const allowLedger = asFlag(body?.allow_ledger ?? body?.allowLedger, Number(existing.allow_ledger))
+    const contextNote =
+      hasOwn(body, 'context_note') || hasOwn(body, 'contextNote')
+        ? asText(body?.context_note ?? body?.contextNote).slice(0, 500)
+        : existing.context_note
+    const prioRaw = hasOwn(body, 'priority') ? Number(body?.priority) : Number(existing.priority)
+    const priority = Number.isFinite(prioRaw) ? Math.max(1, Math.min(9999, Math.floor(prioRaw))) : 100
+    const enabled = asFlag(body?.enabled, Number(existing.enabled))
+    const now = ctx.nowMs()
+    ctx.db
+      .prepare(
+        `UPDATE space_index_rules SET
+           path_pattern = ?, target_level = ?, allow_ocr = ?, allow_ledger = ?,
+           context_note = ?, priority = ?, enabled = ?, updated_at = ?
+         WHERE id = ? AND space_id = ?`,
+      )
+      .run(pathPattern, targetLevel, allowOcr, allowLedger, contextNote, priority, enabled, now, ruleId, id)
+    markSpaceFilesPendingReeval(ctx.db, id)
+    ctx.ok(ctx.db.prepare(`SELECT * FROM space_index_rules WHERE id = ?`).get(ruleId))
+  })
+
+  router.add('DELETE', '/api/spaces/:id/rules/:ruleId', async (ctx) => {
+    const user = requireKbManager(ctx)
+    const id = parseId(ctx)
+    const ruleId = parseId(ctx, 'ruleId')
+    loadSpace(ctx, id)
+    if (!canAccessSpace(ctx.db, user, id)) throw ctx.fail(403, PERMISSION_DENIED_ERROR)
+    const res = ctx.db
+      .prepare(`DELETE FROM space_index_rules WHERE id = ? AND space_id = ?`)
+      .run(ruleId, id)
+    if (Number(res.changes) === 0) throw ctx.fail(404, `规则 #${ruleId} 不存在`)
+    markSpaceFilesPendingReeval(ctx.db, id)
+    ctx.ok({ deleted: true, ruleId, spaceId: id })
+  })
+
+  router.add('POST', '/api/spaces/:id/rules/preview', async (ctx) => {
+    const user = ctx.requireUser()
+    const id = parseId(ctx)
+    const space = loadSpace(ctx, id)
+    if (!canAccessSpace(ctx.db, user, id)) throw ctx.fail(403, PERMISSION_DENIED_ERROR)
+    const body = await ctx.readJson()
+    const relPath = asText(body?.relPath ?? body?.rel_path ?? body?.path).replace(/\\/g, '/')
+    if (!relPath) throw ctx.fail(400, '请填写要测试的相对路径')
+    const fileExt = asText(body?.fileExt ?? body?.file_ext) || extOfName(relPath)
+    const fileRow = ctx.db
+      .prepare(`SELECT index_level_override FROM indexed_files WHERE space_id = ? AND rel_path = ?`)
+      .get(id, relPath) as { index_level_override?: string | null } | undefined
+    const compiled = compileSpaceRules(loadSpaceIndexRules(ctx.db, id))
+    let ragIgnoreRules = null
+    const hostPath = String(space.host_mount_path ?? '').trim()
+    if (hostPath) {
+      try {
+        ragIgnoreRules = loadRagIgnoreRules(hostPath)
+      } catch {
+        ragIgnoreRules = null
+      }
+    }
+    const tagCodes = extractTagCodesForFile(relPath, fileExt)
+    const policy = resolveIndexPolicy(
+      {
+        relPath,
+        fileExt,
+        indexLevelOverride: fileRow?.index_level_override ?? null,
+        tagCodes,
+      },
+      toPolicySpaceInput(space),
+      compiled,
+      ragIgnoreRules,
+    )
+    ctx.ok({ relPath, fileExt, policy })
   })
 
   // ==================== 扫描触发 / 文件列表 / 单文件重索引 ====================
@@ -1132,7 +1406,8 @@ export function registerSpacesRoutes(router: Router, _appCtx: AppContext): void 
       fileBudget > 0
         ? (ctx.db
             .prepare(
-              `SELECT id, rel_path, file_ext, file_size, mtime_ms, status, error_msg, content_hash
+              `SELECT id, rel_path, file_ext, file_size, mtime_ms, status, error_msg, content_hash,
+                      index_level_override, effective_index_level, parse_status
                  FROM indexed_files
                 WHERE ${baseWhere} AND instr(substr(rel_path, ?), '/') = 0
                 ORDER BY rel_path ASC
@@ -1196,6 +1471,9 @@ export function registerSpacesRoutes(router: Router, _appCtx: AppContext): void 
         file_size: Number(row.file_size),
         mtime_ms: Number(row.mtime_ms),
         status: row.status,
+        index_level_override: row.index_level_override ?? null,
+        effective_index_level: row.effective_index_level ?? 'meta_only',
+        parse_status: row.parse_status ?? 'pending',
         error_msg: row.error_msg,
         content_hash: row.content_hash,
         doc_id: doc ? Number(doc.id) : null,
@@ -1322,6 +1600,108 @@ export function registerSpacesRoutes(router: Router, _appCtx: AppContext): void 
       })
     } catch (err: any) {
       throw ctx.fail(400, String(err?.message ?? '单文件重新索引失败'))
+    }
+  })
+
+  router.add('POST', '/api/spaces/:id/files/:fileId/override-level', async (ctx) => {
+    const user = requireKbManager(ctx)
+    const id = parseId(ctx)
+    const fileId = parseId(ctx, 'fileId')
+    loadSpace(ctx, id)
+    if (!canAccessSpace(ctx.db, user, id)) throw ctx.fail(403, PERMISSION_DENIED_ERROR)
+    const row = ctx.db
+      .prepare(`SELECT * FROM indexed_files WHERE id = ? AND space_id = ?`)
+      .get(fileId, id) as IndexedFileRow | undefined
+    if (!row) throw ctx.fail(404, `文件索引 #${fileId} 不存在`)
+
+    const body = await ctx.readJson<{
+      level?: string | null
+      forceOcr?: boolean
+      maxOcrPages?: number
+      reindex?: boolean
+    }>().catch(() => ({} as { level?: string | null; forceOcr?: boolean; maxOcrPages?: number; reindex?: boolean }))
+
+    let nextOverride: IndexLevel | null = null
+    if (body?.level !== undefined && body?.level !== null && String(body.level).trim() !== '') {
+      const normalized = normalizeIndexLevel(body.level)
+      if (!normalized) {
+        throw ctx.fail(400, '目标级别只能为 ignore、meta_only、text_only、full_rag 或 null')
+      }
+      nextOverride = normalized
+    }
+    const forceOcr = body?.forceOcr === true
+    if (forceOcr && nextOverride === null) nextOverride = 'full_rag'
+    const shouldReindex = body?.reindex !== false
+
+    if (nextOverride === 'ignore') {
+      const docRows = ctx.db
+        .prepare(
+          `SELECT id FROM kb_documents WHERE indexed_file_id = ? OR (space_id = ? AND source_path = ?)`,
+        )
+        .all(fileId, id, row.rel_path) as Array<{ id: number }>
+      for (const doc of docRows) deleteDocument(ctx.db, Number(doc.id))
+      ctx.db.prepare(`DELETE FROM indexed_files WHERE id = ?`).run(fileId)
+      ctx.ok({ overridden: true, fileId, spaceId: id, level: 'ignore', file: null })
+      return
+    }
+
+    ctx.db
+      .prepare(`UPDATE indexed_files SET index_level_override = ?, parse_status = 'pending' WHERE id = ? AND space_id = ?`)
+      .run(nextOverride, fileId, id)
+
+    if (!shouldReindex) {
+      const refreshed = ctx.db.prepare(`SELECT * FROM indexed_files WHERE id = ?`).get(fileId) as IndexedFileRow | undefined
+      ctx.ok({ overridden: true, fileId, spaceId: id, level: nextOverride, file: refreshed ?? null })
+      return
+    }
+
+    if (row.content_hash && (nextOverride === 'full_rag' || forceOcr)) {
+      ctx.db.prepare(`DELETE FROM parse_cache WHERE content_hash = ?`).run(row.content_hash)
+    }
+
+    const rawCap = Number(body?.maxOcrPages)
+    const maxOcrPages = Number.isFinite(rawCap) && rawCap > 0
+      ? Math.max(1, Math.min(500, Math.floor(rawCap)))
+      : 200
+    const callback = buildNasCallback(ctx)
+    const baseParserOptions = buildParserOptions(ctx) ?? {}
+    const parserOptions: Partial<ParseOptions> =
+      forceOcr || nextOverride === 'full_rag'
+        ? { ...baseParserOptions, maxOcrPagesPerFile: maxOcrPages, dailyOcrBudget: 0 }
+        : baseParserOptions
+
+    try {
+      const result = await scanSpace(ctx.db, id, {
+        onlyRelPath: row.rel_path,
+        ...(callback ? { onLedgerCandidate: callback } : {}),
+        parserOptions,
+      })
+      const updated = ctx.db
+        .prepare(`SELECT * FROM indexed_files WHERE space_id = ? AND rel_path = ?`)
+        .get(id, row.rel_path) as IndexedFileRow | undefined
+      writeAuditLog(ctx.db, {
+        username: user.username,
+        action: 'file_override_level',
+        target_type: 'indexed_file',
+        target_id: fileId,
+        summary: `单文件级别覆写：${row.rel_path} -> ${nextOverride ?? '默认'}`,
+        snapshot: { space_id: id, rel_path: row.rel_path, level: nextOverride, forceOcr },
+      })
+      ctx.ok({
+        overridden: true,
+        fileId,
+        spaceId: id,
+        rel_path: row.rel_path,
+        level: nextOverride,
+        effective_index_level: updated?.effective_index_level ?? 'meta_only',
+        parse_status: updated?.parse_status ?? 'meta_only',
+        status: updated?.status ?? 'missing',
+        error_msg: updated?.error_msg ?? '',
+        file: updated ?? null,
+        scan: result,
+      })
+    } catch (err: any) {
+      throw ctx.fail(400, String(err?.message ?? '单文件覆写并重索引失败'))
     }
   })
 

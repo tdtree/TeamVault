@@ -525,6 +525,9 @@ describe('V6 极速全局搜索：Everything 语法、权限隔离与万级性�
           'route',
           'isLatest',
           'versionLabel',
+          'effectiveIndexLevel',
+          'indexLevelOverride',
+          'parseStatus',
         ].sort(),
       )
     }

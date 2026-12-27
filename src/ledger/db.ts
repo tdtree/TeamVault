@@ -60,6 +60,21 @@ CREATE TABLE IF NOT EXISTS user_spaces (
   PRIMARY KEY (user_id, space_id)
 );
 
+CREATE TABLE IF NOT EXISTS space_index_rules (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  space_id INTEGER NOT NULL REFERENCES mount_spaces(id) ON DELETE CASCADE,
+  dept_id INTEGER,
+  path_pattern TEXT NOT NULL,
+  target_level TEXT NOT NULL CHECK(target_level IN ('ignore','meta_only','text_only','full_rag')),
+  allow_ocr INTEGER NOT NULL DEFAULT 0,
+  allow_ledger INTEGER NOT NULL DEFAULT 0,
+  context_note TEXT NOT NULL DEFAULT '',
+  priority INTEGER NOT NULL DEFAULT 100,
+  enabled INTEGER NOT NULL DEFAULT 1,
+  updated_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_space_index_rules_space ON space_index_rules(space_id, enabled, priority);
+
 -- ==================== 2. 文件索引与内容哈希复用缓存 ====================
 CREATE TABLE IF NOT EXISTS parse_cache (
   content_hash TEXT PRIMARY KEY,
@@ -837,6 +852,9 @@ const CHAT_SESSIONS_MIGRATE_COLUMNS: Array<[string, string]> = [
 const MOUNT_SPACES_MIGRATE_COLUMNS: Array<[string, string]> = [
   ['source_type', `TEXT NOT NULL DEFAULT 'local'`],
   ['department_id', `INTEGER`],
+  ['index_mode', `TEXT NOT NULL DEFAULT 'text_only'`],
+  ['auto_promote_by_tag', `INTEGER NOT NULL DEFAULT 1`],
+  ['allow_image_ocr', `INTEGER NOT NULL DEFAULT 0`],
   ['remote_host', `TEXT NOT NULL DEFAULT ''`],
   ['remote_share', `TEXT NOT NULL DEFAULT ''`],
   ['remote_subpath', `TEXT NOT NULL DEFAULT ''`],
@@ -844,10 +862,17 @@ const MOUNT_SPACES_MIGRATE_COLUMNS: Array<[string, string]> = [
   ['remote_pass_enc', `TEXT NOT NULL DEFAULT ''`],
 ]
 
+const INDEXED_FILES_MIGRATE_COLUMNS: Array<[string, string]> = [
+  ['index_level_override', `TEXT DEFAULT NULL`],
+  ['effective_index_level', `TEXT NOT NULL DEFAULT 'meta_only'`],
+  ['parse_status', `TEXT NOT NULL DEFAULT 'pending'`],
+]
+
 // 知识文档强制归属部门与来源分流（nas / web / upload）
 const KB_DOCUMENTS_MIGRATE_COLUMNS: Array<[string, string]> = [
   ['department_id', `INTEGER`],
   ['doc_source', `TEXT NOT NULL DEFAULT 'web'`],
+  ['toc_json', `TEXT NOT NULL DEFAULT ''`],
 ]
 
 const USER_DEPARTMENTS_MIGRATE_COLUMNS: Array<[string, string]> = [
@@ -986,15 +1011,89 @@ function ensureIngestJobsAllowsSkippedPoison(db: Db): void {
   }
 }
 
-function ensureColumns(db: Db, table: string, columns: Array<[string, string]>): void {
+function ensureColumns(db: Db, table: string, columns: Array<[string, string]>): string[] {
   const existing = new Set(
     (db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>).map((c) => c.name),
   )
+  const added: string[] = []
   for (const [name, def] of columns) {
     if (!existing.has(name)) {
       db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${def}`)
+      added.push(name)
     }
   }
+  return added
+}
+
+// 存量空间分级索引默认基线回填（仅在首次新增 index_mode 列时执行一次，不覆盖管理员后续调整）
+function migrateMountSpaceIndexDefaults(db: Db): void {
+  const rows = db
+    .prepare(
+      `SELECT s.id, s.code, s.name, d.name AS dept_name, d.code AS dept_code
+       FROM mount_spaces s
+       LEFT JOIN departments d ON d.id = s.department_id`,
+    )
+    .all() as Array<{ id: number; code: string; name: string; dept_name?: string | null; dept_code?: string | null }>
+  const upd = db.prepare(
+    `UPDATE mount_spaces SET index_mode = ?, auto_promote_by_tag = ?, allow_image_ocr = ? WHERE id = ?`,
+  )
+  for (const row of rows) {
+    if (row.code === MANUAL_SPACE_CODE) {
+      upd.run('full_rag', 1, 1, Number(row.id))
+      continue
+    }
+    const label = `${row.name ?? ''} ${row.dept_name ?? ''} ${row.dept_code ?? ''}`
+    if (/财务|综合|finance|admin|general/i.test(label)) {
+      upd.run('full_rag', 1, 1, Number(row.id))
+    } else if (/设计|design/i.test(label)) {
+      upd.run('meta_only', 0, 0, Number(row.id))
+    } else {
+      upd.run('text_only', 1, 0, Number(row.id))
+    }
+  }
+}
+
+// 存量 indexed_files 解析状态与生效级别回填（仅在首次新增列时执行一次）
+function migrateIndexedFilesParseStatus(db: Db): void {
+  db.exec(`
+    UPDATE indexed_files
+       SET parse_status = 'ocr_capped', effective_index_level = 'full_rag'
+     WHERE status = 'ocr_capped';
+    UPDATE indexed_files
+       SET parse_status = 'failed', effective_index_level = 'meta_only'
+     WHERE status = 'error';
+    UPDATE indexed_files
+       SET parse_status = 'meta_only', effective_index_level = 'meta_only'
+     WHERE status IN ('skipped', 'encrypted_skipped');
+    UPDATE indexed_files
+       SET parse_status = CASE
+         WHEN EXISTS (
+           SELECT 1 FROM kb_documents d
+           JOIN kb_chunks c ON c.doc_id = d.id
+           WHERE (d.indexed_file_id = indexed_files.id OR (d.space_id = indexed_files.space_id AND d.source_path = indexed_files.rel_path))
+             AND c.embedding IS NOT NULL AND c.embed_dim > 0
+         ) THEN 'indexed_l3'
+         WHEN EXISTS (
+           SELECT 1 FROM kb_documents d
+           WHERE d.indexed_file_id = indexed_files.id OR (d.space_id = indexed_files.space_id AND d.source_path = indexed_files.rel_path)
+         ) THEN 'indexed_l2'
+         ELSE 'meta_only'
+       END,
+       effective_index_level = CASE
+         WHEN EXISTS (
+           SELECT 1 FROM kb_documents d
+           JOIN kb_chunks c ON c.doc_id = d.id
+           WHERE (d.indexed_file_id = indexed_files.id OR (d.space_id = indexed_files.space_id AND d.source_path = indexed_files.rel_path))
+             AND c.embedding IS NOT NULL AND c.embed_dim > 0
+         ) THEN 'full_rag'
+         WHEN EXISTS (
+           SELECT 1 FROM kb_documents d
+           WHERE d.indexed_file_id = indexed_files.id OR (d.space_id = indexed_files.space_id AND d.source_path = indexed_files.rel_path)
+         ) THEN 'text_only'
+         ELSE 'meta_only'
+       END
+     WHERE status = 'indexed';
+  `)
 }
 
 // 旧库部门授权补角色：可编辑记忆 => lead，其余既有授权 => write（仅补空值，幂等）
@@ -1064,7 +1163,8 @@ export function initSchema(db: Db, now: number = Date.now()): void {
   ensureColumns(db, 'users', USERS_MIGRATE_COLUMNS)
   ensureColumns(db, 'sessions', SESSIONS_MIGRATE_COLUMNS)
   ensureColumns(db, 'chat_sessions', CHAT_SESSIONS_MIGRATE_COLUMNS)
-  ensureColumns(db, 'mount_spaces', MOUNT_SPACES_MIGRATE_COLUMNS)
+  const addedSpaceCols = ensureColumns(db, 'mount_spaces', MOUNT_SPACES_MIGRATE_COLUMNS)
+  const addedFileCols = ensureColumns(db, 'indexed_files', INDEXED_FILES_MIGRATE_COLUMNS)
   ensureColumns(db, 'user_departments', USER_DEPARTMENTS_MIGRATE_COLUMNS)
   ensureColumns(db, 'ingest_jobs', INGEST_JOBS_MIGRATE_COLUMNS)
   ensureIngestJobsAllowsSkippedPoison(db)
@@ -1094,11 +1194,17 @@ export function initSchema(db: Db, now: number = Date.now()): void {
   ensurePendingDraftsAllowsCustom(db)
   migrateDepartmentRoles(db)
   migrateDocSourceAndSpaceDept(db)
+  if (addedSpaceCols.includes('index_mode')) migrateMountSpaceIndexDefaults(db)
+  if (addedFileCols.includes('parse_status') || addedFileCols.includes('effective_index_level')) {
+    migrateIndexedFilesParseStatus(db)
+  }
   db.exec(
     `CREATE INDEX IF NOT EXISTS idx_kb_docs_dept_source ON kb_documents(department_id, doc_source);
      CREATE INDEX IF NOT EXISTS idx_kb_docs_space_hash ON kb_documents(space_id, content_hash);
      CREATE INDEX IF NOT EXISTS idx_kb_docs_space_dept_src ON kb_documents(space_id, department_id, enabled, doc_source);
      CREATE INDEX IF NOT EXISTS idx_indexed_files_hash ON indexed_files(content_hash);
+     CREATE INDEX IF NOT EXISTS idx_indexed_files_level ON indexed_files(space_id, effective_index_level, parse_status);
+     CREATE INDEX IF NOT EXISTS idx_space_index_rules_space ON space_index_rules(space_id, enabled, priority);
      CREATE INDEX IF NOT EXISTS idx_company_certs_rel_review ON company_certs(is_latest, entity_relation, needs_review);
      CREATE INDEX IF NOT EXISTS idx_mount_spaces_dept ON mount_spaces(department_id);
      CREATE INDEX IF NOT EXISTS idx_ingest_jobs_retry ON ingest_jobs(status, next_retry_at);
@@ -1124,8 +1230,8 @@ export function initSchema(db: Db, now: number = Date.now()): void {
 // 写入内置空间与默认配置；已存在则保持不动
 export function seedDefaults(db: Db, now: number = Date.now()): void {
   db.prepare(
-    `INSERT INTO mount_spaces (code, name, host_mount_path, lan_path_prefix, ingest_mode, inbox_hints, allow_cloud_ocr, enabled, last_scan_at, created_at)
-     SELECT ?, ?, '', '', 'kb_only', 'contract,invoice,payment,quote,expiration', 1, 1, 0, ?
+    `INSERT INTO mount_spaces (code, name, host_mount_path, lan_path_prefix, ingest_mode, inbox_hints, allow_cloud_ocr, enabled, last_scan_at, created_at, index_mode, auto_promote_by_tag, allow_image_ocr)
+     SELECT ?, ?, '', '', 'kb_only', 'contract,invoice,payment,quote,expiration', 1, 1, 0, ?, 'full_rag', 1, 1
      WHERE NOT EXISTS (SELECT 1 FROM mount_spaces WHERE code = ?)`,
   ).run(MANUAL_SPACE_CODE, MANUAL_SPACE_NAME, now, MANUAL_SPACE_CODE)
 

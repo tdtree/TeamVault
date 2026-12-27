@@ -10,7 +10,7 @@ import {
   runWorkerJsonl,
   type ScanSeenRow,
 } from '../perf/worker-bridge.js'
-import type { IndexedFileRow, MountSpaceRow } from '../ledger/types.js'
+import type { FileParseStatus, IndexedFileRow, IndexLevel, MountSpaceRow } from '../ledger/types.js'
 import {
   deleteDocument,
   insertDocumentWithChunks,
@@ -18,9 +18,20 @@ import {
   type ChunkWriteInput,
 } from '../kb/db.js'
 import { chunkMarkdown } from '../kb/chunker.js'
+import { hydrateChunkEmbeddingsFromDb } from '../kb/vec-prewarm.js'
 import { base64ToFloat32 } from '../kb/vector.js'
 import { isArchivePath, listArchiveEntries } from './archive.js'
-import { isIgnored, loadIgnoreRules, type IgnoreRules } from './ignore.js'
+import { isIgnored, loadIgnoreRules, loadRagIgnoreRules, toWorkerExcludeGlobs, type IgnoreRules } from './ignore.js'
+import {
+  compileSpaceRules,
+  isImageCandidateExt,
+  isUnsupportedMetaOnlyExt,
+  loadSpaceIndexRules,
+  MAX_DOC_SCAN_BYTES,
+  resolveIndexPolicy,
+  toPolicySpaceInput,
+  type ResolvedIndexPolicy,
+} from './index-policy.js'
 import {
   clearPoisonFileRecord,
   getPoisonFileRecord,
@@ -180,7 +191,7 @@ function titleOf(relPath: string): string {
 const CAD_METADATA_EXTS = new Set(['dwg', 'dxf'])
 // 后台扫描内存保护红线：超大压缩包/超大普通文件仅登记元数据，防 GB 级文件撑爆容器内存
 const DEFAULT_MAX_SCAN_ARCHIVE_BYTES = 100 * 1024 * 1024
-const DEFAULT_MAX_SCAN_FILE_BYTES = 50 * 1024 * 1024
+const DEFAULT_MAX_SCAN_FILE_BYTES = MAX_DOC_SCAN_BYTES
 const DEFAULT_MAX_SCAN_ARCHIVE_ENTRY_BYTES = 10 * 1024 * 1024
 const DEFAULT_MAX_SCAN_ARCHIVE_TOTAL_BYTES = 80 * 1024 * 1024
 const DEFAULT_MAX_SCAN_ARCHIVE_ENTRIES = 500
@@ -498,14 +509,30 @@ function upsertIndexedFile(
     content_hash: string
     ocr_pages_used: number
     status: 'indexed' | 'skipped' | 'encrypted_skipped' | 'ocr_capped' | 'error'
+    effective_index_level?: IndexLevel
+    parse_status?: FileParseStatus
+    index_level_override?: IndexLevel | null
     error_msg: string
     updated_at: number
   },
 ): number {
+  const effectiveLevel: IndexLevel = input.effective_index_level ?? 'meta_only'
+  const parseStatus: FileParseStatus =
+    input.parse_status ??
+    (input.status === 'ocr_capped'
+      ? 'ocr_capped'
+      : input.status === 'error'
+        ? 'failed'
+        : input.status === 'indexed'
+          ? effectiveLevel === 'full_rag'
+            ? 'indexed_l3'
+            : 'indexed_l2'
+          : 'meta_only')
+  const hasOverride = input.index_level_override !== undefined
   db.prepare(
     `INSERT INTO indexed_files
-       (space_id, rel_path, archive_parent, file_ext, mtime_ms, file_size, content_hash, ocr_pages_used, status, error_msg, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       (space_id, rel_path, archive_parent, file_ext, mtime_ms, file_size, content_hash, ocr_pages_used, status, error_msg, updated_at, effective_index_level, parse_status${hasOverride ? ', index_level_override' : ''})
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?${hasOverride ? ', ?' : ''})
      ON CONFLICT(space_id, rel_path) DO UPDATE SET
        archive_parent = excluded.archive_parent,
        file_ext = excluded.file_ext,
@@ -515,7 +542,9 @@ function upsertIndexedFile(
        ocr_pages_used = excluded.ocr_pages_used,
        status = excluded.status,
        error_msg = excluded.error_msg,
-       updated_at = excluded.updated_at`,
+       updated_at = excluded.updated_at,
+       effective_index_level = excluded.effective_index_level,
+       parse_status = excluded.parse_status${hasOverride ? ',\n       index_level_override = excluded.index_level_override' : ''}`,
   ).run(
     input.space_id,
     input.rel_path,
@@ -528,11 +557,37 @@ function upsertIndexedFile(
     input.status,
     input.error_msg,
     input.updated_at,
+    effectiveLevel,
+    parseStatus,
+    ...(hasOverride ? [input.index_level_override ?? null] : []),
   )
   const row = db
     .prepare(`SELECT id FROM indexed_files WHERE space_id = ? AND rel_path = ?`)
     .get(input.space_id, input.rel_path) as { id: number } | undefined
   return row ? Number(row.id) : 0
+}
+
+function deleteIndexedFileAndDocs(
+  db: Database.Database,
+  spaceId: number,
+  relPath: string,
+): void {
+  const existing = db
+    .prepare(`SELECT id FROM indexed_files WHERE space_id = ? AND rel_path = ?`)
+    .get(spaceId, relPath) as { id: number } | undefined
+  deleteKbDocsForFile(db, existing ? Number(existing.id) : null, spaceId, relPath)
+  if (existing) {
+    db.prepare(`DELETE FROM indexed_files WHERE id = ?`).run(Number(existing.id))
+  }
+}
+
+function metaOnlyReason(policy: ResolvedIndexPolicy, ext: string): string {
+  if (policy.matchedRuleSource === 'ragignore') return '命中 .ragignore，仅登记元数据（L1 极速文件索引）'
+  if (policy.matchedRuleSource === 'file_override') return '手动设为仅登记元数据（L1 极速文件索引）'
+  if (policy.matchedRuleSource === 'space_rule') return '命中目录规则，仅登记元数据（L1 极速文件索引）'
+  if (isImageCandidateExt(ext)) return '图片默认仅登记元数据（L1），需开启图片识字或单文件触发 OCR'
+  if (isUnsupportedMetaOnlyExt(ext)) return '暂不支持正文解析的格式，仅登记元数据（L1）'
+  return '仅登记元数据（L1 极速文件索引），不解析正文或生成向量'
 }
 
 function deleteKbDocsForFile(
@@ -610,6 +665,27 @@ function scanMaxPdfMb(): number {
   return Number.isFinite(v) && v > 0 ? Math.floor(v) : 20
 }
 
+function scanMaxDocMb(): number {
+  const v = Number(process.env.TV_MAX_DOC_SCAN_MB)
+  return Number.isFinite(v) && v > 0 ? Math.floor(v) : 20
+}
+
+function scanMaxImgMb(): number {
+  const v = Number(process.env.TV_MAX_IMG_SCAN_MB)
+  return Number.isFinite(v) && v > 0 ? Math.floor(v) : 6
+}
+
+function resolveSpaceDepartmentName(db: Database.Database, space: MountSpaceRow): string {
+  const deptId = Number((space as any).department_id)
+  if (!Number.isInteger(deptId) || deptId <= 0) return ''
+  try {
+    const row = db.prepare(`SELECT name FROM departments WHERE id = ?`).get(deptId) as { name?: string } | undefined
+    return String(row?.name ?? '').trim()
+  } catch {
+    return ''
+  }
+}
+
 async function scanSpaceWithWorker(
   db: Database.Database,
   space: MountSpaceRow,
@@ -621,8 +697,12 @@ async function scanSpaceWithWorker(
 ): Promise<void> {
   const spaceId = Number(space.id)
   const rules = loadIgnoreRules(rootReal)
+  const ragIgnoreRules = loadRagIgnoreRules(rootReal)
+  const compiledSpaceRules = compileSpaceRules(loadSpaceIndexRules(db, spaceId))
   const mode = space.ingest_mode
   const baseAllowCloudOcr = opts.parserOptions?.allowCloudOcr ?? Number(space.allow_cloud_ocr) === 1
+  const policySpace = toPolicySpaceInput(space, baseAllowCloudOcr)
+  const spaceDepartmentName = resolveSpaceDepartmentName(db, space)
   const limits = readScanLimits(db, opts)
   const parseSlots = createSemaphore(limits.ocrConcurrency)
   const archiveLimitBytes = maxScanArchiveBytes()
@@ -634,7 +714,8 @@ async function scanSpaceWithWorker(
     return poisonBatch.truncated ? getPoisonFileRecord(db, spaceId, relPath) : null
   }
   const existingStmt = db.prepare(
-    `SELECT id, mtime_ms, file_size FROM indexed_files WHERE space_id = ? AND rel_path = ?`,
+    `SELECT id, mtime_ms, file_size, index_level_override, effective_index_level, parse_status
+     FROM indexed_files WHERE space_id = ? AND rel_path = ?`,
   )
   const docByFileStmt = db.prepare(
     `SELECT id FROM kb_documents
@@ -711,21 +792,28 @@ async function scanSpaceWithWorker(
   try {
     const minAge = scanMinAgeMs()
     const maxPdfMb = scanMaxPdfMb()
+    const maxDocMb = scanMaxDocMb()
+    const maxImgMb = scanMaxImgMb()
+    const excludeGlobs = toWorkerExcludeGlobs(rules)
+    const workerArgs = [
+      'scan',
+      rootReal,
+      '--min-age-ms',
+      String(minAge),
+      '--threads',
+      '2',
+      '--max-pdf-mb',
+      String(maxPdfMb),
+      '--max-doc-mb',
+      String(maxDocMb),
+      '--max-img-mb',
+      String(maxImgMb),
+    ]
+    for (const g of excludeGlobs) {
+      workerArgs.push('--exclude-glob', g)
+    }
     const scanRes = await runWorkerJsonl<WorkerScanEvent>(
-      [
-        'scan',
-        rootReal,
-        '--min-age-ms',
-        String(minAge),
-        '--threads',
-        '2',
-        '--max-pdf-mb',
-        String(maxPdfMb),
-        '--max-doc-mb',
-        '32',
-        '--max-img-mb',
-        '16',
-      ],
+      workerArgs,
       { pool: 'scan', timeoutMs: 600_000 },
       (batch) => {
         const rows: ScanSeenRow[] = []
@@ -790,7 +878,7 @@ async function scanSpaceWithWorker(
         `SELECT COUNT(*) AS cnt FROM _scan_seen s
          LEFT JOIN indexed_files f ON f.space_id = ? AND f.rel_path = s.rel_path
          WHERE s.tier != 'deferred'
-           AND (f.id IS NULL OR f.file_size != s.file_size OR f.mtime_ms != s.mtime_ms)`,
+           AND (f.id IS NULL OR f.file_size != s.file_size OR f.mtime_ms != s.mtime_ms OR f.parse_status = 'pending')`,
       )
       .get(spaceId) as { cnt?: number } | undefined
     const totalChanged = Number(totalRow?.cnt ?? 0)
@@ -811,7 +899,7 @@ async function scanSpaceWithWorker(
     }
 
     for (;;) {
-      const batch = diff.listChangedBatch(spaceId, 200, afterRelPath)
+      const batch = diff.listChangedBatch(spaceId, 200, afterRelPath, { includePending: true })
       if (batch.length === 0) break
       afterRelPath = batch[batch.length - 1].rel_path
 
@@ -824,16 +912,24 @@ async function scanSpaceWithWorker(
         }
 
         const existing = existingStmt.get(spaceId, row.rel_path) as
-          | { id: number; mtime_ms: number; file_size: number }
+          | {
+              id: number
+              mtime_ms: number
+              file_size: number
+              index_level_override?: string | null
+              effective_index_level?: string
+              parse_status?: string
+            }
           | undefined
         const poisonRow = findPoisonRow(row.rel_path)
         const fileChanged =
           !existing ||
           Number(existing.mtime_ms) !== row.mtime_ms ||
           Number(existing.file_size) !== row.file_size
+        const needsPolicyReeval = existing?.parse_status === 'pending'
 
         if (poisonRow) {
-          if (!existing || !fileChanged) {
+          if (!existing || (!fileChanged && !needsPolicyReeval)) {
             if (shouldSkipPoisonFile(poisonRow, nowMs)) {
               result.skipped++
               continue
@@ -842,6 +938,23 @@ async function scanSpaceWithWorker(
             clearPoisonFileRecord(db, spaceId, row.rel_path, nowMs)
             poisonBatch.records.delete(row.rel_path)
           }
+        }
+
+        const policy = resolveIndexPolicy(
+          {
+            relPath: row.rel_path,
+            fileExt: row.ext,
+            fileSize: row.file_size,
+            indexLevelOverride: existing?.index_level_override ?? null,
+          },
+          policySpace,
+          compiledSpaceRules,
+          ragIgnoreRules,
+        )
+        if (policy.level === 'ignore') {
+          deleteIndexedFileAndDocs(db, spaceId, row.rel_path)
+          result.skipped++
+          continue
         }
 
         let physicalPath: string
@@ -857,10 +970,13 @@ async function scanSpaceWithWorker(
 
         // Tier 1：压缩包仅列中心目录元数据（绝不解压内容）
         if (row.tier === 'archive') {
-          if (skipArchives || row.file_size > archiveLimitBytes) {
-            const reason = skipArchives
-              ? '已配置跳过压缩包扫描，仅保留文件名登记'
-              : `压缩包超过 ${formatByteSize(archiveLimitBytes)} 扫描上限，仅登记目录信息`
+          if (policy.level === 'meta_only' || skipArchives || row.file_size > archiveLimitBytes) {
+            const reason =
+              policy.level === 'meta_only'
+                ? metaOnlyReason(policy, row.ext)
+                : skipArchives
+                  ? '已配置跳过压缩包扫描，仅保留文件名登记'
+                  : `压缩包超过 ${formatByteSize(archiveLimitBytes)} 扫描上限，仅登记目录信息`
             const skipId = upsertIndexedFile(db, {
               space_id: spaceId,
               rel_path: row.rel_path,
@@ -871,6 +987,8 @@ async function scanSpaceWithWorker(
               content_hash: '',
               ocr_pages_used: 0,
               status: 'skipped',
+              effective_index_level: 'meta_only',
+              parse_status: 'meta_only',
               error_msg: reason,
               updated_at: nowMs,
             })
@@ -891,6 +1009,8 @@ async function scanSpaceWithWorker(
                 content_hash: '',
                 ocr_pages_used: 0,
                 status: 'encrypted_skipped',
+                effective_index_level: 'meta_only',
+                parse_status: 'meta_only',
                 error_msg: '压缩包已加密，无法读取目录',
                 updated_at: nowMs,
               })
@@ -922,6 +1042,8 @@ async function scanSpaceWithWorker(
               content_hash: hash,
               ocr_pages_used: 0,
               status: 'indexed',
+              effective_index_level: 'text_only',
+              parse_status: 'indexed_l2',
               error_msg: '',
               updated_at: nowMs,
             })
@@ -939,7 +1061,7 @@ async function scanSpaceWithWorker(
 
         // Tier 1：CAD 图纸与超阈值/非文本二进制文件仅登记元数据
         if (row.tier === 'meta_only') {
-          if (isCadMetadataExt(row.ext)) {
+          if (isCadMetadataExt(row.ext) && policy.level !== 'meta_only') {
             const md = buildCadMetadataMarkdown({
               title: docTitle,
               relPath: row.rel_path,
@@ -958,6 +1080,8 @@ async function scanSpaceWithWorker(
               content_hash: hash,
               ocr_pages_used: 0,
               status: 'indexed',
+              effective_index_level: 'text_only',
+              parse_status: 'indexed_l2',
               error_msg: '',
               updated_at: nowMs,
             })
@@ -974,7 +1098,12 @@ async function scanSpaceWithWorker(
               content_hash: '',
               ocr_pages_used: 0,
               status: 'skipped',
-              error_msg: '仅登记元数据（格式或文件大小超出自动正文解析上限），可按需预览或下载',
+              effective_index_level: 'meta_only',
+              parse_status: 'meta_only',
+              error_msg:
+                isCadMetadataExt(row.ext) || isUnsupportedMetaOnlyExt(row.ext)
+                  ? metaOnlyReason(policy, row.ext)
+                  : '仅登记元数据（格式或文件大小超出自动正文解析上限），可按需预览或下载',
               updated_at: nowMs,
             })
             deleteKbDocsForFile(db, skipId > 0 ? skipId : null, spaceId, row.rel_path)
@@ -983,7 +1112,29 @@ async function scanSpaceWithWorker(
           continue
         }
 
-        // Tier 2：有界并发流式解析，绝不把所有 job 闭包累积在内存中
+        // L1 meta_only（含默认降级的图片渲染图/现场照与命中 .ragignore 的文档）：严禁写 kb_documents、解析、OCR、Embedding
+        if (policy.level === 'meta_only') {
+          const skipId = upsertIndexedFile(db, {
+            space_id: spaceId,
+            rel_path: row.rel_path,
+            archive_parent: '',
+            file_ext: row.ext,
+            mtime_ms: row.mtime_ms,
+            file_size: row.file_size,
+            content_hash: '',
+            ocr_pages_used: 0,
+            status: 'skipped',
+            effective_index_level: 'meta_only',
+            parse_status: 'meta_only',
+            error_msg: metaOnlyReason(policy, row.ext),
+            updated_at: nowMs,
+          })
+          deleteKbDocsForFile(db, skipId > 0 ? skipId : null, spaceId, row.rel_path)
+          result.skipped++
+          continue
+        }
+
+        // Tier 2 / Tier 3：有界并发流式解析，按策略开关 OCR / Embedding / 台账提取
         const parseOpts: ParseOptions = {
           ...(opts.parserOptions ?? {}),
           db,
@@ -991,7 +1142,14 @@ async function scanSpaceWithWorker(
           mtimeDate,
           title: docTitle,
           fileExt: row.ext,
-          allowCloudOcr: baseAllowCloudOcr,
+          departmentName: spaceDepartmentName,
+          spaceName: space.name,
+          contextNote: policy.contextNote,
+          allowCloudOcr: policy.allowOcr,
+          allowEmbed: policy.allowEmbed,
+          embed: policy.allowEmbed ? opts.parserOptions?.embed : undefined,
+          embedModel: policy.allowEmbed ? opts.parserOptions?.embedModel : '',
+          autoRaiseOcrLimit: opts.parserOptions?.autoRaiseOcrLimit ?? false,
           nowMs,
         }
         const task = parseSlots.run(async () => {
@@ -1000,9 +1158,19 @@ async function scanSpaceWithWorker(
             const status =
               parsed.status === 'error'
                 ? 'error'
-                : parsed.status === 'ocr_capped'
+                : parsed.status === 'ocr_capped' || parsed.status === 'ocr_deferred'
                   ? 'ocr_capped'
                   : 'indexed'
+            const parseStatus: FileParseStatus =
+              status === 'error'
+                ? 'failed'
+                : parsed.status === 'ocr_deferred'
+                  ? 'ocr_deferred'
+                  : parsed.status === 'ocr_capped'
+                    ? 'ocr_capped'
+                    : policy.level === 'full_rag'
+                      ? 'indexed_l3'
+                      : 'indexed_l2'
             const indexedFileId = upsertIndexedFile(db, {
               space_id: spaceId,
               rel_path: row.rel_path,
@@ -1013,6 +1181,8 @@ async function scanSpaceWithWorker(
               content_hash: parsed.contentHash,
               ocr_pages_used: parsed.ocrPagesUsed,
               status,
+              effective_index_level: policy.level,
+              parse_status: parseStatus,
               error_msg: parsed.errorMsg ?? parsed.notice ?? '',
               updated_at: nowMs,
             })
@@ -1038,6 +1208,15 @@ async function scanSpaceWithWorker(
               const existingDoc = docByFileStmt.get(indexedFileId, spaceId, row.rel_path) as
                 | { id: number }
                 | undefined
+              const hydratedChunks =
+                policy.level === 'full_rag' && parsed.chunks.some((c) => !c.embedding)
+                  ? hydrateChunkEmbeddingsFromDb(
+                      db,
+                      parsed.contentHash,
+                      parsed.chunks,
+                      existingDoc ? Number(existingDoc.id) : null,
+                    ).chunks
+                  : parsed.chunks
               const docInput = {
                 space_id: spaceId,
                 indexed_file_id: indexedFileId > 0 ? indexedFileId : null,
@@ -1051,7 +1230,8 @@ async function scanSpaceWithWorker(
                 content_hash: parsed.contentHash,
                 created_by: 'system',
                 enabled: 1,
-                chunks: mapChunksForDb(parsed.chunks),
+                toc_json: parsed.tocJson ?? '',
+                chunks: mapChunksForDb(hydratedChunks),
               }
               if (existingDoc) updateDocumentWithChunks(db, Number(existingDoc.id), docInput)
               else insertDocumentWithChunks(db, docInput)
@@ -1064,7 +1244,7 @@ async function scanSpaceWithWorker(
               limits.maxLedgerIngestPerScan > 0 &&
               ledgerIngestCount >= limits.maxLedgerIngestPerScan
             if (
-              (mode === 'ledger_inbox' || mode === 'both') &&
+              policy.allowLedgerExtract &&
               String(space.source_type ?? 'local') !== 'output_workspace' &&
               typeof opts.onLedgerCandidate === 'function' &&
               !ledgerQuotaReached
@@ -1192,6 +1372,8 @@ async function runScanSpace(
     }
 
     const rules = loadIgnoreRules(rootReal)
+    const ragIgnoreRules = loadRagIgnoreRules(rootReal)
+    const compiledSpaceRules = compileSpaceRules(loadSpaceIndexRules(db, spaceId))
     const items: ScanItem[] = []
     const counters: CollectCounters = { ignored: 0 }
     let scopedItems: ScanItem[]
@@ -1233,16 +1415,49 @@ async function runScanSpace(
 
     const existingRows = !onlyRelRaw
       ? (db
-          .prepare(`SELECT id, rel_path, mtime_ms, file_size FROM indexed_files WHERE space_id = ?`)
-          .all(spaceId) as Array<{ id: number; rel_path: string; mtime_ms: number; file_size: number }>)
+          .prepare(
+            `SELECT id, rel_path, mtime_ms, file_size, index_level_override, effective_index_level, parse_status
+             FROM indexed_files WHERE space_id = ?`,
+          )
+          .all(spaceId) as Array<{
+          id: number
+          rel_path: string
+          mtime_ms: number
+          file_size: number
+          index_level_override?: string | null
+          effective_index_level?: string
+          parse_status?: string
+        }>)
       : []
-    const existingByPath = new Map<string, { id: number; rel_path: string; mtime_ms: number; file_size: number }>()
+    const existingByPath = new Map<
+      string,
+      {
+        id: number
+        rel_path: string
+        mtime_ms: number
+        file_size: number
+        index_level_override?: string | null
+        effective_index_level?: string
+        parse_status?: string
+      }
+    >()
     for (const row of existingRows) existingByPath.set(row.rel_path, row)
     if (onlyRelRaw && scopedItems.length > 0) {
       const single = db
-        .prepare(`SELECT id, rel_path, mtime_ms, file_size FROM indexed_files WHERE space_id = ? AND rel_path = ?`)
+        .prepare(
+          `SELECT id, rel_path, mtime_ms, file_size, index_level_override, effective_index_level, parse_status
+           FROM indexed_files WHERE space_id = ? AND rel_path = ?`,
+        )
         .get(spaceId, scopedItems[0].relPath) as
-        | { id: number; rel_path: string; mtime_ms: number; file_size: number }
+        | {
+            id: number
+            rel_path: string
+            mtime_ms: number
+            file_size: number
+            index_level_override?: string | null
+            effective_index_level?: string
+            parse_status?: string
+          }
         | undefined
       if (single) existingByPath.set(single.rel_path, single)
     }
@@ -1257,6 +1472,8 @@ async function runScanSpace(
 
     const mode = space.ingest_mode
     const baseAllowCloudOcr = opts.parserOptions?.allowCloudOcr ?? Number(space.allow_cloud_ocr) === 1
+    const policySpace = toPolicySpaceInput(space, baseAllowCloudOcr)
+    const spaceDepartmentName = resolveSpaceDepartmentName(db, space)
     const limits = readScanLimits(db, opts)
     const parseSlots = createSemaphore(limits.ocrConcurrency)
     // 压缩包内条目强制单并发解压，避免多份大 Buffer 同时驻留导致 RSS 飙升
@@ -1315,21 +1532,39 @@ async function runScanSpace(
         !existing ||
         Number(existing.mtime_ms) !== item.mtimeMs ||
         Number(existing.file_size) !== item.size
+      const needsPolicyReeval = existing?.parse_status === 'pending'
 
       if (!onlyRelRaw && poisonRow) {
-        if (!existing || !fileChanged) {
+        if (!existing || (!fileChanged && !needsPolicyReeval)) {
           if (shouldSkipPoisonFile(poisonRow, nowMs)) {
             result.skipped++
             continue
           }
           // 退避期已过，放行重试
         } else {
-          // 文件已在磁盘更新（mtime/size 变更），重置毒丸熔断并允许重新解析
+          // 文件已在磁盘更新（mtime/size 变更）或策略待重评，重置毒丸熔断并允许重新解析
           clearPoisonFileRecord(db, spaceId, item.relPath, nowMs)
           poisonBatch?.records.delete(item.relPath)
         }
-      } else if (!onlyRelRaw && existing && !item.forcedStatus && !fileChanged) {
+      } else if (!onlyRelRaw && existing && !item.forcedStatus && !fileChanged && !needsPolicyReeval) {
         // 未变更：0 读取跳过
+        result.skipped++
+        continue
+      }
+
+      const policy = resolveIndexPolicy(
+        {
+          relPath: item.relPath,
+          fileExt: item.fileExt,
+          fileSize: item.size,
+          indexLevelOverride: existing?.index_level_override ?? null,
+        },
+        policySpace,
+        compiledSpaceRules,
+        ragIgnoreRules,
+      )
+      if (policy.level === 'ignore') {
+        deleteIndexedFileAndDocs(db, spaceId, item.relPath)
         result.skipped++
         continue
       }
@@ -1379,8 +1614,28 @@ async function runScanSpace(
         const mtimeDate = formatLocalDate(item.mtimeMs)
         const docTitle = titleOf(item.relPath)
 
-        // 压缩包目录索引（仅用目录信息入库，绝不解压文件内容，也不调用高耗向量接口）
+        // 压缩包目录索引（L1 meta_only 空间仅登记元数据；L2/L3 空间写入目录清单进 FTS，不调向量接口）
         if (item.archiveListingMd) {
+          if (policy.level === 'meta_only') {
+            const skipId = upsertIndexedFile(db, {
+              space_id: spaceId,
+              rel_path: item.relPath,
+              archive_parent: '',
+              file_ext: item.fileExt,
+              mtime_ms: item.mtimeMs,
+              file_size: item.size,
+              content_hash: '',
+              ocr_pages_used: 0,
+              status: 'skipped',
+              effective_index_level: 'meta_only',
+              parse_status: 'meta_only',
+              error_msg: metaOnlyReason(policy, item.fileExt),
+              updated_at: nowMs,
+            })
+            deleteKbDocsForFile(db, skipId > 0 ? skipId : null, spaceId, item.relPath)
+            result.skipped++
+            continue
+          }
           const markdown = item.archiveListingMd
           const contentHash = createHash('sha256').update(markdown, 'utf8').digest('hex')
           const indexedFileId = upsertIndexedFile(db, {
@@ -1393,6 +1648,8 @@ async function runScanSpace(
             content_hash: contentHash,
             ocr_pages_used: 0,
             status: 'indexed',
+            effective_index_level: 'text_only',
+            parse_status: 'indexed_l2',
             error_msg: '',
             updated_at: nowMs,
           })
@@ -1435,8 +1692,28 @@ async function runScanSpace(
           continue
         }
 
-        // CAD 图纸（.dwg/.dxf）：仅登记元数据目录条目，绝不读取二进制内容 / OCR
+        // CAD 图纸（.dwg/.dxf）：L1 空间仅写 indexed_files；L2/L3 空间写入元数据目录条目（绝不读二进制或 OCR）
         if (isCadMetadataExt(item.fileExt)) {
+          if (policy.level === 'meta_only') {
+            const skipId = upsertIndexedFile(db, {
+              space_id: spaceId,
+              rel_path: item.relPath,
+              archive_parent: item.archiveParent,
+              file_ext: item.fileExt,
+              mtime_ms: item.mtimeMs,
+              file_size: item.size,
+              content_hash: '',
+              ocr_pages_used: 0,
+              status: 'skipped',
+              effective_index_level: 'meta_only',
+              parse_status: 'meta_only',
+              error_msg: metaOnlyReason(policy, item.fileExt),
+              updated_at: nowMs,
+            })
+            deleteKbDocsForFile(db, skipId > 0 ? skipId : null, spaceId, item.relPath)
+            result.skipped++
+            continue
+          }
           const markdown = buildCadMetadataMarkdown({
             title: docTitle,
             relPath: item.relPath,
@@ -1455,6 +1732,8 @@ async function runScanSpace(
             content_hash: contentHash,
             ocr_pages_used: 0,
             status: 'indexed',
+            effective_index_level: 'text_only',
+            parse_status: 'indexed_l2',
             error_msg: '',
             updated_at: nowMs,
           })
@@ -1497,6 +1776,28 @@ async function runScanSpace(
           continue
         }
 
+        // L1 meta_only（含不支持的格式、默认降级的图片与命中 .ragignore 的文档）：严禁写 kb_documents/解析/OCR/Embed
+        if (policy.level === 'meta_only' || isUnsupportedMetaOnlyExt(item.fileExt)) {
+          const skipId = upsertIndexedFile(db, {
+            space_id: spaceId,
+            rel_path: item.relPath,
+            archive_parent: item.archiveParent,
+            file_ext: item.fileExt,
+            mtime_ms: item.mtimeMs,
+            file_size: item.size,
+            content_hash: '',
+            ocr_pages_used: 0,
+            status: 'skipped',
+            effective_index_level: 'meta_only',
+            parse_status: 'meta_only',
+            error_msg: metaOnlyReason(policy, item.fileExt),
+            updated_at: nowMs,
+          })
+          deleteKbDocsForFile(db, skipId > 0 ? skipId : null, spaceId, item.relPath)
+          result.skipped++
+          continue
+        }
+
         const parseOpts: ParseOptions = {
           ...(opts.parserOptions ?? {}),
           db,
@@ -1504,7 +1805,14 @@ async function runScanSpace(
           mtimeDate: formatLocalDate(item.mtimeMs),
           title: titleOf(item.relPath),
           fileExt: item.fileExt,
-          allowCloudOcr: baseAllowCloudOcr,
+          departmentName: spaceDepartmentName,
+          spaceName: space.name,
+          contextNote: policy.contextNote,
+          allowCloudOcr: policy.allowOcr,
+          allowEmbed: policy.allowEmbed,
+          embed: policy.allowEmbed ? opts.parserOptions?.embed : undefined,
+          embedModel: policy.allowEmbed ? opts.parserOptions?.embedModel : '',
+          autoRaiseOcrLimit: opts.parserOptions?.autoRaiseOcrLimit ?? false,
           nowMs,
         }
 
@@ -1552,9 +1860,20 @@ async function runScanSpace(
             const status =
               parseResult.status === 'error'
                 ? 'error'
-                : parseResult.status === 'ocr_capped'
+                : parseResult.status === 'ocr_capped' || parseResult.status === 'ocr_deferred'
                   ? 'ocr_capped'
                   : 'indexed'
+
+            const parseStatus: FileParseStatus =
+              status === 'error'
+                ? 'failed'
+                : parseResult.status === 'ocr_deferred'
+                  ? 'ocr_deferred'
+                  : parseResult.status === 'ocr_capped'
+                    ? 'ocr_capped'
+                    : policy.level === 'full_rag'
+                      ? 'indexed_l3'
+                      : 'indexed_l2'
 
             const indexedFileId = upsertIndexedFile(db, {
               space_id: spaceId,
@@ -1566,6 +1885,8 @@ async function runScanSpace(
               content_hash: parseResult.contentHash,
               ocr_pages_used: parseResult.ocrPagesUsed,
               status,
+              effective_index_level: policy.level,
+              parse_status: parseStatus,
               error_msg: parseResult.errorMsg ?? parseResult.notice ?? '',
               updated_at: nowMs,
             })
@@ -1589,17 +1910,30 @@ async function runScanSpace(
             }
             if (status === 'ocr_capped') result.capped++
 
-            const chunksForDb = mapChunksForDb(parseResult.chunks)
+            const existingDocForReuse =
+              mode === 'kb_only' || mode === 'both'
+                ? (db
+                    .prepare(
+                      `SELECT id FROM kb_documents
+                       WHERE indexed_file_id = ? OR (space_id = ? AND source_path = ?)
+                       ORDER BY id ASC LIMIT 1`,
+                    )
+                    .get(indexedFileId, spaceId, item.relPath) as { id: number } | undefined)
+                : undefined
+            const chunksForReuse =
+              policy.level === 'full_rag' && parseResult.chunks.some((c) => !c.embedding)
+                ? hydrateChunkEmbeddingsFromDb(
+                    db,
+                    parseResult.contentHash,
+                    parseResult.chunks,
+                    existingDocForReuse ? Number(existingDocForReuse.id) : null,
+                  ).chunks
+                : parseResult.chunks
+            const chunksForDb = mapChunksForDb(chunksForReuse)
 
             // 知识库写入：kb_only / both
             if (mode === 'kb_only' || mode === 'both') {
-              const existingDoc = db
-                .prepare(
-                  `SELECT id FROM kb_documents
-                   WHERE indexed_file_id = ? OR (space_id = ? AND source_path = ?)
-                   ORDER BY id ASC LIMIT 1`,
-                )
-                .get(indexedFileId, spaceId, item.relPath) as { id: number } | undefined
+              const existingDoc = existingDocForReuse
               const docInput = {
                 space_id: spaceId,
                 indexed_file_id: indexedFileId > 0 ? indexedFileId : null,
@@ -1613,6 +1947,7 @@ async function runScanSpace(
                 content_hash: parseResult.contentHash,
                 created_by: 'system',
                 enabled: 1,
+                toc_json: parseResult.tocJson ?? '',
                 chunks: chunksForDb,
               }
               if (existingDoc) {
@@ -1632,7 +1967,7 @@ async function runScanSpace(
               limits.maxLedgerIngestPerScan > 0 &&
               ledgerIngestCount >= limits.maxLedgerIngestPerScan
             if (
-              (mode === 'ledger_inbox' || mode === 'both') &&
+              policy.allowLedgerExtract &&
               String(space.source_type ?? 'local') !== 'output_workspace' &&
               typeof opts.onLedgerCandidate === 'function' &&
               !ledgerQuotaReached

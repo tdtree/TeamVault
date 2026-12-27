@@ -9,6 +9,7 @@ import { loadOrCreateSecretKey } from './auth/crypto.js'
 import { hashPassword } from './auth/password.js'
 import { ensureDefaultDepartmentMemories } from './departments/service.js'
 import { startIngestJobLoop } from './ingest-fs/job-queue.js'
+import { createOcrProvider, hasConfiguredRapidOcr } from './ingest-fs/ocr-provider.js'
 import type { ParseOptions } from './ingest-fs/parser.js'
 import { startScanLoop } from './ingest-fs/scanner.js'
 import { ensureInitialAdmin, openDatabase } from './ledger/db.js'
@@ -48,35 +49,51 @@ function hasConfiguredVision(cfg: any): boolean {
 }
 
 function hasConfiguredEmbed(cfg: any): boolean {
+  if (String(process.env.EMBED_BASE_URL ?? '').trim()) return true
   const v2 = cfg?.modelConfigV2
   if (v2) return Array.isArray(v2.embed) && v2.embed.some(isEnabledV2Provider)
   return Boolean(String(cfg?.embedBaseUrl ?? '').trim() && String(cfg?.embedApiKey ?? '').trim())
 }
 
-// 后台扫描/入库队列共享的动态解析钩子：每次取用时按数据库最新模型配置构造客户端
+// 后台扫描/入库队列共享的动态解析钩子：每次取用时按数据库最新模型配置与环境变量构造客户端
 function createBackgroundParserOptions(
   db: Database.Database,
   secretKey: Buffer,
 ): Partial<ParseOptions> {
+  const buildVisionFn = () => {
+    try {
+      const cfg = loadLlmConfig(db, secretKey) as any
+      if (!hasConfiguredVision(cfg)) return undefined
+      const client = createLlmClient(cfg, { db, secretKey })
+      return (input: { imageBase64: string; mimeType: string; prompt: string }) =>
+        client.vision(input.prompt, input.imageBase64, input.mimeType)
+    } catch {
+      return undefined
+    }
+  }
   return {
-    // 后台扫描与队列默认开启自动临时放宽页数并提示，减少人工点选「继续识字」
-    autoRaiseOcrLimit: true,
+    // 后台扫描与队列默认关闭自动临时放宽页数，超限标记 ocr_capped 待人工确认
+    autoRaiseOcrLimit: false,
     get vision() {
-      try {
-        const cfg = loadLlmConfig(db, secretKey) as any
-        if (!hasConfiguredVision(cfg)) return undefined
-        const client = createLlmClient(cfg, { db, secretKey })
-        return (input: { imageBase64: string; mimeType: string; prompt: string }) =>
-          client.vision(input.prompt, input.imageBase64, input.mimeType)
-      } catch {
-        return undefined
-      }
+      return buildVisionFn()
+    },
+    get ocrProvider() {
+      if (!hasConfiguredRapidOcr()) return undefined
+      return createOcrProvider({ visionFallback: buildVisionFn() })
     },
     get embed() {
       try {
         const cfg = loadLlmConfig(db, secretKey) as any
         if (!hasConfiguredEmbed(cfg)) return undefined
-        const client = createLlmClient(cfg, { db, secretKey })
+        const envEmbedUrl = String(process.env.EMBED_BASE_URL ?? '').trim()
+        const effectiveCfg = envEmbedUrl
+          ? {
+              ...cfg,
+              embedBaseUrl: envEmbedUrl,
+              modelConfigV2: undefined,
+            }
+          : cfg
+        const client = createLlmClient(effectiveCfg, { db, secretKey })
         return (texts: string[]) => client.embed(texts, { inputType: 'passage' })
       } catch {
         return undefined

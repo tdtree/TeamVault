@@ -23,10 +23,10 @@ pub struct ScanArgs {
     #[arg(long, default_value_t = 20)]
     pub max_pdf_mb: u64,
     /// Max doc/sheet/text size (MB) eligible for extraction
-    #[arg(long, default_value_t = 32)]
+    #[arg(long, default_value_t = 20)]
     pub max_doc_mb: u64,
     /// Max image size (MB) eligible for extraction
-    #[arg(long, default_value_t = 16)]
+    #[arg(long, default_value_t = 6)]
     pub max_img_mb: u64,
     /// Repeatable exclude glob pattern (e.g. --exclude-glob "*.log")
     #[arg(long = "exclude-glob")]

@@ -198,14 +198,14 @@ async function login(base: string, username: string, password: string): Promise<
 
 function insertSpace(
   db: Db,
-  input: { code: string; name: string; hostPath: string; mode?: string; allowOcr?: number },
+  input: { code: string; name: string; hostPath: string; mode?: string; allowOcr?: number; indexMode?: string },
 ): number {
   const info = db
     .prepare(
-      `INSERT INTO mount_spaces (code, name, host_mount_path, lan_path_prefix, ingest_mode, inbox_hints, allow_cloud_ocr, enabled, last_scan_at, created_at)
-       VALUES (?, ?, ?, '', ?, 'contract,invoice,payment,quote,expiration', ?, 1, 0, ?)`,
+      `INSERT INTO mount_spaces (code, name, host_mount_path, lan_path_prefix, ingest_mode, inbox_hints, allow_cloud_ocr, enabled, last_scan_at, created_at, index_mode, auto_promote_by_tag, allow_image_ocr)
+       VALUES (?, ?, ?, '', ?, 'contract,invoice,payment,quote,expiration', ?, 1, 0, ?, ?, 1, 1)`,
     )
-    .run(input.code, input.name, input.hostPath, input.mode ?? 'kb_only', input.allowOcr ?? 1, Date.now())
+    .run(input.code, input.name, input.hostPath, input.mode ?? 'kb_only', input.allowOcr ?? 1, Date.now(), input.indexMode ?? 'full_rag')
   return Number(info.lastInsertRowid)
 }
 
@@ -409,7 +409,7 @@ describe('V6 · 识别上限可配置化', () => {
   it('scanner 应用单次入账上限（0=不限制）且知识库索引照常完成', async () => {
     const db = trackDb(openDatabase(':memory:'))
     const mount = makeTempDir('tv-v6-ingest')
-    for (const name of ['a.md', 'b.md', 'c.md', 'd.md']) {
+    for (const name of ['合同_a.md', '合同_b.md', '合同_c.md', '合同_d.md']) {
       writeFileAt(mount, name, `# ${name}\n合同金额 1000 元，发票号 FP-${name}`)
     }
     const spaceId = insertSpace(db, {
@@ -442,7 +442,7 @@ describe('V6 · 识别上限可配置化', () => {
 
     // 0 = 不限制：全部候选项都进入台账识别
     const mount2 = makeTempDir('tv-v6-unlimited')
-    for (const name of ['e.md', 'f.md', 'g.md']) {
+    for (const name of ['合同_e.md', '合同_f.md', '合同_g.md']) {
       writeFileAt(mount2, name, `# ${name}\n合同金额 2000 元，发票号 FP-${name}`)
     }
     const space2 = insertSpace(db, {
@@ -515,7 +515,7 @@ describe('V6 · 识别上限可配置化', () => {
 
     // ScanOptions 覆盖：并发度与入账上限
     const mount3 = makeTempDir('tv-v6-override')
-    for (const name of ['x.md', 'y.md', 'z.md']) {
+    for (const name of ['合同_x.md', '合同_y.md', '合同_z.md']) {
       writeFileAt(mount3, name, `# ${name}\n合同条款说明`)
     }
     const ovSpace = insertSpace(db, {

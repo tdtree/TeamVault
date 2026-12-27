@@ -37,31 +37,36 @@ function rowsModel(){
     var fn = String(f.name || f.relPath || '');
     if (kw && fn.toLowerCase().indexOf(kw) < 0) continue;
     var rel = String(f.relPath || f.path || '');
-    out.push({ kind: 'file', name: fn, path: rel, ref: String(f.source_ref || ('nas:' + F.sid + ':' + rel)),
-      size: Number(f.size || f.file_size || 0), ext: String(f.file_ext || f.ext || X.extOf(fn)).toLowerCase() });
+    out.push({ kind: 'file', id: Number(f.file_id || f.id || 0), name: fn, path: rel, ref: String(f.source_ref || ('nas:' + F.sid + ':' + rel)),
+      size: Number(f.size || f.file_size || 0), ext: String(f.file_ext || f.ext || X.extOf(fn)).toLowerCase(),
+      level: String(f.effective_index_level || 'meta_only'), parseStatus: String(f.parse_status || ''), override: f.index_level_override || null });
   }
   return out;
 }
 function attrs(it){
-  return ' data-fx-row="1" data-fx-kind="' + it.kind + '" data-fx-name="' + X.escAttr(it.name)
-    + '" data-fx-path="' + X.escAttr(it.path) + '" data-fx-ref="' + X.escAttr(it.ref) + '" tabindex="0"';
+  return ' data-fx-row="1" data-fx-kind="' + it.kind + '" data-fx-id="' + String(it.id || 0) + '" data-fx-name="' + X.escAttr(it.name)
+    + '" data-fx-path="' + X.escAttr(it.path) + '" data-fx-ref="' + X.escAttr(it.ref)
+    + '" data-fx-level="' + X.escAttr(it.level || '') + '" data-fx-pstat="' + X.escAttr(it.parseStatus || '')
+    + '" data-fx-ovr="' + X.escAttr(it.override || '') + '" tabindex="0"';
 }
 function rowActions(it){
   if (it.kind === 'dir') {
     return '<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-fx-act="open">打开</button>';
   }
   return (F && typeof F.onPick === 'function' ? '<button type="button" class="tv-btn tv-btn-primary tv-btn-sm" data-fx-act="pick">选取</button> ' : '')
+    + '<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-fx-act="level">级别</button> '
     + '<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-fx-act="preview">预览</button>';
 }
 function listHtml(list){
   var html = '<div style="padding:6px">';
   for (var i = 0; i < list.length; i++) {
     var it = list[i];
+    var lvl = (it.kind === 'file' && TV.indexLevelBadge) ? TV.indexLevelBadge(it.level, it.parseStatus, it.override) : '';
     html += '<div class="tv-explorer-row"' + attrs(it) + '>'
       + '<span style="display:inline-flex;align-items:center;color:var(--muted)">' + icon(it.kind === 'dir' ? 'folder' : 'file', 16) + '</span>'
       + '<b style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + esc(it.name) + '</b>'
       + (it.kind === 'file'
-        ? '<span class="tv-badge">' + esc(it.ext.toUpperCase() || '文件') + '</span><span class="tv-muted tv-search-meta">' + esc(X.bytesText(it.size)) + '</span>'
+        ? lvl + '<span class="tv-badge">' + esc(it.ext.toUpperCase() || '文件') + '</span><span class="tv-muted tv-search-meta">' + esc(X.bytesText(it.size)) + '</span>'
         : '<span class="tv-muted">文件夹</span>')
       + rowActions(it) + '</div>';
   }
@@ -191,6 +196,18 @@ function onContentClick(ev){
     if (act === 'dir') { load(btn.getAttribute('data-fx-path') || ''); return; }
     if (act === 'view') { F.view = btn.getAttribute('data-fx-view') === 'grid' ? 'grid' : 'list'; render(); return; }
     if (act === 'close') { TV.closeModal(); return; }
+    if (act === 'level') {
+      var lrow = btn.closest('[data-fx-row]');
+      if (lrow && TV.openFileLevelModal) {
+        TV.openFileLevelModal({
+          spaceId: F.sid, fileId: Number(lrow.getAttribute('data-fx-id') || 0),
+          name: lrow.getAttribute('data-fx-name') || '', level: lrow.getAttribute('data-fx-level') || '',
+          parseStatus: lrow.getAttribute('data-fx-pstat') || '', override: lrow.getAttribute('data-fx-ovr') || '',
+          onDone: function(){ load(F.path); }
+        });
+      }
+      return;
+    }
     if (act === 'pick') {
       var prow = btn.closest('[data-fx-row]');
       if (prow && F.onPick) {

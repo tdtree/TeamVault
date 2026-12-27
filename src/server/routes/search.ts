@@ -341,7 +341,7 @@ function addWorkspaceFiles(
 
 // ==================== 需求 7：Everything 风格极速全局搜索（SQL 下推 WHERE + LIMIT，无全表拉取） ====================
 
-interface FastSearchItem {
+export interface FastSearchItem {
   kind: 'indexed_file' | 'kb_doc' | 'workspace_file' | 'company_cert' | 'registered_staff' | 'contract'
   id: number
   title: string
@@ -358,6 +358,26 @@ interface FastSearchItem {
   route: string
   isLatest: boolean
   versionLabel: string
+  effectiveIndexLevel?: string
+  indexLevelOverride?: string | null
+  parseStatus?: string
+}
+
+export interface RunFastSearchOptions {
+  query?: string
+  ext?: string
+  dept?: string
+  spaceId?: number
+  sortBy?: 'mtime' | 'relevance'
+  limit?: number
+  includeHistorical?: boolean
+}
+
+export interface RunFastSearchResult {
+  items: FastSearchItem[]
+  total: number
+  query: string
+  elapsedMs: number
 }
 
 interface ScoredFastItem {
@@ -484,10 +504,14 @@ function collectFastItems(
   includeHistorical: boolean,
   parsed: ParsedFastQuery,
   limit: number,
+  spaceIdFilter?: number | null,
 ): ScoredFastItem[] {
   const perTableLimit = Math.min(200, Math.max(limit * 2, 100))
   const results: ScoredFastItem[] = []
-  const allowedSpaceIds = getSpaceScope(db, user)
+  let allowedSpaceIds = getSpaceScope(db, user)
+  if (spaceIdFilter !== undefined && spaceIdFilter !== null && Number.isInteger(spaceIdFilter) && spaceIdFilter > 0) {
+    allowedSpaceIds = allowedSpaceIds.includes(spaceIdFilter) ? [spaceIdFilter] : []
+  }
   const docAllowedDeptIds =
     Number(user?.is_admin) === 1 && !isDefaultMemberUser(user)
       ? null
@@ -616,7 +640,8 @@ function collectFastItems(
       }
       const rows = db
         .prepare(
-          `SELECT id, space_id, rel_path, file_ext, mtime_ms, file_size, updated_at
+          `SELECT id, space_id, rel_path, file_ext, mtime_ms, file_size, updated_at,
+                  effective_index_level, index_level_override, parse_status
              FROM indexed_files
             WHERE ${conds.join(' AND ')}
             ORDER BY updated_at DESC, id DESC
@@ -646,6 +671,9 @@ function collectFastItems(
           route: '#/kb',
           isLatest: true,
           versionLabel: '',
+          effectiveIndexLevel: str(row.effective_index_level) || 'meta_only',
+          indexLevelOverride: row.index_level_override ? str(row.index_level_override) : null,
+          parseStatus: str(row.parse_status) || 'meta_only',
         })
       }
     } catch {
@@ -733,12 +761,15 @@ function collectFastItems(
     }
   }
 
-  // 3) workspace_files
+  // 3) workspace_files（若显式限定了 NAS 空间 id，则跳过非 NAS 表）
+  const hasSpaceFilter = spaceIdFilter !== undefined && spaceIdFilter !== null && Number.isInteger(spaceIdFilter) && spaceIdFilter > 0
   const allowedDeptIds: number[] = []
-  for (const dept of deptRows) {
-    const id = Number(dept.id)
-    if (Number(dept.enabled ?? 1) !== 1) continue
-    if (getDepartmentRole(db, user, id) !== 'none') allowedDeptIds.push(id)
+  if (!hasSpaceFilter) {
+    for (const dept of deptRows) {
+      const id = Number(dept.id)
+      if (Number(dept.enabled ?? 1) !== 1) continue
+      if (getDepartmentRole(db, user, id) !== 'none') allowedDeptIds.push(id)
+    }
   }
   if (allowedDeptIds.length > 0) {
     try {
@@ -817,8 +848,8 @@ function collectFastItems(
     }
   }
 
-  // 4) company_certs（仅无 ext/dept 筛选且具插件权限时查询）
-  if (parsed.extFilters.length === 0 && parsed.deptFilters.length === 0 && hasDepartmentPlugin(db, user, 'company_certs')) {
+  // 4) company_certs（仅无 ext/dept/spaceId 筛选且具插件权限时查询）
+  if (!hasSpaceFilter && parsed.extFilters.length === 0 && parsed.deptFilters.length === 0 && hasDepartmentPlugin(db, user, 'company_certs')) {
     try {
       const conds: string[] = [includeHistorical ? '1 = 1' : 'COALESCE(is_latest, 1) = 1']
       const params: unknown[] = []
@@ -862,7 +893,7 @@ function collectFastItems(
   }
 
   // 5) registered_staff
-  if (parsed.extFilters.length === 0 && parsed.deptFilters.length === 0 && hasDepartmentPlugin(db, user, 'registered_staff')) {
+  if (!hasSpaceFilter && parsed.extFilters.length === 0 && parsed.deptFilters.length === 0 && hasDepartmentPlugin(db, user, 'registered_staff')) {
     try {
       const conds: string[] = [includeHistorical ? '1 = 1' : 'COALESCE(is_latest, 1) = 1']
       const params: unknown[] = []
@@ -906,7 +937,7 @@ function collectFastItems(
   }
 
   // 6) contracts
-  if (parsed.extFilters.length === 0 && parsed.deptFilters.length === 0 && hasFeature(user, 'can_view_finance')) {
+  if (!hasSpaceFilter && parsed.extFilters.length === 0 && parsed.deptFilters.length === 0 && hasFeature(user, 'can_view_finance')) {
     try {
       const conds: string[] = ['1 = 1']
       const params: unknown[] = []
@@ -954,6 +985,65 @@ function collectFastItems(
   return results
 }
 
+export function runFastSearch(
+  db: Database.Database,
+  user: any,
+  opts: RunFastSearchOptions = {},
+): RunFastSearchResult {
+  const startedAt = performance.now()
+  const rawQuery = str(opts.query ?? '').trim()
+  const rawLimit = Number(opts.limit ?? 50)
+  const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(200, Math.max(1, Math.floor(rawLimit))) : 50
+  const parsed = parseFastQuery(rawQuery)
+  if (opts.ext) {
+    for (const part of str(opts.ext).split(/[,|;]+/)) {
+      const clean = part.trim().toLowerCase().replace(/^\*\./, '').replace(/^\.+/, '')
+      if (clean && !parsed.extFilters.includes(clean)) parsed.extFilters.push(clean)
+    }
+  }
+  if (opts.dept) {
+    const clean = str(opts.dept).trim().toLowerCase()
+    if (clean && !parsed.deptFilters.includes(clean)) parsed.deptFilters.push(clean)
+  }
+  const hasAnyFilter =
+    parsed.terms.length > 0 ||
+    parsed.extFilters.length > 0 ||
+    parsed.deptFilters.length > 0 ||
+    (opts.spaceId !== undefined && opts.spaceId !== null && Number(opts.spaceId) > 0)
+  if (!hasAnyFilter) {
+    const elapsedMs = Math.round((performance.now() - startedAt) * 100) / 100
+    return { items: [], total: 0, query: rawQuery, elapsedMs }
+  }
+  const spaceIdFilter =
+    opts.spaceId !== undefined && opts.spaceId !== null && Number.isInteger(Number(opts.spaceId)) && Number(opts.spaceId) > 0
+      ? Number(opts.spaceId)
+      : null
+  const matched = collectFastItems(
+    db,
+    user,
+    opts.includeHistorical === true,
+    parsed,
+    limit,
+    spaceIdFilter,
+  )
+  const sortBy = opts.sortBy === 'mtime' ? 'mtime' : 'relevance'
+  matched.sort((a, b) => {
+    if (sortBy === 'mtime') {
+      if (b.item.mtimeMs !== a.item.mtimeMs) return b.item.mtimeMs - a.item.mtimeMs
+      if (b.score !== a.score) return b.score - a.score
+    } else {
+      if (b.score !== a.score) return b.score - a.score
+      if (b.item.mtimeMs !== a.item.mtimeMs) return b.item.mtimeMs - a.item.mtimeMs
+    }
+    if (a.item.kind !== b.item.kind) return a.item.kind.localeCompare(b.item.kind)
+    return a.item.id - b.item.id
+  })
+  const total = matched.length
+  const items = matched.slice(0, limit).map((m) => m.item)
+  const elapsedMs = Math.round((performance.now() - startedAt) * 100) / 100
+  return { items, total, query: rawQuery, elapsedMs }
+}
+
 export function registerSearchRoutes(router: Router, _appCtx: AppContext): void {
   router.add('GET', '/api/search', async (ctx) => {
     const user = ctx.requireUser()
@@ -996,28 +1086,25 @@ export function registerSearchRoutes(router: Router, _appCtx: AppContext): void 
   })
 
   router.add('GET', '/api/search/fast', async (ctx) => {
-    const startedAt = performance.now()
     const user = ctx.requireUser()
     const query = str(ctx.query.get('q') ?? '').trim()
+    const ext = str(ctx.query.get('ext') ?? '').trim() || undefined
+    const dept = str(ctx.query.get('dept') ?? '').trim() || undefined
+    const rawSpaceId = Number(ctx.query.get('spaceId') ?? ctx.query.get('space_id') ?? '')
+    const spaceId = Number.isInteger(rawSpaceId) && rawSpaceId > 0 ? rawSpaceId : undefined
+    const sortBy = ctx.query.get('sortBy') === 'mtime' ? 'mtime' : 'relevance'
     const rawLimit = Number(ctx.query.get('limit') ?? '50')
     const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(200, Math.max(1, Math.floor(rawLimit))) : 50
-    if (!query) {
-      const elapsedMs = Math.round((performance.now() - startedAt) * 100) / 100
-      ctx.ok({ items: [], total: 0, query, mode: 'fast', elapsedMs })
-      return
-    }
     const includeHistorical = parseIncludeHistorical(ctx)
-    const parsed = parseFastQuery(query)
-    const matched = collectFastItems(ctx.db, user, includeHistorical, parsed, limit)
-    matched.sort((a, b) => {
-      if (b.score !== a.score) return b.score - a.score
-      if (b.item.mtimeMs !== a.item.mtimeMs) return b.item.mtimeMs - a.item.mtimeMs
-      if (a.item.kind !== b.item.kind) return a.item.kind.localeCompare(b.item.kind)
-      return a.item.id - b.item.id
+    const res = runFastSearch(ctx.db, user, {
+      query,
+      ext,
+      dept,
+      spaceId,
+      sortBy,
+      limit,
+      includeHistorical,
     })
-    const total = matched.length
-    const items = matched.slice(0, limit).map((m) => m.item)
-    const elapsedMs = Math.round((performance.now() - startedAt) * 100) / 100
-    ctx.ok({ items, total, query, mode: 'fast', elapsedMs })
+    ctx.ok({ ...res, mode: 'fast' })
   })
 }

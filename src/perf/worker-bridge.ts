@@ -656,15 +656,21 @@ export function createScanSeenSession(db: ScanDiffDb) {
       insertMany(rows)
     },
 
-    listChangedBatch(spaceId: number, limit = DEFAULT_BATCH_SIZE, afterRelPath = ''): ScanSeenRow[] {
+    listChangedBatch(
+      spaceId: number,
+      limit = DEFAULT_BATCH_SIZE,
+      afterRelPath = '',
+      opts?: { includePending?: boolean },
+    ): ScanSeenRow[] {
       const safeLimit = Number.isInteger(limit) && limit >= 1 ? limit : DEFAULT_BATCH_SIZE
+      const pendingClause = opts?.includePending ? ` OR f.parse_status = 'pending'` : ''
       return db
         .prepare(
           `SELECT s.rel_path, s.file_size, s.mtime_ms, s.ext, s.tier
            FROM _scan_seen s
            LEFT JOIN indexed_files f ON f.space_id = ? AND f.rel_path = s.rel_path
            WHERE s.rel_path > ?
-             AND (f.id IS NULL OR f.file_size != s.file_size OR f.mtime_ms != s.mtime_ms)
+             AND (f.id IS NULL OR f.file_size != s.file_size OR f.mtime_ms != s.mtime_ms${pendingClause})
            ORDER BY s.rel_path ASC
            LIMIT ?`,
         )

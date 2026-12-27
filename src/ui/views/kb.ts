@@ -6,6 +6,7 @@
 import { kbDocsJs } from './kb-docs.js'
 import { kbDocDetailJs } from './kb-doc-detail.js'
 import { kbSpacesJs } from './kb-spaces.js'
+import { kbSpaceRulesJs } from './kb-space-rules.js'
 import { kbBatchMountJs } from './kb-batch-mount.js'
 
 const kbCoreJs = String.raw`
@@ -157,6 +158,12 @@ function kbWire(){
       var sp=kbState.spaces.filter(function(x){return Number(x.id)===eid})[0];
       if(sp)kbSpaceModal(sp);return;
     }
+    var rulesBtn=t&&t.closest?t.closest('[data-sp-rules]'):null;
+    if(rulesBtn){
+      var rid=Number(rulesBtn.getAttribute('data-sp-rules'));
+      var rsp=kbState.spaces.filter(function(x){return Number(x.id)===rid})[0];
+      if(rsp)kbSpaceRulesModal(rsp);return;
+    }
     var re=t&&t.closest?t.closest('[data-reindex]'):null;
     if(re){kbReindex(Number(re.getAttribute('data-reindex-space')),Number(re.getAttribute('data-reindex')),re);return}
     var ex=t&&t.closest?t.closest('[data-sp-explore]'):null;
@@ -218,4 +225,4 @@ TV.registerView('kb',{render:function(root){
 }});
 `
 
-export const kbViewJs = [kbCoreJs, kbSpacesJs, kbBatchMountJs, kbDocsJs, kbDocDetailJs, kbBootJs, '\n})();\n'].join('\n')
+export const kbViewJs = [kbCoreJs, kbSpaceRulesJs, kbSpacesJs, kbBatchMountJs, kbDocsJs, kbDocDetailJs, kbBootJs, '\n})();\n'].join('\n')

@@ -5,6 +5,16 @@ export type DraftRecordType = RecordType
 export type DraftSourceOrigin = 'chat' | 'upload' | 'nas_auto'
 export type DraftStatus = 'pending' | 'confirmed' | 'discarded'
 export type IngestMode = 'kb_only' | 'ledger_inbox' | 'both'
+export type IndexLevel = 'ignore' | 'meta_only' | 'text_only' | 'full_rag'
+export type SpaceIndexMode = 'meta_only' | 'text_only' | 'full_rag'
+export type FileParseStatus =
+  | 'pending'
+  | 'meta_only'
+  | 'indexed_l2'
+  | 'indexed_l3'
+  | 'ocr_capped'
+  | 'ocr_deferred'
+  | 'failed'
 export type EntityType = 'customer' | 'internal_entity'
 export type InvoiceStatus = 'valid' | 'voided' | 'red_offset'
 export type ContractStatus = 'active' | 'completed' | 'terminated'
@@ -50,6 +60,9 @@ export interface MountSpaceRow {
   created_at: number
   source_type?: 'local' | 'smb' | string
   department_id?: number | null
+  index_mode?: SpaceIndexMode
+  auto_promote_by_tag?: number
+  allow_image_ocr?: number
   remote_host?: string
   remote_share?: string
   remote_subpath?: string
@@ -71,6 +84,20 @@ export interface ParseCacheRow {
   updated_at: number
 }
 
+export interface SpaceIndexRuleRow {
+  id: number
+  space_id: number
+  dept_id: number | null
+  path_pattern: string
+  target_level: IndexLevel
+  allow_ocr: number
+  allow_ledger: number
+  context_note: string
+  priority: number
+  enabled: number
+  updated_at: number
+}
+
 export interface IndexedFileRow {
   id: number
   space_id: number
@@ -82,6 +109,9 @@ export interface IndexedFileRow {
   content_hash: string
   ocr_pages_used: number
   status: 'indexed' | 'skipped' | 'encrypted_skipped' | 'ocr_capped' | 'error'
+  index_level_override?: IndexLevel | null
+  effective_index_level?: IndexLevel
+  parse_status?: FileParseStatus
   error_msg: string
   updated_at: number
 }

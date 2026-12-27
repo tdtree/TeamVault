@@ -17,7 +17,172 @@ export interface ChunkMarkdownInput {
   relPath?: string
   mtimeDate?: string
   category?: string
+  departmentName?: string
+  spaceName?: string
+  contextNote?: string
   maxChars?: number
+}
+
+export interface ChunkHeaderContext {
+  sourceLabel: string
+  mtimeDate?: string
+  headingPath: string
+  departmentName?: string
+  spaceName?: string
+  contextNote?: string
+}
+
+export interface TocEntry {
+  level: number
+  title: string
+  pageHint: string
+}
+
+const EXCEL_EXT_RE = /\.(xlsx|xls|ods|csv)$/i
+const AMOUNT_HEADER_RE = /金额|单价|总价|合计|小计|税额|含税|未税|未收|已收|应收|实付|余额|报价|费用|款项/
+
+// 构造切片面包屑头：未传部门/空间/说明时保持旧格式兼容；传入时执行 0-LLM Contextual Retrieval 前缀注入
+export function formatChunkHeader(ctx: ChunkHeaderContext): string {
+  const dept = String(ctx.departmentName ?? '').trim()
+  const space = String(ctx.spaceName ?? '').trim()
+  const note = String(ctx.contextNote ?? '').trim()
+  const sourceLabel = String(ctx.sourceLabel ?? '').trim()
+  const mtimeDate = String(ctx.mtimeDate ?? '').trim()
+  const headingPath = String(ctx.headingPath ?? '').trim()
+  if (!dept && !space && !note) {
+    return `[${sourceLabel} | ${mtimeDate}] ${headingPath}`
+  }
+  const parts: string[] = []
+  if (dept) parts.push(`部门:${dept}`)
+  if (space) parts.push(`空间:${space}`)
+  if (sourceLabel) parts.push(`路径:${sourceLabel}`)
+  if (mtimeDate) parts.push(mtimeDate)
+  if (note) parts.push(`说明:${note}`)
+  return `[${parts.join(' | ')}] ${headingPath}`
+}
+
+// 缓存命中时用最新目录上下文刷新切片 context_text 与 segmented_text
+export function applyChunkContextPrefix<T extends { heading_path: string; content: string; context_text: string; segmented_text: string }>(
+  chunks: T[],
+  ctx: { relPath?: string; title?: string; mtimeDate?: string; departmentName?: string; spaceName?: string; contextNote?: string },
+): T[] {
+  const dept = String(ctx.departmentName ?? '').trim()
+  const space = String(ctx.spaceName ?? '').trim()
+  const note = String(ctx.contextNote ?? '').trim()
+  if (!dept && !space && !note) return chunks
+  const sourceLabel = String(ctx.relPath ?? ctx.title ?? '').trim()
+  const mtimeDate = String(ctx.mtimeDate ?? '').trim()
+  return chunks.map((c) => {
+    const header = formatChunkHeader({
+      sourceLabel,
+      mtimeDate,
+      headingPath: c.heading_path,
+      departmentName: dept,
+      spaceName: space,
+      contextNote: note,
+    })
+    const context_text = `${header}\n${c.content}`
+    return {
+      ...c,
+      context_text,
+      segmented_text: segmentText(context_text),
+    }
+  })
+}
+
+// 为 Excel / CSV 工作簿生成轻量 Sheet 摘要块（提升台账表召回率）
+export function buildExcelSheetSummary(input: {
+  title: string
+  relPath?: string
+  contentMd: string
+}): string | null {
+  const rel = String(input.relPath ?? '').trim()
+  const raw = normalizeContent(input.contentMd ?? '')
+  if (!raw.trim()) return null
+  if (!EXCEL_EXT_RE.test(rel) && !EXCEL_EXT_RE.test(input.title ?? '')) return null
+
+  const lines = raw.split('\n')
+  const sheets: Array<{ name: string; columns: string[]; rows: number; amountCols: string[] }> = []
+  let currentName = input.title || basename(rel) || '默认工作表'
+  let inFence = false
+  let i = 0
+  while (i < lines.length) {
+    const line = lines[i]
+    if (FENCE_RE.test(line)) {
+      inFence = !inFence
+      i++
+      continue
+    }
+    if (!inFence) {
+      const hm = HEADING_RE.exec(line)
+      if (hm && hm[1].length <= 3) {
+        currentName = hm[2].trim() || currentName
+        i++
+        continue
+      }
+      if (isTableLine(line) && i + 1 < lines.length && isTableLine(lines[i + 1]) && lines[i + 1].includes('---')) {
+        const cols = line
+          .split('|')
+          .map((c) => c.trim())
+          .filter(Boolean)
+        let dataRows = 0
+        let j = i + 2
+        while (j < lines.length && isTableLine(lines[j])) {
+          dataRows++
+          j++
+        }
+        const amountCols = cols.filter((c) => AMOUNT_HEADER_RE.test(c))
+        sheets.push({ name: currentName, columns: cols.slice(0, 20), rows: dataRows, amountCols })
+        i = j
+        continue
+      }
+    }
+    i++
+  }
+  if (sheets.length === 0) return null
+  const out = [`表格工作簿摘要：${input.title || basename(rel)}`, `工作表数量：${sheets.length}`]
+  for (const sh of sheets.slice(0, 12)) {
+    const parts = [`- 工作表「${sh.name}」：约 ${sh.rows} 行`]
+    if (sh.columns.length > 0) parts.push(`列名：${sh.columns.join('、')}`)
+    if (sh.amountCols.length > 0) parts.push(`关键金额列：${sh.amountCols.join('、')}`)
+    out.push(parts.join('；'))
+  }
+  return out.join('\n')
+}
+
+// 抽取 Markdown H1–H4 目录树（供 kb_documents.toc_json 预留）
+export function extractMarkdownToc(contentMd: string, maxEntries = 120): TocEntry[] {
+  const raw = normalizeContent(contentMd ?? '')
+  if (!raw.trim()) return []
+  const lines = raw.split('\n')
+  const entries: TocEntry[] = []
+  let inFence = false
+  let currentPage = raw.includes('\f') ? '1' : ''
+  for (const line of lines) {
+    if (FENCE_RE.test(line)) {
+      inFence = !inFence
+      continue
+    }
+    if (inFence) continue
+    if (line.includes('\f')) {
+      const n = Number(currentPage) || 1
+      currentPage = String(n + 1)
+    }
+    const pm = PAGE_MARKER_RE.exec(line)
+    if (pm) {
+      currentPage = pm[1]
+      continue
+    }
+    const hm = HEADING_RE.exec(line)
+    if (!hm) continue
+    const level = hm[1].length
+    if (level > 4) continue
+    const title = hm[2].trim()
+    if (!title) continue
+    entries.push({ level, title: title.slice(0, 120), pageHint: currentPage })
+    if (entries.length >= maxEntries) break
+  }
+  return entries
 }
 
 const DEFAULT_MAX_CHARS = 500
@@ -212,6 +377,31 @@ export function* chunkMarkdownStream(input: ChunkMarkdownInput): Generator<Chunk
   let fenceMarker = ''
   let chunkIndex = 0
 
+  const buildSummaryDraft = (summaryText: string): ChunkDraft => {
+    const header = formatChunkHeader({
+      sourceLabel,
+      mtimeDate,
+      headingPath: `${rootTitle} > 工作簿摘要`,
+      departmentName: input.departmentName,
+      spaceName: input.spaceName,
+      contextNote: input.contextNote,
+    })
+    const context_text = `${header}\n${summaryText}`
+    return {
+      chunk_index: chunkIndex++,
+      heading_path: `${rootTitle} > 工作簿摘要`,
+      page_hint: '',
+      content: summaryText,
+      context_text,
+      segmented_text: segmentText(context_text),
+    }
+  }
+
+  const excelSummary = buildExcelSheetSummary({ title: rootTitle, relPath, contentMd: raw })
+  if (excelSummary) {
+    yield buildSummaryDraft(excelSummary)
+  }
+
   function* flushSection(): Generator<ChunkDraft> {
     if (!currentLines.some((l) => l.trim() !== '')) {
       currentLines = []
@@ -224,7 +414,14 @@ export function* chunkMarkdownStream(input: ChunkMarkdownInput): Generator<Chunk
     let buffer = ''
 
     const buildDraft = (content: string): ChunkDraft => {
-      const header = `[${sourceLabel} | ${mtimeDate}] ${headingPath}`
+      const header = formatChunkHeader({
+        sourceLabel,
+        mtimeDate,
+        headingPath,
+        departmentName: input.departmentName,
+        spaceName: input.spaceName,
+        contextNote: input.contextNote,
+      })
       const context_text = `${header}\n${content}`
       return {
         chunk_index: chunkIndex++,

@@ -1660,7 +1660,7 @@ export function startIngestJobLoop(
   let running = false
   const loopOpts: ProcessNextIngestJobOptions = {
     ...opts,
-    autoRaiseOcrLimit: opts?.autoRaiseOcrLimit ?? true,
+    autoRaiseOcrLimit: opts?.autoRaiseOcrLimit ?? false,
   }
 
   const tick = async (): Promise<void> => {

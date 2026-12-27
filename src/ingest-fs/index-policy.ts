@@ -1,0 +1,380 @@
+// 四级索引漏斗（L0–L3）统一策略解析器：纯函数 + 规则加载
+// 优先级：单文件手动覆写 > .ragignore (L1) > space_index_rules > file-tagger 自动晋升 > 空间默认 index_mode
+import type Database from 'better-sqlite3'
+import { classifyFileTags } from '../ledger/file-tagger.js'
+import type { IndexLevel, MountSpaceRow, SpaceIndexMode, SpaceIndexRuleRow } from '../ledger/types.js'
+import { isIgnored, parseIgnoreRulesText, type IgnoreRule, type IgnoreRules } from './ignore.js'
+
+export type { IndexLevel, SpaceIndexMode }
+
+export type IndexRuleSource =
+  | 'file_override'
+  | 'ragignore'
+  | 'space_rule'
+  | 'file_tagger'
+  | 'space_default'
+
+export interface ResolvedIndexPolicy {
+  level: IndexLevel
+  allowOcr: boolean
+  allowImageOcr: boolean
+  allowEmbed: boolean
+  allowLedgerExtract: boolean
+  contextNote: string
+  matchedRuleSource: IndexRuleSource
+  matchedRuleId: number | null
+  matchedTagCodes: string[]
+}
+
+// 与 crates/tv-worker/src/classify.rs 和 src/ingest-fs/parser.ts 严格对齐的硬上限
+export const MAX_PDF_SCAN_BYTES = 20 * 1024 * 1024
+export const MAX_DOC_SCAN_BYTES = 20 * 1024 * 1024
+export const MAX_IMG_SCAN_BYTES = 6 * 1024 * 1024
+
+export const IMAGE_CANDIDATE_EXTS = new Set(['jpg', 'jpeg', 'png', 'webp'])
+export const UNSUPPORTED_META_ONLY_EXTS = new Set(['tif', 'tiff', 'bmp', 'xlsb', 'ofd'])
+// 仅命中业务台账白名单标签的文件才允许自动升档 L3 或进入 LLM 台账提取
+export const LEDGER_WHITELIST_TAGS = new Set([
+  'contracts',
+  'invoices',
+  'bank_flows',
+  'quotes',
+  'company_certs',
+])
+
+export const VALID_INDEX_LEVELS = new Set<IndexLevel>(['ignore', 'meta_only', 'text_only', 'full_rag'])
+export const VALID_SPACE_INDEX_MODES = new Set<SpaceIndexMode>(['meta_only', 'text_only', 'full_rag'])
+
+export function normalizeIndexLevel(raw: unknown): IndexLevel | null {
+  const s = String(raw ?? '').trim().toLowerCase()
+  return VALID_INDEX_LEVELS.has(s as IndexLevel) ? (s as IndexLevel) : null
+}
+
+export function normalizeSpaceIndexMode(raw: unknown, fallback: SpaceIndexMode = 'text_only'): SpaceIndexMode {
+  const s = String(raw ?? '').trim().toLowerCase()
+  return VALID_SPACE_INDEX_MODES.has(s as SpaceIndexMode) ? (s as SpaceIndexMode) : fallback
+}
+
+function normalizeRel(raw: string): string {
+  return String(raw ?? '')
+    .replace(/\\/g, '/')
+    .replace(/^\.\//, '')
+    .replace(/^\/+/, '')
+    .replace(/\/+$/, '')
+}
+
+function normalizePattern(raw: string): string {
+  return String(raw ?? '')
+    .replace(/\\/g, '/')
+    .trim()
+    .replace(/^\.\//, '')
+    .replace(/^\/+/, '')
+}
+
+function isGlobPattern(pat: string): boolean {
+  return /[*?[\]]/.test(pat)
+}
+
+interface CompiledSpaceRule {
+  row: SpaceIndexRuleRow
+  normPattern: string
+  normLen: number
+  isGlob: boolean
+  globRule: IgnoreRule | null
+}
+
+export function compileSpaceRules(rows: SpaceIndexRuleRow[]): CompiledSpaceRule[] {
+  const out: CompiledSpaceRule[] = []
+  for (const row of rows ?? []) {
+    if (Number(row.enabled ?? 1) !== 1) continue
+    const normPattern = normalizePattern(row.path_pattern)
+    if (!normPattern) continue
+    const cleanForLen = normPattern.replace(/\/+$/, '')
+    const glob = isGlobPattern(cleanForLen)
+    let globRule: IgnoreRule | null = null
+    if (glob) {
+      const parsed = parseIgnoreRulesText(normPattern)
+      globRule = parsed.length > 0 ? parsed[0] : null
+    }
+    out.push({
+      row,
+      normPattern: cleanForLen,
+      normLen: cleanForLen.length,
+      isGlob: glob,
+      globRule,
+    })
+  }
+  // 数值越小越优先；同优先级按路径长度降序（最长前缀优先）；再按 id 降序
+  out.sort((a, b) => {
+    const pa = Number(a.row.priority ?? 100)
+    const pb = Number(b.row.priority ?? 100)
+    if (pa !== pb) return pa - pb
+    if (b.normLen !== a.normLen) return b.normLen - a.normLen
+    return Number(b.row.id ?? 0) - Number(a.row.id ?? 0)
+  })
+  return out
+}
+
+function matchesCompiledRule(rule: CompiledSpaceRule, relNorm: string): boolean {
+  if (!relNorm) return false
+  if (rule.isGlob) {
+    if (!rule.globRule) return false
+    if ((!rule.globRule.dirOnly || false) && rule.globRule.regex.test(relNorm)) return true
+    const parts = relNorm.split('/')
+    for (let i = 1; i < parts.length; i++) {
+      const ancestor = parts.slice(0, i).join('/')
+      if (rule.globRule.regex.test(ancestor)) return true
+    }
+    return false
+  }
+  return relNorm === rule.normPattern || relNorm.startsWith(`${rule.normPattern}/`)
+}
+
+export function matchSpaceRule(
+  compiledRules: CompiledSpaceRule[],
+  relPath: string,
+): SpaceIndexRuleRow | null {
+  const relNorm = normalizeRel(relPath)
+  for (const rule of compiledRules) {
+    if (matchesCompiledRule(rule, relNorm)) return rule.row
+  }
+  return null
+}
+
+export function loadSpaceIndexRules(db: Database.Database, spaceId: number): SpaceIndexRuleRow[] {
+  try {
+    return db
+      .prepare(
+        `SELECT * FROM space_index_rules
+         WHERE space_id = ? AND enabled = 1
+         ORDER BY priority ASC, LENGTH(path_pattern) DESC, id DESC`,
+      )
+      .all(spaceId) as SpaceIndexRuleRow[]
+  } catch {
+    return []
+  }
+}
+
+export interface PolicyFileInput {
+  relPath: string
+  fileExt: string
+  fileSize?: number
+  indexLevelOverride?: string | null
+  tagCodes?: string[]
+}
+
+export interface PolicySpaceInput {
+  ingestMode?: string
+  indexMode?: string | null
+  allowCloudOcr?: number | boolean
+  autoPromoteByTag?: number | boolean
+  allowImageOcr?: number | boolean
+}
+
+export function isImageCandidateExt(ext: string): boolean {
+  return IMAGE_CANDIDATE_EXTS.has(String(ext ?? '').toLowerCase().replace(/^\./, '').trim())
+}
+
+export function isUnsupportedMetaOnlyExt(ext: string): boolean {
+  return UNSUPPORTED_META_ONLY_EXTS.has(String(ext ?? '').toLowerCase().replace(/^\./, '').trim())
+}
+
+export function extractTagCodesForFile(relPath: string, fileExt: string): string[] {
+  const clean = normalizeRel(relPath)
+  const title = clean.split('/').pop() ?? clean
+  try {
+    const res = classifyFileTags({ title, relPath: clean, ext: fileExt })
+    return res.tags.map((t) => t.tag_code)
+  } catch {
+    return []
+  }
+}
+
+export function toPolicySpaceInput(space: Partial<MountSpaceRow>, overrideAllowCloudOcr?: boolean): PolicySpaceInput {
+  return {
+    ingestMode: space.ingest_mode ?? 'kb_only',
+    indexMode: space.index_mode ?? 'text_only',
+    allowCloudOcr:
+      overrideAllowCloudOcr !== undefined ? overrideAllowCloudOcr : Number(space.allow_cloud_ocr ?? 1) === 1,
+    autoPromoteByTag: Number(space.auto_promote_by_tag ?? 1) === 1,
+    allowImageOcr: Number(space.allow_image_ocr ?? 0) === 1,
+  }
+}
+
+export function resolveIndexPolicy(
+  file: PolicyFileInput,
+  space: PolicySpaceInput,
+  rules: SpaceIndexRuleRow[] | CompiledSpaceRule[],
+  ragIgnoreRules?: IgnoreRules | null,
+): ResolvedIndexPolicy {
+  const relNorm = normalizeRel(file.relPath)
+  const ext = String(file.fileExt ?? '').toLowerCase().replace(/^\./, '').trim()
+  const isImage = IMAGE_CANDIDATE_EXTS.has(ext)
+  const isUnsupported = UNSUPPORTED_META_ONLY_EXTS.has(ext)
+  const ingestMode = String(space.ingestMode ?? 'kb_only')
+  const spaceAllowsLedger = ingestMode === 'ledger_inbox' || ingestMode === 'both'
+  const spaceAllowsCloudOcr = space.allowCloudOcr === true || Number(space.allowCloudOcr) === 1
+  const spaceAllowsImageOcr = space.allowImageOcr === true || Number(space.allowImageOcr) === 1
+  const autoPromote = space.autoPromoteByTag === true || Number(space.autoPromoteByTag ?? 1) === 1
+  const spaceDefaultLevel = normalizeSpaceIndexMode(space.indexMode, 'text_only')
+
+  const compiled: CompiledSpaceRule[] =
+    rules.length > 0 && 'globRule' in (rules[0] as any)
+      ? (rules as CompiledSpaceRule[])
+      : compileSpaceRules(rules as SpaceIndexRuleRow[])
+
+  const matchedRule = matchSpaceRule(compiled, relNorm)
+  const contextNote = String(matchedRule?.context_note ?? '').trim()
+  const matchedRuleId = matchedRule ? Number(matchedRule.id) : null
+
+  const tagCodes = Array.isArray(file.tagCodes) ? file.tagCodes : extractTagCodesForFile(relNorm, ext)
+  const hasLedgerTag = tagCodes.some((c) => LEDGER_WHITELIST_TAGS.has(c))
+
+  const finalize = (
+    policy: Omit<ResolvedIndexPolicy, 'contextNote' | 'matchedRuleId' | 'matchedTagCodes'>,
+    isExplicitFileOverride = false,
+  ): ResolvedIndexPolicy => {
+    let { level, allowOcr, allowImageOcr, allowEmbed, allowLedgerExtract } = policy
+    // 不支持的格式强制回落 L1（避免毒丸重试）
+    if (isUnsupported && level !== 'ignore') {
+      level = 'meta_only'
+      allowOcr = false
+      allowImageOcr = false
+      allowEmbed = false
+      allowLedgerExtract = false
+    }
+    // 图片候选：非显式单文件覆写时，仅 L3 + allowImageOcr 才送 OCR，其余一律降级 L1
+    if (isImage && !isExplicitFileOverride && level !== 'ignore') {
+      if (!(level === 'full_rag' && allowImageOcr)) {
+        level = 'meta_only'
+        allowOcr = false
+        allowImageOcr = false
+        allowEmbed = false
+        allowLedgerExtract = false
+      }
+    }
+    return {
+      level,
+      allowOcr,
+      allowImageOcr,
+      allowEmbed,
+      allowLedgerExtract,
+      contextNote,
+      matchedRuleSource: policy.matchedRuleSource,
+      matchedRuleId,
+      matchedTagCodes: tagCodes,
+    }
+  }
+
+  // 1) 最高优先级：单文件手动覆写
+  const override = normalizeIndexLevel(file.indexLevelOverride)
+  if (override) {
+    if (override === 'ignore' || override === 'meta_only') {
+      return finalize(
+        {
+          level: override,
+          allowOcr: false,
+          allowImageOcr: false,
+          allowEmbed: false,
+          allowLedgerExtract: false,
+          matchedRuleSource: 'file_override',
+        },
+        true,
+      )
+    }
+    if (override === 'text_only') {
+      return finalize(
+        {
+          level: isImage ? 'meta_only' : 'text_only',
+          allowOcr: false,
+          allowImageOcr: false,
+          allowEmbed: false,
+          allowLedgerExtract: false,
+          matchedRuleSource: 'file_override',
+        },
+        true,
+      )
+    }
+    return finalize(
+      {
+        level: 'full_rag',
+        allowOcr: true,
+        allowImageOcr: isImage ? true : spaceAllowsImageOcr,
+        allowEmbed: true,
+        allowLedgerExtract: spaceAllowsLedger && hasLedgerTag,
+        matchedRuleSource: 'file_override',
+      },
+      true,
+    )
+  }
+
+  // 2a) .ragignore：照常入 indexed_files (L1)，禁止进入 L2/L3
+  if (ragIgnoreRules && ragIgnoreRules.rules.length > 0 && isIgnored(relNorm, false, ragIgnoreRules)) {
+    return finalize({
+      level: 'meta_only',
+      allowOcr: false,
+      allowImageOcr: false,
+      allowEmbed: false,
+      allowLedgerExtract: false,
+      matchedRuleSource: 'ragignore',
+    })
+  }
+
+  // 2b) space_index_rules 目录规则
+  if (matchedRule) {
+    const ruleLevel = normalizeIndexLevel(matchedRule.target_level) ?? spaceDefaultLevel
+    const allowOcr = ruleLevel === 'full_rag' && Number(matchedRule.allow_ocr) === 1
+    return finalize({
+      level: ruleLevel,
+      allowOcr,
+      allowImageOcr: allowOcr && spaceAllowsImageOcr,
+      allowEmbed: ruleLevel === 'full_rag',
+      allowLedgerExtract: spaceAllowsLedger && Number(matchedRule.allow_ledger) === 1 && hasLedgerTag,
+      matchedRuleSource: 'space_rule',
+    })
+  }
+
+  // 3) file-tagger 自动业务标签晋升（仅对 L2 text_only 空间生效，避免设计部 L1 被误升档）
+  if (spaceDefaultLevel === 'text_only' && autoPromote && hasLedgerTag && !isImage && !isUnsupported) {
+    return finalize({
+      level: 'full_rag',
+      allowOcr: spaceAllowsCloudOcr,
+      allowImageOcr: false,
+      allowEmbed: true,
+      allowLedgerExtract: spaceAllowsLedger && hasLedgerTag,
+      matchedRuleSource: 'file_tagger',
+    })
+  }
+
+  // 4) 空间默认级别
+  if (spaceDefaultLevel === 'full_rag') {
+    return finalize({
+      level: 'full_rag',
+      allowOcr: spaceAllowsCloudOcr,
+      allowImageOcr: spaceAllowsCloudOcr && spaceAllowsImageOcr,
+      allowEmbed: true,
+      allowLedgerExtract: spaceAllowsLedger && hasLedgerTag,
+      matchedRuleSource: 'space_default',
+    })
+  }
+
+  if (spaceDefaultLevel === 'text_only') {
+    return finalize({
+      level: 'text_only',
+      allowOcr: false,
+      allowImageOcr: false,
+      allowEmbed: false,
+      allowLedgerExtract: false,
+      matchedRuleSource: 'space_default',
+    })
+  }
+
+  return finalize({
+    level: 'meta_only',
+    allowOcr: false,
+    allowImageOcr: false,
+    allowEmbed: false,
+    allowLedgerExtract: false,
+    matchedRuleSource: 'space_default',
+  })
+}

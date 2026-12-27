@@ -18,10 +18,13 @@ function kbStatsText(s){
 function kbSpaceCardHtml(s){
   var sel=Number(kbState.selectedSpaceId)===Number(s.id);
   var html='<div class="tv-card tv-space-row'+(sel?' selected':'')+'" data-space-card="'+esc(s.id)+'" style="padding:8px 12px">';
-  html+='<div class="tv-row" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><b>'+esc(s.name||'')+'</b>'+kbModeBadge(s.ingest_mode);
-  html+='<span class="tv-badge '+(Number(s.enabled)?'green':'red')+'">'+(Number(s.enabled)?'已启用':'已停用')+'</span><span class="tv-badge">'+(Number(s[F_ALLOW_OCR])?'允许云端识字':'仅解析文本层')+'</span><span style="flex:1"></span>';
+  html+='<div class="tv-row" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><b>'+esc(s.name||'')+'</b>'+kbModeBadge(s.ingest_mode)+kbIndexBadge(s.index_mode||'text_only');
+  html+='<span class="tv-badge '+(Number(s.enabled)?'green':'red')+'">'+(Number(s.enabled)?'已启用':'已停用')+'</span><span class="tv-badge">'+(Number(s[F_ALLOW_OCR])?'允许云端识字':'仅解析文本层')+'</span>';
+  if(Number(s.rule_count||0)>0)html+='<span class="tv-badge">规则 '+Number(s.rule_count)+'</span>';
+  html+='<span style="flex:1"></span>';
   html+='<button type="button" class="tv-btn tv-btn-primary tv-btn-sm" data-sp-scan="'+esc(s.id)+'">立即同步</button>'
    +'<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-sp-explore="'+esc(s.id)+'">浏览文件</button>'
+   +'<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-sp-rules="'+esc(s.id)+'">目录规则</button>'
    +'<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-sp-files="'+esc(s.id)+'">状态清单</button>';
   if(can('is_admin'))html+='<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-sp-edit="'+esc(s.id)+'">设置</button>';
   html+='</div><div class="tv-muted" style="display:flex;gap:12px;flex-wrap:wrap;margin-top:4px"><span>路径：'+esc(s.host_mount_path||'（站内文档库）')+'</span>'
@@ -63,16 +66,24 @@ function kbSpaceModal(space){
   var isEdit=Boolean(space&&space.id),s=space||{ingest_mode:MODE_SEARCH,enabled:1,inbox_hints:''};
   if(!space)s[F_ALLOW_OCR]=1;
   var cur=s.ingest_mode||MODE_SEARCH;
+  var curIdx=String(s.index_mode||'text_only');
   var curDept=isEdit?(s.department_id?String(s.department_id):'public'):'';
   function opt(val,label){return '<option value="'+esc(val)+'"'+(cur===val?' selected':'')+'>'+label+'</option>'}
+  function idxOpt(val,label){return '<option value="'+esc(val)+'"'+(curIdx===val?' selected':'')+'>'+label+'</option>'}
   var html='<div class="tv-grid" style="display:grid;gap:8px">'
    +'<label class="tv-row"><span class="tv-muted">归属部门（必选）</span><select class="tv-select" data-k="department_id">'+kbDeptOptsHtml(curDept,true,'')+'</select></label>'
    +'<label class="tv-row"><span class="tv-muted">空间编码（字母、数字、下划线）</span><input class="tv-input" data-k="code" value="'+esc(s.code||'')+'"></label><label class="tv-row"><span class="tv-muted">空间名称</span><input class="tv-input" data-k="name" value="'+esc(s.name||'')+'"></label>'
    +'<label class="tv-row"><span class="tv-muted">只读挂载路径（纯网页文档可留空）</span><input class="tv-input" data-k="host_mount_path" value="'+esc(s.host_mount_path||'')+'"></label><label class="tv-row"><span class="tv-muted">局域网路径前缀（复制路径时用）</span><input class="tv-input" data-k="lan_path_prefix" value="'+esc(s.lan_path_prefix||'')+'"></label>'
-   +'<label class="tv-row"><span class="tv-muted">空间模式</span><select class="tv-select" data-k="ingest_mode">'+opt(MODE_SEARCH,'仅查资料')+opt(MODE_LEDGER,'自动识别入账')+opt(MODE_BOTH,'资料与入账双开启')+'</select></label><label class="tv-row"><span class="tv-muted">入库提示（英文逗号分隔，可留空）</span><input class="tv-input" data-k="inbox_hints" value="'+esc(s.inbox_hints||'')+'"></label>'
+   +'<label class="tv-row"><span class="tv-muted">空间模式</span><select class="tv-select" data-k="ingest_mode">'+opt(MODE_SEARCH,'仅查资料')+opt(MODE_LEDGER,'自动识别入账')+opt(MODE_BOTH,'资料与入账双开启')+'</select></label>'
+   +'<label class="tv-row"><span class="tv-muted">默认索引级别</span><select class="tv-select" data-k="index_mode">'+idxOpt('meta_only','L1 仅文件（最省算力）')+idxOpt('text_only','L2 全文（不耗模型）')+idxOpt('full_rag','L3 核心RAG（向量/识字）')+'</select></label>'
+   +'<label class="tv-row"><span class="tv-muted">入库提示（英文逗号分隔，可留空）</span><input class="tv-input" data-k="inbox_hints" value="'+esc(s.inbox_hints||'')+'"></label>'
+   +'<label class="tv-row"><input type="checkbox" id="kbSpAutoPromote"'+(Number(s.auto_promote_by_tag===undefined?1:s.auto_promote_by_tag)?' checked':'')+'> <span>命中核心业务标签（合同/发票/流水/报价/证照）自动升至 L3</span></label>'
+   +'<label class="tv-row"><input type="checkbox" id="kbSpAllowImgOcr"'+(Number(s.allow_image_ocr||0)?' checked':'')+'> <span>允许图片自动识字（仅 L3 生效；设计部建议关闭）</span></label>'
    +'<label class="tv-row"><input type="checkbox" id="kbSpAllowOcr"'+(Number(s[F_ALLOW_OCR])?' checked':'')+'> <span>允许云端识字（扫描页自动识字）</span></label><label class="tv-row"><input type="checkbox" id="kbSpEnabled"'+(Number(s.enabled)?' checked':'')+'> <span>启用该空间</span></label>'
-   +'</div><div class="tv-row" style="margin-top:10px"><button type="button" class="tv-btn tv-btn-primary" id="kbSpSave">保存空间</button></div>';
+   +'</div><div class="tv-row" style="margin-top:10px;gap:8px"><button type="button" class="tv-btn tv-btn-primary" id="kbSpSave">保存空间</button>'
+   +(isEdit?'<button type="button" class="tv-btn tv-btn-ghost" id="kbSpOpenRules">管理目录规则</button>':'')+'</div>';
   var content=TV.modal(isEdit?'编辑挂载空间':'新增挂载空间',html);if(!content)return;
+  var rBtn=content.querySelector('#kbSpOpenRules');if(rBtn)rBtn.onclick=function(){kbSpaceRulesModal(space)};
   var btn=content.querySelector('#kbSpSave');if(!btn)return;
   btn.onclick=function(){
     var payload={};
@@ -80,7 +91,9 @@ function kbSpaceModal(space){
     if(!payload.department_id){TV.toast('请选择归属部门（或全员公共）','warn');return}
     payload.department_id=payload.department_id==='public'?null:Number(payload.department_id);
     var allow=content.querySelector('#kbSpAllowOcr'),enabled=content.querySelector('#kbSpEnabled');
+    var promo=content.querySelector('#kbSpAutoPromote'),imgOcr=content.querySelector('#kbSpAllowImgOcr');
     payload[F_ALLOW_OCR]=allow&&allow.checked?1:0;payload.enabled=enabled&&enabled.checked?1:0;
+    payload.auto_promote_by_tag=promo&&promo.checked?1:0;payload.allow_image_ocr=imgOcr&&imgOcr.checked?1:0;
     if(!payload.code||!payload.name){TV.toast('请填写空间编码与名称','warn');return}
     btn.disabled=true;
     var req=isEdit?TV.api('PUT','/api/spaces/'+space.id,payload):TV.api('POST','/api/spaces',payload);

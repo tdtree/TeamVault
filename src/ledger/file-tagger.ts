@@ -40,11 +40,11 @@ export const BUILTIN_FILE_TAGS: TagCatalogEntry[] = [
 ]
 
 const TAG_RULES: Array<{ code: string; re: RegExp; reason: string; conf: number }> = [
-  { code: 'contracts', re: /合同|协议|补充协议|收款节点|回款|尾款|定金|预付款|履约/, reason: '命中合同/收款关键词', conf: 0.9 },
-  { code: 'invoices', re: /发票|普票|专票|数电票|红冲|开票|税率|账龄|销项|进项/, reason: '命中发票/账龄关键词', conf: 0.92 },
+  { code: 'contracts', re: /合同|协议|补充协议|收款节点|回款|尾款|定金|预付款|履约|\bcontract\b/i, reason: '命中合同/收款关键词', conf: 0.9 },
+  { code: 'invoices', re: /发票|普票|专票|数电票|红冲|开票|税率|账龄|销项|进项|\binvoice\b/i, reason: '命中发票/账龄关键词', conf: 0.92 },
   { code: 'bank_flows', re: /流水|回单|银行|转账|对账|账户明细|收支明细|网银/, reason: '命中银行流水/回单关键词', conf: 0.9 },
   { code: 'branch_fees', re: /管理费|分公司.*费|分支机构.*费|上缴|挂靠费/, reason: '命中分公司管理费关键词', conf: 0.9 },
-  { code: 'quotes', re: /报价|询价|报价单|投标报价|预算价|单价表|比价/, reason: '命中报价关键词', conf: 0.88 },
+  { code: 'quotes', re: /报价|询价|报价单|投标报价|预算价|单价表|比价|\bquote\b/i, reason: '命中报价关键词', conf: 0.88 },
   { code: 'aliases', re: /简称|别名|主体名录|客户名录|抬头信息|开票信息/, reason: '命中客户/主体别名关键词', conf: 0.85 },
   { code: 'contract_drafter', re: /合同范本|起草|草稿|合同拟定|审核版合同/, reason: '命中合同起草关键词', conf: 0.82 },
   { code: 'doc_templates', re: /模板|范本|样式|空白表|填空表|\.dotx?$/i, reason: '命中模板关键词', conf: 0.9 },

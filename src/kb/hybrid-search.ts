@@ -2,7 +2,7 @@
 import type Database from 'better-sqlite3'
 import { loadRerankConfig } from '../ai/llm-client.js'
 import { bumpKbVectorEpoch, cachedStatement, getKbVectorEpoch, searchFts } from './db.js'
-import { callRerank } from './rerank.js'
+import { callRerank, normalizeRerankScores } from './rerank.js'
 import { invalidateChunkVecSync, searchChunkVec } from './vec-index.js'
 import { blobToFloat32, dotProduct, toFloat32Normalized } from './vector.js'
 
@@ -50,6 +50,8 @@ export interface HybridHit {
   content: string
   expanded_context: string
   score: number
+  /** 精排模型归一化分数（0..1）；仅开启且成功精排时填充，供严格模式相似度闸门使用 */
+  rerank_score?: number
   ftsRank: number | null
   vecRank: number | null
 }
@@ -59,10 +61,27 @@ const DEFAULT_FTS_LIMIT = 20
 const DEFAULT_VECTOR_LIMIT = 20
 const DEFAULT_RRF_K = 60
 const DEFAULT_MAX_EXPANDED_CHARS = 1400
+// Top-Rank Bonus（借鉴 tobi/qmd：保护任一通道排名靠前的精确命中）
+const TOP_RANK_1_BONUS = 0.05
+const TOP_RANK_2_3_BONUS = 0.02
 // 精排候选池与默认参数
-const RERANK_POOL_SIZE = 20
+const RERANK_POOL_SIZE = 30
 const RERANK_DEFAULT_TOP_N = 6
 const RERANK_DEFAULT_TIMEOUT_MS = 6000
+
+// Position-Aware Blending：按原始 RRF 排名分段加权融合，避免精确合同号/发票号被语义重排洗掉
+export function blendRrfAndRerank(
+  rrfScore: number,
+  maxRrfScore: number,
+  rrfRank: number,
+  rerankScore: number,
+): number {
+  const rrfNorm = maxRrfScore > 0 ? Math.max(0, Math.min(1, rrfScore / maxRrfScore)) : 0
+  const rr = Math.max(0, Math.min(1, Number.isFinite(rerankScore) ? rerankScore : 0))
+  if (rrfRank <= 3) return 0.75 * rrfNorm + 0.25 * rr
+  if (rrfRank <= 10) return 0.6 * rrfNorm + 0.4 * rr
+  return 0.4 * rrfNorm + 0.6 * rr
+}
 
 interface ChunkMetaRow {
   chunk_id: number
@@ -94,6 +113,7 @@ interface CandidateCore {
 interface SelectedHit {
   row: ChunkMetaRow
   score: number
+  rerankScore?: number
   ftsRank: number | null
   vecRank: number | null
 }
@@ -306,6 +326,10 @@ function collectCandidates(
     const vr = vecRank.get(id)
     if (fr !== undefined) score += 1 / (rrfK + fr)
     if (vr !== undefined) score += 1 / (rrfK + vr)
+    // Top-Rank Bonus：在 FTS 或向量任一通道排 #1 加 +0.05，排 #2–3 加 +0.02
+    const bestRank = Math.min(fr ?? Number.POSITIVE_INFINITY, vr ?? Number.POSITIVE_INFINITY)
+    if (bestRank === 1) score += TOP_RANK_1_BONUS
+    else if (bestRank <= 3) score += TOP_RANK_2_3_BONUS
     rrfScore.set(id, score)
   }
 
@@ -388,7 +412,7 @@ function buildHits(
   // 6) 组装结果（含窗口扩展上下文，超长截断末尾）
   const hits: HybridHit[] = []
   for (let i = 0; i < selected.length; i++) {
-    const { row, score, ftsRank, vecRank } = selected[i]
+    const { row, score, rerankScore, ftsRank, vecRank } = selected[i]
     const chunkId = Number(row.chunk_id)
     const docId = Number(row.doc_id)
     const chunkIndex = Number(row.chunk_index)
@@ -447,6 +471,7 @@ function buildHits(
       content,
       expanded_context: expandedContext,
       score,
+      ...(rerankScore !== undefined ? { rerank_score: rerankScore } : {}),
       ftsRank,
       vecRank,
     })
@@ -544,29 +569,34 @@ export async function hybridSearchAsync(
           model,
           query,
           documents: pool.map((c) => c.row.content ?? ''),
-          topN: finalTopN,
+          topN: pool.length,
           timeoutMs: opts.rerankTimeoutMs ?? RERANK_DEFAULT_TIMEOUT_MS,
           fetchImpl: opts.fetchImpl,
         })
         if (results && results.length > 0) {
+          const normalized = normalizeRerankScores(results)
+          const maxRrf = pool.reduce((m, c) => (c.rrfScore > m ? c.rrfScore : m), 0)
           const used = new Set<number>()
-          const picked: SelectedHit[] = []
-          for (const r of results) {
-            if (picked.length >= finalTopN) break
+          const blended: Array<SelectedHit & { origRank: number }> = []
+          for (const r of normalized) {
             if (used.has(r.index)) continue
             const cand = pool[r.index]
             if (!cand) continue
             used.add(r.index)
-            // 精排命中的 score 设为精排分数，保留原 RRF 的 ftsRank/vecRank
-            picked.push({
+            const origRank = r.index + 1
+            const blendedScore = blendRrfAndRerank(cand.rrfScore, maxRrf, origRank, r.score)
+            blended.push({
               row: cand.row,
-              score: r.score,
+              score: blendedScore,
+              rerankScore: r.score,
               ftsRank: cand.ftsRank,
               vecRank: cand.vecRank,
+              origRank,
             })
           }
-          if (picked.length > 0) {
-            selected = picked
+          if (blended.length > 0) {
+            blended.sort((a, b) => b.score - a.score || a.origRank - b.origRank)
+            selected = blended.slice(0, finalTopN).map(({ origRank: _o, ...rest }) => rest)
           } else {
             console.warn('[rerank] 精排失败，回退 RRF 排序：无有效命中')
           }

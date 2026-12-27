@@ -7,13 +7,26 @@ import { basename, delimiter, join } from 'node:path'
 import { promisify } from 'node:util'
 import type Database from 'better-sqlite3'
 import { toMarkdown, toMarkdownBytes, formatFromExtension } from '@firecrawl/anydoc'
-import { classifyPdf, extractPagesMarkdown, processPdf } from '@firecrawl/pdf-inspector'
+import {
+  classifyPdf,
+  classifyPdfAsync,
+  extractPagesMarkdown,
+  extractPagesMarkdownAsync,
+  processPdf,
+} from '@firecrawl/pdf-inspector'
 import { sha256Buffer, sha256File } from '../perf/stream-blob.js'
 import { LruCache } from '../perf/lru-cache.js'
 import { runExternalCli } from '../perf/worker-bridge.js'
-import { chunkMarkdown } from '../kb/chunker.js'
+import { applyChunkContextPrefix, chunkMarkdown, extractMarkdownToc } from '../kb/chunker.js'
 import { segmentText } from '../kb/tokenizer.js'
+import { hydrateChunkEmbeddingsFromDb } from '../kb/vec-prewarm.js'
 import { float32ToBase64, toFloat32Normalized } from '../kb/vector.js'
+import {
+  createOcrProvider,
+  hasConfiguredRapidOcr,
+  isOcrDeferredError,
+  type OcrProvider,
+} from './ocr-provider.js'
 
 const execFileAsync = promisify(execFile)
 
@@ -36,14 +49,22 @@ export interface ParseOptions {
   mtimeDate?: string
   title?: string
   fileExt?: string
+  /** 目录级 Contextual Retrieval 注入字段（0 LLM 成本） */
+  departmentName?: string
+  spaceName?: string
+  contextNote?: string
   allowCloudOcr?: boolean
+  /** 是否允许调用向量模型（L2 text_only 传入 false 跳过 Embedding） */
+  allowEmbed?: boolean
   embed?: (texts: string[]) => Promise<number[][]>
   embedModel?: string
   vision?: (input: { imageBase64: string; mimeType: string; prompt: string }) => Promise<string>
+  /** 可选无状态 OCR Provider（RapidOCR / hybrid）；未显式传入时按 OCR_ENDPOINT 自动构造或沿用 vision */
+  ocrProvider?: OcrProvider
   renderPdfPage?: (filePath: string | null, pageNo: number) => Promise<Buffer | null>
   maxOcrPagesPerFile?: number
   dailyOcrBudget?: number
-  /** 超出单文件 OCR 页数上限时是否自动临时放宽上限并给出提示（默认 false 保持显式上限兼容；后台队列默认 true） */
+  /** 超出单文件 OCR 页数上限时是否自动临时放宽上限并给出提示（默认 false 保持显式上限兼容） */
   autoRaiseOcrLimit?: boolean
   /** 自动临时放宽时的安全页数封顶（默认 200 页） */
   autoRaiseOcrCeiling?: number
@@ -59,7 +80,10 @@ export interface ParseResult {
   ocrPagesUsed: number
   pagesNeedingOcr: number[]
   fromCache: boolean
-  status: 'indexed' | 'ocr_capped' | 'error'
+  status: 'indexed' | 'ocr_capped' | 'ocr_deferred' | 'error'
+  pdfType?: string
+  /** 长文档目录树 JSON（≥4 个标题时生成，预留 Agentic 翻目录） */
+  tocJson?: string
   chunks: CachedChunk[]
   errorMsg?: string
   /** 非致命提示（如超上限已临时放宽页数自动识别） */
@@ -219,7 +243,8 @@ function readCacheRow(db: Database.Database, contentHash: string, opts: ParseOpt
     | { content_hash: string; ocr_pages: number; embed_model: string; updated_at: number; has_chunks: number }
     | undefined
   if (!meta) return null
-  if (opts.embed) {
+  const wantsEmbed = Boolean(opts.embed) && opts.allowEmbed !== false
+  if (wantsEmbed) {
     if (opts.embedModel && meta.embed_model !== opts.embedModel) return null
     if (!meta.has_chunks) return null
   }
@@ -476,9 +501,31 @@ interface ParsedContent {
   markdown: string
   ocrPagesUsed: number
   pagesNeedingOcr: number[]
-  status: 'indexed' | 'ocr_capped'
+  status: 'indexed' | 'ocr_capped' | 'ocr_deferred'
+  pdfType?: string
   errorMsg?: string
   notice?: string
+}
+
+function resolveEffectiveOcrProvider(opts: ParseOptions): OcrProvider | null {
+  if (opts.ocrProvider) return opts.ocrProvider
+  if (hasConfiguredRapidOcr()) {
+    return createOcrProvider({ visionFallback: opts.vision })
+  }
+  return null
+}
+
+function hasSevereEncodingIssue(text: string): boolean {
+  if (!text) return false
+  let bad = 0
+  let nonSpace = 0
+  for (let i = 0; i < text.length; i++) {
+    const ch = text.charCodeAt(i)
+    if (ch <= 32) continue
+    nonSpace++
+    if (ch === 0xfffd) bad++
+  }
+  return bad >= 3 && bad / Math.max(1, nonSpace) > 0.05
 }
 
 interface UsageCounter {
@@ -515,12 +562,40 @@ async function parseImageSource(
   if (rawSize > maxImageBytes) {
     throw new Error(`图片超过大小上限（${maxImageBytes} 字节）`)
   }
-  if (typeof opts.vision !== 'function') {
-    throw new Error('未配置视觉模型，无法识别图片')
+  const ocrRunner = resolveEffectiveOcrProvider(opts)
+  if (!ocrRunner && typeof opts.vision !== 'function') {
+    throw new Error('未配置视觉模型或 RapidOCR，无法识别图片')
   }
   const buffer = await readSourceBuffer(source)
   const mimeType = ext === 'png' ? 'image/png' : ext === 'webp' ? 'image/webp' : 'image/jpeg'
-  const text = await opts.vision({
+  if (ocrRunner) {
+    try {
+      const rec = await ocrRunner.recognize({
+        imageBuffer: buffer,
+        mimeType,
+        prompt: VISION_IMAGE_PROMPT,
+        filename: basename(defaultRelPath(source, opts)),
+      })
+      return {
+        markdown: rec.text,
+        ocrPagesUsed: 0,
+        pagesNeedingOcr: [],
+        status: 'indexed',
+      }
+    } catch (err: any) {
+      if (isOcrDeferredError(err)) {
+        return {
+          markdown: '',
+          ocrPagesUsed: 0,
+          pagesNeedingOcr: [1],
+          status: 'ocr_deferred',
+          errorMsg: err.message,
+        }
+      }
+      throw err
+    }
+  }
+  const text = await opts.vision!({
     imageBase64: buffer.toString('base64'),
     mimeType,
     prompt: VISION_IMAGE_PROMPT,
@@ -662,32 +737,45 @@ async function parsePdfSource(
   let markdown = ''
   let pageMarkdowns: PdfPageMarkdown[] | null = null
   let pagesNeedingOcr: number[] = []
-  let buffer: Buffer | null = null
+  let pdfType: string | undefined
+  let buffer: Buffer | null = await readSourceBuffer(source)
 
-  // 优先走短命 C 进程 poppler（pdfinfo + pdftotext），主进程零 PDF Buffer 驻留、退出即归还 RSS
-  const usePoppler = source.kind === 'file' && Boolean(findPdftotextBinary())
-  if (usePoppler && source.kind === 'file') {
-    const extracted = await extractPdfWithPoppler(source.filePath)
-    markdown = extracted.markdown
-    pageMarkdowns = extracted.pageMarkdowns
-    pagesNeedingOcr = extracted.pagesNeedingOcr
-  } else {
-    // 回退路径：移除 processPdf + extractPagesMarkdown 双重全量解析，仅执行一次 extractPagesMarkdown
-    buffer = await readSourceBuffer(source)
-    try {
-      const pageResult = extractPagesMarkdown(buffer)
-      const pages = pageResult?.pages ?? []
-      pageMarkdowns = pages.map((p) => ({
-        page: Number(p.page),
-        markdown: String(p.markdown ?? ''),
-        needsOcr: Boolean(p.needsOcr),
+  // Phase 2：优先用 @firecrawl/pdf-inspector 做 10–50ms 异步预检与逐页选择性 OCR 分流
+  let inspectorSucceeded = false
+  try {
+    const cls = await classifyPdfAsync(buffer)
+    pdfType = cls?.pdfType ? String(cls.pdfType) : undefined
+    const clsNeed = normalizePageNumbers((cls?.pagesNeedingOcr ?? []).map((n) => Number(n) + 1))
+
+    if (pdfType === 'Scanned' || pdfType === 'ImageBased') {
+      // 纯扫描/图片型 PDF：先用预检页数直接决定是否跳过/熔断 OCR，零多余全文抽取
+      const totalPages = Math.max(1, Number(cls?.pageCount) || clsNeed.length || 1)
+      pageMarkdowns = Array.from({ length: totalPages }, (_, i) => ({
+        page: i,
+        markdown: '',
+        needsOcr: true,
       }))
-      pagesNeedingOcr = normalizePageNumbers(pageResult?.pagesNeedingOcr)
-      if (pagesNeedingOcr.length === 0) {
-        pagesNeedingOcr = normalizePageNumbers(
-          pageMarkdowns.filter((p) => p.needsOcr).map((p) => p.page + 1),
-        )
-      }
+      pagesNeedingOcr = clsNeed.length > 0 ? clsNeed : Array.from({ length: totalPages }, (_, i) => i + 1)
+      markdown = ''
+      inspectorSucceeded = true
+    } else {
+      // TextBased / Mixed：在 libuv 线程池抽取保留多栏顺序与双模式表格的 Markdown
+      const pageResult = await extractPagesMarkdownAsync(buffer)
+      const pages = pageResult?.pages ?? []
+      pageMarkdowns = pages.map((p) => {
+        const md = String(p.markdown ?? '')
+        const badEnc = !p.needsOcr && hasSevereEncodingIssue(md)
+        return {
+          page: Number(p.page),
+          markdown: md,
+          needsOcr: Boolean(p.needsOcr) || badEnc,
+        }
+      })
+      const extractedNeed = normalizePageNumbers(pageResult?.pagesNeedingOcr)
+      const flaggedNeed = normalizePageNumbers(
+        pageMarkdowns.filter((p) => p.needsOcr).map((p) => p.page + 1),
+      )
+      pagesNeedingOcr = normalizePageNumbers([...clsNeed, ...extractedNeed, ...flaggedNeed])
       markdown = pageMarkdowns
         .map((p) => p.markdown.trim())
         .filter(Boolean)
@@ -696,34 +784,66 @@ async function parsePdfSource(
       if (!markdown && typeof (pageResult as any)?.markdown === 'string') {
         markdown = String((pageResult as any).markdown)
       }
-    } catch (pageErr: any) {
-      const pageMsg = String(pageErr?.message ?? pageErr)
-      if (pageErr?.code === 'encrypted' || /encrypt|password/i.test(pageMsg)) {
-        throw new Error(`PDF 已加密，无法解析：${pageMsg}`)
-      }
+      inspectorSucceeded = true
+    }
+  } catch (inspErr: any) {
+    const inspMsg = String(inspErr?.message ?? inspErr)
+    if (inspErr?.code === 'encrypted' || /encrypt|password/i.test(inspMsg)) {
+      throw new Error(`PDF 已加密，无法解析：${inspMsg}`)
+    }
+  }
+
+  if (!inspectorSucceeded) {
+    // 兼容回退：pdf-inspector 失败时尝试 poppler（pdftotext），再退回同步 processPdf
+    if (source.kind === 'file' && findPdftotextBinary()) {
+      buffer = null
+      const extracted = await extractPdfWithPoppler(source.filePath)
+      markdown = extracted.markdown
+      pageMarkdowns = extracted.pageMarkdowns
+      pagesNeedingOcr = extracted.pagesNeedingOcr
+    } else {
       try {
-        const result = processPdf(buffer)
-        markdown = String(result.markdown ?? '')
-      } catch (err: any) {
-        const message = String(err?.message ?? err)
-        if (err?.code === 'encrypted' || /encrypt|password/i.test(message)) {
-          throw new Error(`PDF 已加密，无法解析：${message}`)
+        const pageResult = extractPagesMarkdown(buffer!)
+        const pages = pageResult?.pages ?? []
+        pageMarkdowns = pages.map((p) => ({
+          page: Number(p.page),
+          markdown: String(p.markdown ?? ''),
+          needsOcr: Boolean(p.needsOcr) || hasSevereEncodingIssue(String(p.markdown ?? '')),
+        }))
+        pagesNeedingOcr = normalizePageNumbers([
+          ...(pageResult?.pagesNeedingOcr ?? []),
+          ...pageMarkdowns.filter((p) => p.needsOcr).map((p) => p.page + 1),
+        ])
+        markdown = pageMarkdowns.map((p) => p.markdown.trim()).filter(Boolean).join('\n\n').trim()
+      } catch (pageErr: any) {
+        const pageMsg = String(pageErr?.message ?? pageErr)
+        if (pageErr?.code === 'encrypted' || /encrypt|password/i.test(pageMsg)) {
+          throw new Error(`PDF 已加密，无法解析：${pageMsg}`)
         }
-        throw new Error(`PDF 解析失败：${message}`)
-      }
-      try {
-        const cls = classifyPdf(buffer)
-        // classifyPdf 返回 0-indexed，统一转 1-indexed
-        pagesNeedingOcr = normalizePageNumbers((cls?.pagesNeedingOcr ?? []).map((n) => Number(n) + 1))
-      } catch {
-        pagesNeedingOcr = []
+        try {
+          const result = processPdf(buffer!)
+          markdown = String(result.markdown ?? '')
+          pdfType = result.pdfType ? String(result.pdfType) : pdfType
+        } catch (err: any) {
+          const message = String(err?.message ?? err)
+          if (err?.code === 'encrypted' || /encrypt|password/i.test(message)) {
+            throw new Error(`PDF 已加密，无法解析：${message}`)
+          }
+          throw new Error(`PDF 解析失败：${message}`)
+        }
+        try {
+          const cls = classifyPdf(buffer!)
+          pagesNeedingOcr = normalizePageNumbers((cls?.pagesNeedingOcr ?? []).map((n) => Number(n) + 1))
+        } catch {
+          pagesNeedingOcr = []
+        }
       }
     }
   }
 
   if (pagesNeedingOcr.length === 0) {
     buffer = null
-    return { markdown, ocrPagesUsed: 0, pagesNeedingOcr: [], status: 'indexed' }
+    return { markdown, ocrPagesUsed: 0, pagesNeedingOcr: [], status: 'indexed', pdfType }
   }
 
   const ocrTexts = new Map<number, string>()
@@ -731,14 +851,16 @@ async function parsePdfSource(
   let usedToday = 0
   let today = localDateString(opts.nowMs ?? Date.now())
   let failureReason: string | null = null
+  let ocrDeferred = false
   let customRenderEmpty = false
   let ocrSettings: OcrSettings | null = null
   const allowCloudOcr = opts.allowCloudOcr === true
-  const canOcr = allowCloudOcr && typeof opts.vision === 'function'
+  const ocrRunner = resolveEffectiveOcrProvider(opts)
+  const canOcr = allowCloudOcr && (Boolean(ocrRunner) || typeof opts.vision === 'function')
   if (!allowCloudOcr) {
     failureReason = '该空间已关闭云端识字（允许云端识字=关）'
-  } else if (typeof opts.vision !== 'function') {
-    failureReason = '未配置视觉识字模型，无法识别扫描页/电子票据图片文字'
+  } else if (!ocrRunner && typeof opts.vision !== 'function') {
+    failureReason = '未配置视觉识字模型或 RapidOCR，无法识别扫描页/电子票据图片文字'
   }
 
   if (canOcr) {
@@ -828,12 +950,27 @@ async function parsePdfSource(
           }
           let text: string
           try {
-            text = await opts.vision!({
-              imageBase64: image.toString('base64'),
-              mimeType: 'image/png',
-              prompt: VISION_PDF_PAGE_PROMPT,
-            })
+            if (ocrRunner) {
+              const rec = await ocrRunner.recognize({
+                imageBuffer: image,
+                mimeType: 'image/png',
+                prompt: VISION_PDF_PAGE_PROMPT,
+                filename: `page-${pageNo}.png`,
+              })
+              text = rec.text
+            } else {
+              text = await opts.vision!({
+                imageBase64: image.toString('base64'),
+                mimeType: 'image/png',
+                prompt: VISION_PDF_PAGE_PROMPT,
+              })
+            }
           } catch (err: any) {
+            if (isOcrDeferredError(err)) {
+              ocrDeferred = true
+              failureReason = err.message
+              break // RapidOCR 端点暂不可达：停止后续页并标 ocr_deferred（不计毒丸）
+            }
             const raw = String(err?.message ?? err ?? '').replace(/\s+/g, ' ').trim()
             const shortErr = (raw || '未知错误').slice(0, 160)
             failureReason = `视觉识字调用失败：${shortErr}`
@@ -855,7 +992,11 @@ async function parsePdfSource(
     }
     usage.ocrPagesUsed = used
     const allDone = pagesNeedingOcr.every((p) => ocrTexts.has(p))
-    const status: ParsedContent['status'] = allDone ? 'indexed' : 'ocr_capped'
+    const status: ParsedContent['status'] = allDone
+      ? 'indexed'
+      : ocrDeferred
+        ? 'ocr_deferred'
+        : 'ocr_capped'
     let errorMsg: string | undefined
     if (!allDone) {
       if (!failureReason && !customRenderEmpty) {
@@ -874,6 +1015,7 @@ async function parsePdfSource(
       ocrPagesUsed: used,
       pagesNeedingOcr,
       status,
+      pdfType,
       ...(errorMsg ? { errorMsg } : {}),
       ...(autoRaiseNotice ? { notice: autoRaiseNotice } : {}),
     }
@@ -884,7 +1026,11 @@ async function parsePdfSource(
   }
   usage.ocrPagesUsed = used
   const allDone = pagesNeedingOcr.every((p) => ocrTexts.has(p))
-  const status: ParsedContent['status'] = allDone ? 'indexed' : 'ocr_capped'
+  const status: ParsedContent['status'] = allDone
+    ? 'indexed'
+    : ocrDeferred
+      ? 'ocr_deferred'
+      : 'ocr_capped'
   let errorMsg: string | undefined
   if (!allDone) {
     if (!failureReason && !customRenderEmpty) {
@@ -910,6 +1056,7 @@ async function parsePdfSource(
     ocrPagesUsed: used,
     pagesNeedingOcr,
     status,
+    pdfType,
     ...(errorMsg ? { errorMsg } : {}),
   }
 }
@@ -957,9 +1104,10 @@ async function buildChunks(
     embed_dim: 0,
   }))
 
-  if (opts.embed && chunks.length > 0) {
+  const wantsEmbed = Boolean(opts.embed) && opts.allowEmbed !== false
+  if (wantsEmbed && chunks.length > 0) {
     try {
-      const vectors = await opts.embed(chunks.map((c) => c.context_text))
+      const vectors = await opts.embed!(chunks.map((c) => c.context_text))
       if (Array.isArray(vectors) && vectors.length === chunks.length) {
         for (let i = 0; i < chunks.length; i++) {
           const rawVec = vectors[i] as any
@@ -986,6 +1134,48 @@ async function parseWithHash(
   if (db) {
     const row = readCacheRow(db, contentHash, opts)
     if (row) {
+      let cachedChunks = hydrateCachedChunks(
+        contentHash,
+        row.embed_model ?? '',
+        parseCachedChunks(row.chunks_json),
+      )
+      if (opts.departmentName || opts.spaceName || opts.contextNote) {
+        cachedChunks = applyChunkContextPrefix(cachedChunks, {
+          relPath: defaultRelPath(source, opts),
+          title: defaultTitle(source, opts),
+          mtimeDate: opts.mtimeDate ?? '',
+          departmentName: opts.departmentName,
+          spaceName: opts.spaceName,
+          contextNote: opts.contextNote,
+        })
+      }
+      const wantsEmbed = Boolean(opts.embed) && opts.allowEmbed !== false
+      if (wantsEmbed && cachedChunks.some((c) => !c.embedding)) {
+        // 内存 chunkMemo（32 条）淘汰后优先从 kb_chunks 复用同 content_hash 已有向量，避免写入空向量覆盖 kb_chunk_vec
+        const hydrated = hydrateChunkEmbeddingsFromDb(db, contentHash, cachedChunks)
+        cachedChunks = hydrated.chunks
+        if (hydrated.missingIndexes.length > 0 && opts.embed) {
+          try {
+            const missingTexts = hydrated.missingIndexes.map((idx) => cachedChunks[idx].context_text)
+            const vectors = await opts.embed(missingTexts)
+            if (Array.isArray(vectors) && vectors.length === hydrated.missingIndexes.length) {
+              for (let k = 0; k < hydrated.missingIndexes.length; k++) {
+                const rawVec = vectors[k] as any
+                if (!Array.isArray(rawVec) && !(rawVec instanceof Float32Array)) continue
+                const normalized = toFloat32Normalized(rawVec as number[])
+                if (normalized.length === 0) continue
+                const target = cachedChunks[hydrated.missingIndexes[k]]
+                target.embedding = float32ToBase64(normalized)
+                target.embed_dim = normalized.length
+              }
+              rememberChunks(contentHash, row.embed_model ?? (opts.embedModel ?? ''), cachedChunks)
+            }
+          } catch {
+            /* 补向量失败时保留已有向量与文本切片 */
+          }
+        }
+      }
+      const cachedToc = extractMarkdownToc(row.parsed_md)
       return {
         contentHash,
         markdown: row.parsed_md,
@@ -993,11 +1183,8 @@ async function parseWithHash(
         pagesNeedingOcr: [],
         fromCache: true,
         status: 'indexed',
-        chunks: hydrateCachedChunks(
-          contentHash,
-          row.embed_model ?? '',
-          parseCachedChunks(row.chunks_json),
-        ),
+        ...(cachedToc.length >= 4 ? { tocJson: JSON.stringify(cachedToc) } : {}),
+        chunks: cachedChunks,
       }
     }
   }
@@ -1013,7 +1200,12 @@ async function parseWithHash(
       contentMd: parsed.markdown,
       relPath: defaultRelPath(source, opts),
       mtimeDate: opts.mtimeDate ?? '',
+      departmentName: opts.departmentName,
+      spaceName: opts.spaceName,
+      contextNote: opts.contextNote,
     })
+    const tocEntries = extractMarkdownToc(parsed.markdown)
+    const tocJson = tocEntries.length >= 4 ? JSON.stringify(tocEntries) : ''
     const chunks = await buildChunks(drafts, opts)
 
     if (db && parsed.status === 'indexed') {
@@ -1023,7 +1215,7 @@ async function parseWithHash(
         parsed.markdown,
         parsed.ocrPagesUsed,
         chunks,
-        opts.embed ? (opts.embedModel ?? '') : '',
+        opts.embed && opts.allowEmbed !== false ? (opts.embedModel ?? '') : '',
         nowMs,
       )
     }
@@ -1035,6 +1227,8 @@ async function parseWithHash(
       pagesNeedingOcr: parsed.pagesNeedingOcr,
       fromCache: false,
       status: parsed.status,
+      pdfType: parsed.pdfType,
+      ...(tocJson ? { tocJson } : {}),
       chunks,
       ...(parsed.errorMsg ? { errorMsg: parsed.errorMsg } : {}),
       ...(parsed.notice ? { notice: parsed.notice } : {}),

@@ -344,6 +344,9 @@ describe('FTS5 + 向量召回 RRF 融合', () => {
       const vr = vecRank.get(id)
       if (fr !== undefined) score += 1 / (rrfK + fr)
       if (vr !== undefined) score += 1 / (rrfK + vr)
+      const bestRank = Math.min(fr ?? Number.POSITIVE_INFINITY, vr ?? Number.POSITIVE_INFINITY)
+      if (bestRank === 1) score += 0.05
+      else if (bestRank <= 3) score += 0.02
       return score
     }
     expectSortedByRrf(hits, expectedScore)
@@ -371,7 +374,10 @@ describe('FTS5 + 向量召回 RRF 融合', () => {
     expect(ftsOnly.length).toBe(3)
     expect(ftsOnly.every((h) => h.vecRank === null)).toBe(true)
     expect(ftsOnly.every((h) => h.ftsRank !== null)).toBe(true)
-    expectSortedByRrf(ftsOnly, (id) => 1 / (rrfK + (ftsRank.get(id) as number)))
+    expectSortedByRrf(ftsOnly, (id) => {
+      const r = ftsRank.get(id) as number
+      return 1 / (rrfK + r) + (r === 1 ? 0.05 : r <= 3 ? 0.02 : 0)
+    })
 
     // 缺失 FTS 通道（空查询）：仅向量召回
     const vecOnly = hybridSearch(db, {
@@ -385,7 +391,10 @@ describe('FTS5 + 向量召回 RRF 融合', () => {
     expect(vecOnly.length).toBe(4)
     expect(vecOnly.every((h) => h.ftsRank === null)).toBe(true)
     expect(vecOnly.every((h) => h.vecRank !== null)).toBe(true)
-    expectSortedByRrf(vecOnly, (id) => 1 / (rrfK + (vecRank.get(id) as number)))
+    expectSortedByRrf(vecOnly, (id) => {
+      const r = vecRank.get(id) as number
+      return 1 / (rrfK + r) + (r === 1 ? 0.05 : r <= 3 ? 0.02 : 0)
+    })
     expect(vecOnly[0].chunk_id).toBe(idA)
 
     // 双空输入返回空

@@ -176,6 +176,19 @@ function sigmoid(x: number): number {
   return e / (1 + e)
 }
 
+// 统一将不同精排模型分数归一化到 [0, 1] 区间；若原始输出越界（如原始 logit）则经 sigmoid 映射
+export function normalizeRerankScores(results: RerankCallResult[]): RerankCallResult[] {
+  if (!Array.isArray(results) || results.length === 0) return []
+  const hasOutOfUnit = results.some(
+    (r) => !Number.isFinite(r.score) || r.score < 0 || r.score > 1,
+  )
+  return results.map((r) => {
+    const raw = Number.isFinite(r.score) ? r.score : 0
+    const normalized = hasOutOfUnit ? sigmoid(raw) : Math.max(0, Math.min(1, raw))
+    return { index: r.index, score: normalized }
+  })
+}
+
 function pickScore(item: any, protocol: RerankProtocol): number {
   if (protocol === 'nvidia') {
     if (item?.logit !== undefined && item?.logit !== null) {
@@ -239,9 +252,10 @@ function parseRerankPayload(
   }
   if (byIndex.size === 0) return null
 
-  return Array.from(byIndex.entries())
-    .map(([index, score]) => ({ index, score }))
-    .sort((a, b) => b.score - a.score || a.index - b.index)
+  const normalized = normalizeRerankScores(
+    Array.from(byIndex.entries()).map(([index, score]) => ({ index, score })),
+  )
+  return normalized.sort((a, b) => b.score - a.score || a.index - b.index)
 }
 
 function canRetryRerankStatus(status: number): boolean {

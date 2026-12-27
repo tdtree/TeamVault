@@ -18,6 +18,7 @@ export interface IgnoreRules {
 }
 
 export const IGNORE_FILE_NAME = '.vaultignore'
+export const RAG_IGNORE_FILE_NAME = '.ragignore'
 
 // 默认忽略：Office/CAD 临时锁文件 / 系统垃圾文件 / NAS 系统目录 / 依赖与版本库目录 / 规则文件自身
 // 注意：`.dwg` 是工程设计图纸，绝不可忽略（仅忽略 .dwl/.dwl2 等 CAD 临时锁文件）
@@ -28,6 +29,7 @@ export const DEFAULT_IGNORE_PATTERNS = [
   'node_modules/',
   '.git/',
   '.vaultignore',
+  '.ragignore',
   // NAS（群晖/威联通/铁威马）系统与缩略图目录
   '@eaDir/',
   '@thumbnail/',
@@ -159,6 +161,93 @@ export function loadIgnoreRules(rootDir: string): IgnoreRules {
     sourcePath,
     rules: [...defaultRules(), ...userRules],
   }
+}
+
+// 加载 .ragignore（命中后降级为 L1 meta_only，仍保留在 indexed_files 供 Ctrl+K 搜索）
+export function loadRagIgnoreRules(rootDir: string): IgnoreRules {
+  const sourcePath = join(rootDir, RAG_IGNORE_FILE_NAME)
+  const userRules: IgnoreRule[] = []
+  if (existsSync(sourcePath)) {
+    try {
+      const text = readFileSync(sourcePath, 'utf8').replace(/^\uFEFF/, '')
+      userRules.push(...parseIgnoreRulesText(text))
+    } catch {
+      /* .ragignore 读取失败时不阻断扫描 */
+    }
+  }
+  return {
+    rootDir,
+    sourcePath,
+    rules: userRules,
+  }
+}
+
+// 将无反选(!)的正向忽略规则转换为 Rust tv-worker 可用的 --exclude-glob 参数；
+// 若存在任意 ! 反选规则则返回空数组，交由 Node 端 isIgnored 做完整语义判定，避免误剪枝
+const WORKER_BUILTIN_IGNORED_DIRS = new Set([
+  '@eadir',
+  '#recycle',
+  '.git',
+  'node_modules',
+  '__macosx',
+  '$recycle.bin',
+  'system volume information',
+])
+
+const WORKER_BUILTIN_IGNORED_FILES = new Set([
+  '~$*',
+  '.ds_store',
+  'thumbs.db',
+  'desktop.ini',
+  '*.tmp',
+  '*.temp',
+  '*.bak',
+  '*.part',
+  '*.crdownload',
+  '*.dwl',
+  '*.dwl2',
+])
+
+export function toWorkerExcludeGlobs(ignoreRules: IgnoreRules, maxGlobs = 64): string[] {
+  const rules = ignoreRules?.rules ?? []
+  if (rules.length === 0) return []
+  // 任何反选规则都可能拯救被父目录命中的子文件，此时跳过下推保证 100% 语义正确
+  if (rules.some((r) => r.negated)) return []
+
+  const out: string[] = []
+  const seen = new Set<string>()
+  const push = (glob: string): void => {
+    const clean = glob.trim()
+    if (!clean || seen.has(clean) || out.length >= maxGlobs) return
+    seen.add(clean)
+    out.push(clean)
+  }
+
+  for (const rule of rules) {
+    const pat = String(rule.pattern ?? '').replace(/^\/+|\/+$/g, '')
+    if (!pat) continue
+    const lower = pat.toLowerCase()
+    if (rule.dirOnly && !rule.anchored && !pat.includes('/') && WORKER_BUILTIN_IGNORED_DIRS.has(lower)) {
+      continue
+    }
+    if (!rule.dirOnly && !rule.anchored && !pat.includes('/') && WORKER_BUILTIN_IGNORED_FILES.has(lower)) {
+      continue
+    }
+    if (rule.dirOnly) {
+      if (rule.anchored || pat.includes('/')) {
+        push(pat)
+        push(`${pat}/**`)
+      } else {
+        push(`**/${pat}`)
+        push(`**/${pat}/**`)
+      }
+    } else if (rule.anchored || pat.includes('/')) {
+      push(pat)
+    } else {
+      push(`**/${pat}`)
+    }
+  }
+  return out
 }
 
 function ruleMatches(rule: IgnoreRule, relPath: string, isDir: boolean): boolean {

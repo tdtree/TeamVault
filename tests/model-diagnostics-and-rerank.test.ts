@@ -1116,21 +1116,21 @@ describe('model-diagnostics · 检索精排模型（可选）与失败降级', (
     expect(call.headers.Authorization).toBe(`Bearer ${EMBED_SHARED_KEY}`)
     expect(call.body.model).toBe('rerank-model-same')
     expect(call.body.query).toBe(query)
-    expect(call.body.top_n).toBe(3)
+    // Position-Aware Blending 需对整个候选池打分后再按 rerank_top_n 截断
+    expect(call.body.top_n).toBe(8)
     expect(Object.keys(call.body).sort()).toEqual(['documents', 'model', 'query', 'top_n'])
     expect(Array.isArray(call.body.documents)).toBe(true)
     expect(call.body.documents.length).toBe(8)
     expect(call.body.documents).toContain(targetHit.content)
 
-    // 数量受 top_n 限制（3），排序被精排分数覆盖
+    // Phase 3 Position-Aware Blending：数量受 top_n 限制（3）；RRF #1 精确命中受 0.75/0.25 权重强保护，语义高分目标保留在前 3 且带 rerank_score
     expect(hits.length).toBe(3)
-    expect(hits[0].chunk_id).toBe(targetHit.chunk_id)
-    expect(hits[0].score).toBeCloseTo(0.99, 6)
-    expect(hits[1].chunk_id).toBe(topHit.chunk_id)
-    expect(hits[1].score).toBeCloseTo(0.51, 6)
-    expect(hits[2].chunk_id).toBe(midHit.chunk_id)
-    expect(hits[2].score).toBeCloseTo(0.27, 6)
-    expect(hits[0].chunk_id).not.toBe(baseline[0].chunk_id)
+    expect(hits[0].chunk_id).toBe(topHit.chunk_id)
+    expect(hits[0].rerank_score).toBeCloseTo(0.51, 6)
+    expect(hits[0].score).toBeCloseTo(0.75 * 1 + 0.25 * 0.51, 6)
+    const rerankedTarget = hits.find((h) => h.chunk_id === targetHit.chunk_id)
+    expect(rerankedTarget).toBeTruthy()
+    expect(rerankedTarget!.rerank_score).toBeCloseTo(0.99, 6)
 
     // 命中项仍保留 ±1 相邻切片窗口扩展
     const rows = w.db
@@ -1141,9 +1141,9 @@ describe('model-diagnostics · 检索精排模型（可选）与失败降级', (
     const next = rows.find((r) => Number(r.chunk_index) === ci + 1)
     expect(prev).toBeTruthy()
     expect(next).toBeTruthy()
-    expect(hits[0].expanded_context).toContain(targetHit.content)
-    expect(hits[0].expanded_context).toContain(prev!.content)
-    expect(hits[0].expanded_context).toContain(next!.content)
+    expect(rerankedTarget!.expanded_context).toContain(targetHit.content)
+    expect(rerankedTarget!.expanded_context).toContain(prev!.content)
+    expect(rerankedTarget!.expanded_context).toContain(next!.content)
   })
 
   it('same=0 使用独立 rerank_base_url 与 rerank_api_key，URL 不重复拼接', async () => {
@@ -1193,9 +1193,11 @@ describe('model-diagnostics · 检索精排模型（可选）与失败降级', (
     expect(call.headers.Authorization).toBe(`Bearer ${OWN_KEY}`)
     expect(call.headers.Authorization).not.toBe(`Bearer ${EMBED_KEY2}`)
     expect(call.body.model).toBe('rerank-model-own')
-    expect(call.body.top_n).toBe(2)
+    // Position-Aware Blending 需对整个候选池打分后再截断 top_n
+    expect(call.body.top_n).toBe(call.body.documents.length)
     expect(hits.length).toBe(1)
-    expect(hits[0].score).toBeCloseTo(0.77, 6)
+    expect(hits[0].rerank_score).toBeCloseTo(0.77, 6)
+    expect(hits[0].score).toBeCloseTo(0.75 * 1 + 0.25 * 0.77, 6)
   })
 
   it('超时与 HTTP 500 均静默回退 RRF，rerank_enabled=0 时不发起任何请求', async () => {

@@ -32,9 +32,15 @@ function rowHtml(it, i){
       + (it.isLatest !== false ? '最新版' : '历史归档') + (it.versionLabel ? (' ' + esc(it.versionLabel)) : '') + '</span>';
   }
   var sizeTag = Number(it.size) > 0 ? '<span class="tv-muted tv-search-meta">' + esc(X.bytesText(it.size)) + '</span>' : '';
+  var lvlTag = '';
+  var lvlBtn = '';
+  if (it.kind === 'indexed_file' && Number(it.spaceId) > 0) {
+    if (TV.indexLevelBadge) lvlTag = TV.indexLevelBadge(it.effectiveIndexLevel, it.parseStatus, it.indexLevelOverride);
+    lvlBtn = '<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-si-lvl="' + i + '">级别</button>';
+  }
   return '<div class="tv-explorer-row' + (i === ST.active ? ' selected' : '') + '" data-si="' + i + '">'
     + '<b style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + esc(title) + '</b>'
-    + kindTag + verTag + sizeTag + '</div>'
+    + lvlTag + kindTag + verTag + sizeTag + lvlBtn + '</div>'
     + (sub ? '<div class="tv-muted" style="padding:0 10px 4px 10px;font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + esc(sub) + '</div>' : '');
 }
 function updateMeta(){
@@ -202,6 +208,17 @@ function open(){
     box.onclick = function(ev){
       var t = ev.target;
       if(!t || !t.closest) return;
+      var lb = t.closest('[data-si-lvl]');
+      if(lb && TV.openFileLevelModal){
+        var idx = Number(lb.getAttribute('data-si-lvl')) || 0;
+        var it = ST.items[idx];
+        if(it) TV.openFileLevelModal({
+          spaceId: Number(it.spaceId || 0), fileId: Number(it.id || 0), name: String(it.title || ''),
+          level: String(it.effectiveIndexLevel || ''), parseStatus: String(it.parseStatus || ''),
+          override: it.indexLevelOverride || '', onDone: function(){ runSearch(); }
+        });
+        return;
+      }
       var row = t.closest('[data-si]');
       if(!row) return;
       setActive(Number(row.getAttribute('data-si')) || 0);

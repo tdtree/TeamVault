@@ -836,14 +836,14 @@ describe('.vaultignore 规则与压缩包安全', () => {
 
 function insertSpace(
   db: Database.Database,
-  input: { code: string; name: string; hostPath: string; mode?: string; allowOcr?: number },
+  input: { code: string; name: string; hostPath: string; mode?: string; allowOcr?: number; indexMode?: string },
 ): number {
   const info = db
     .prepare(
-      `INSERT INTO mount_spaces (code, name, host_mount_path, lan_path_prefix, ingest_mode, inbox_hints, allow_cloud_ocr, enabled, last_scan_at, created_at)
-       VALUES (?, ?, ?, '', ?, 'contract,invoice,payment,quote,expiration', ?, 1, 0, ?)`,
+      `INSERT INTO mount_spaces (code, name, host_mount_path, lan_path_prefix, ingest_mode, inbox_hints, allow_cloud_ocr, enabled, last_scan_at, created_at, index_mode, auto_promote_by_tag, allow_image_ocr)
+       VALUES (?, ?, ?, '', ?, 'contract,invoice,payment,quote,expiration', ?, 1, 0, ?, ?, 1, 1)`,
     )
-    .run(input.code, input.name, input.hostPath, input.mode ?? 'kb_only', input.allowOcr ?? 1, Date.now())
+    .run(input.code, input.name, input.hostPath, input.mode ?? 'kb_only', input.allowOcr ?? 1, Date.now(), input.indexMode ?? 'full_rag')
   return Number(info.lastInsertRowid)
 }
 
@@ -1095,9 +1095,9 @@ describe('NAS 扫描器', () => {
     expect(received.length).toBe(2)
     expect(listDocuments(db, { space_id: kbSpace }).length).toBe(1)
 
-    // 回调返回 skipped 时计入 skipped
+    // 回调返回 skipped 时计入 skipped（使用命中白名单标签的合同文件名）
     const dirSkip = makeTempDir('tv-skip')
-    writeFileAt(dirSkip, 'dup.md', '# 重复文件')
+    writeFileAt(dirSkip, '重复合同.md', '# 重复合同文件')
     const skipSpace = insertSpace(db, { code: 'skip_space', name: '重复空间', hostPath: dirSkip, mode: 'both' })
     const rSkip = await scanSpace(db, skipSpace, {
       onLedgerCandidate: async () => ({ skipped: true, draftId: 99 }),

@@ -1469,6 +1469,9 @@ describe('Phase 3 · NAS 三模式扫描与自动草稿', () => {
       host_mount_path: scanDir,
       ingest_mode: 'both',
     })
+    w.db
+      .prepare(`UPDATE mount_spaces SET index_mode = 'full_rag', allow_cloud_ocr = 1, allow_image_ocr = 1 WHERE id = ?`)
+      .run(spaceId)
     w.llmState.visionHandler = () =>
       '# IMG-NAS-OCR\n报价单：客户 图片报价客户，产品 设备A，金额 9900.00 元，日期 2026-05-20'
     w.llmState.extractHandler = (messages) => {
