@@ -8,6 +8,7 @@ import { settingsModelsJs } from './settings-models.js'
 import { settingsMonitorJs } from './settings-monitor.js'
 import { settingsDeptsJs } from './settings-depts.js'
 import { settingsUserDeptsJs } from './settings-user-depts.js'
+import { settingsRegisterJs } from './settings-register.js'
 
 const settingsCoreJs = String.raw`
 (function(){
@@ -32,6 +33,7 @@ var ST_HTML='<div class="tv-card" id="stNotice" hidden style="margin-bottom:10px
  +'<div class="tv-row" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><b>成员与权限</b>'
  +'<span class="tv-muted">一屏勾选每个账号可访问的资料空间与 5 项功能开关，保存后立即生效</span><span style="flex:1"></span>'
  +'<button type="button" class="tv-btn tv-btn-primary" id="stUserAdd">+ 新增成员</button></div>'
+ +'<div id="stRegPolicyBox" style="margin-top:8px"></div>'
  +'<div style="overflow-x:auto;margin-top:8px"><table class="tv-table"><thead><tr>'
  +'<th>成员</th><th>用户名</th><th>状态</th><th>功能权限</th><th>可访问空间</th><th>操作</th></tr></thead><tbody id="stUserBody"></tbody></table></div></div>'
  +'<div class="tv-card st-admin" id="stAiCard" style="margin-bottom:10px"></div>'
@@ -80,11 +82,13 @@ function stUserRowHtml(u){
     var sp=(stState.spaces||[]).filter(function(s){return Number(s.id)===Number(id)})[0];
     return sp?String(sp.name||sp.code||id):('空间 #'+id);
   });
+  var isPend=Number(u.pending_approval)===1;
   var html='<tr><td><b>'+esc(u.display_name||u.username||'')+'</b></td><td>'+esc(u.username||'')+'</td>';
-  html+='<td><span class="tv-badge '+(Number(u.active)?'green':'red')+'">'+(Number(u.active)?'启用':'已停用')+'</span></td>';
+  html+='<td>'+(isPend?'<span class="tv-badge amber">待审核</span>':('<span class="tv-badge '+(Number(u.active)?'green':'red')+'">'+(Number(u.active)?'启用':'已停用')+'</span>'))+'</td>';
   html+='<td>'+(permNames.length?esc(permNames.join('、')):'<span class="tv-muted">仅基础权限</span>')+'</td>';
   html+='<td>'+(spaceNames.length?esc(spaceNames.join('、')):'<span class="tv-muted">未授权任何空间</span>')+'</td>';
-  html+='<td style="white-space:nowrap"><button type="button" class="tv-btn tv-btn-ghost" data-user-edit="'+esc(u.id)+'">编辑</button>'
+  html+='<td style="white-space:nowrap">'+(isPend?'<button type="button" class="tv-btn tv-btn-primary tv-btn-sm" data-user-approve="'+esc(u.id)+'">通过审核</button> ':'')
+    +'<button type="button" class="tv-btn tv-btn-ghost" data-user-edit="'+esc(u.id)+'">编辑</button>'
     +' <button type="button" class="tv-btn tv-btn-ghost" data-user-del="'+esc(u.id)+'">删除</button></td></tr>';
   return html;
 }
@@ -197,6 +201,8 @@ async function stRender(root){
   var body=$('#stUserBody');
   if(body)body.onclick=function(ev){
     var t=ev.target;
+    var ab=t&&t.closest?t.closest('[data-user-approve]'):null;
+    if(ab){stApproveUser(Number(ab.getAttribute('data-user-approve')),ab);return}
     var eb=t&&t.closest?t.closest('[data-user-edit]'):null;
     if(eb){
       var uid=Number(eb.getAttribute('data-user-edit'));
@@ -216,6 +222,7 @@ async function stRender(root){
     }
   };
   stLoadUsers();
+  if(typeof stLoadRegPolicy==='function')stLoadRegPolicy();
   stLoadSettings();
   if(typeof stLoadAiLedger==='function')stLoadAiLedger();
   stLoadBackups();
@@ -226,4 +233,4 @@ async function stRender(root){
 TV.registerView('settings',{render:function(root){return stRender(root)}});
 `
 
-export const settingsViewJs = [settingsCoreJs, settingsAdminJs, settingsModelsJs, settingsMonitorJs, settingsDeptsJs, settingsUserDeptsJs, '\n})();\n'].join('\n')
+export const settingsViewJs = [settingsCoreJs, settingsAdminJs, settingsModelsJs, settingsMonitorJs, settingsDeptsJs, settingsUserDeptsJs, settingsRegisterJs, '\n})();\n'].join('\n')

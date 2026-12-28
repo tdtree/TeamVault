@@ -1,5 +1,6 @@
 import { canAccessSpace, hasFeature, PERMISSION_DENIED_ERROR } from '../../auth/permissions.js'
 import { canAccessDepartment } from '../../departments/service.js'
+import { enqueueIngestJob } from '../../ingest-fs/job-queue.js'
 import {
   autoTagFiles,
   createCustomTag,
@@ -111,17 +112,30 @@ export function registerFileTagsRoutes(router: Router, _appCtx: AppContext): voi
     const sourceRef = asText(body?.sourceRef ?? body?.source_ref)
     if (!sourceRef) throw ctx.fail(400, '缺少 sourceRef')
     const rawTags = Array.isArray(body?.tagCodes ?? body?.tags) ? (body.tagCodes ?? body.tags) : []
-    const deptId = Number(body?.departmentId ?? body?.department_id) || null
-    const spaceId = Number(body?.spaceId ?? body?.space_id) || null
-    const nasMatch = /^nas:(\d+):/.exec(sourceRef)
+    let deptId = Number(body?.departmentId ?? body?.department_id) || null
+    let spaceId = Number(body?.spaceId ?? body?.space_id) || null
+    const nasMatch = /^nas:(\d+):(.+)$/.exec(sourceRef)
     const refSpaceId = nasMatch ? Number(nasMatch[1]) : null
+    const relPath = nasMatch ? String(nasMatch[2] ?? '').replace(/\\/g, '/').replace(/^\/+/, '') : ''
+    let spaceRow: { id: number; department_id: number | null; auto_promote_by_tag?: number; enabled?: number; host_mount_path?: string; ingest_mode?: string } | undefined
     if (refSpaceId !== null) {
       if (!canAccessSpace(ctx.db, user, refSpaceId)) throw ctx.fail(403, PERMISSION_DENIED_ERROR)
       if (spaceId !== null && spaceId !== refSpaceId) throw ctx.fail(400, 'sourceRef 与 spaceId 不一致')
+      spaceId = refSpaceId
+      spaceRow = ctx.db
+        .prepare(
+          `SELECT id, department_id, auto_promote_by_tag, enabled, host_mount_path, ingest_mode
+           FROM mount_spaces WHERE id = ?`,
+        )
+        .get(refSpaceId) as typeof spaceRow
+      if (!deptId && spaceRow?.department_id && Number(spaceRow.department_id) > 0) {
+        deptId = Number(spaceRow.department_id)
+      }
     }
     if (deptId && !canAccessDepartment(ctx.db, user, deptId)) throw ctx.fail(403, PERMISSION_DENIED_ERROR)
     if (spaceId && !canAccessSpace(ctx.db, user, spaceId)) throw ctx.fail(403, PERMISSION_DENIED_ERROR)
     try {
+      const now = ctx.nowMs()
       const saved = setFileTags(ctx.db, {
         sourceRef,
         title: asText(body?.title),
@@ -129,9 +143,47 @@ export function registerFileTagsRoutes(router: Router, _appCtx: AppContext): voi
         departmentId: deptId,
         tagCodes: rawTags.map(String),
         username: user.username,
-        now: ctx.nowMs(),
+        now,
       })
-      ctx.ok(saved)
+      let reindexQueued = false
+      if (spaceRow && relPath && Number(spaceRow.auto_promote_by_tag ?? 1) === 1) {
+        const idxFile = ctx.db
+          .prepare(
+            `SELECT id, index_level_override FROM indexed_files WHERE space_id = ? AND rel_path = ?`,
+          )
+          .get(Number(spaceRow.id), relPath) as
+          | { id: number; index_level_override?: string | null }
+          | undefined
+        if (idxFile && (idxFile.index_level_override === null || idxFile.index_level_override === undefined || idxFile.index_level_override === '')) {
+          ctx.db
+            .prepare(`UPDATE indexed_files SET parse_status = 'pending', updated_at = ? WHERE id = ?`)
+            .run(now, Number(idxFile.id))
+          if (Number(spaceRow.enabled) === 1 && String(spaceRow.host_mount_path ?? '').trim()) {
+            const existsJob = ctx.db
+              .prepare(
+                `SELECT id FROM ingest_jobs
+                 WHERE space_id = ? AND rel_path = ? AND job_type = 'file_reindex'
+                   AND status IN ('queued', 'running')
+                 LIMIT 1`,
+              )
+              .get(Number(spaceRow.id), relPath)
+            if (!existsJob) {
+              enqueueIngestJob(ctx.db, {
+                job_type: 'file_reindex',
+                space_id: Number(spaceRow.id),
+                department_id: deptId,
+                rel_path: relPath,
+                ingest_mode: String(spaceRow.ingest_mode ?? 'kb_only'),
+                created_by: user.username,
+                priority: 15,
+                nowMs: now,
+              })
+              reindexQueued = true
+            }
+          }
+        }
+      }
+      ctx.ok({ ...saved, spaceId, departmentId: deptId, reindexQueued })
     } catch (err: any) {
       throw ctx.fail(400, String(err?.message ?? '保存文件标签失败'))
     }

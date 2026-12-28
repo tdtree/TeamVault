@@ -1,9 +1,9 @@
 /**
- * 资料视图附：网页知识文档列表 / 新建 / 删除 / 载入示例模板。
- * 详情工作区（手写文档就地编辑、NAS 挂载资料只读预览、切片气泡）在 kb-doc-detail.ts。
- * 导出的 JS 片段被 kb.ts 拼进同一个闭包，直接复用 kb.ts 里的辅助函数与 kbState。
+ * 资料视图附：知识文档库列表 / 来源-部门-分类-关键词筛选 / 新建 / 删除 / 载入示例模板。
+ * 详情工作区（手写文档就地编辑、NAS 挂载资料只读预览、治理栏、切片过滤）在 kb-doc-detail.ts。
  */
 export const kbDocsJs = String.raw`
+var kbDocSearchTimer=null;
 function kbDocIsNas(d){
   if(!d)return false;
   if(d.indexed_file_id!==undefined&&d.indexed_file_id!==null&&d.indexed_file_id!=='')return true;
@@ -47,12 +47,30 @@ function kbDocSourceBadge(d){
   var src=String(d&&d.doc_source||'web');
   return src==='upload'?'<span class="tv-badge">零星上传</span>':'<span class="tv-badge blue">站内文档</span>';
 }
+function kbRefreshCatSelect(){
+  var sel=$('#kbDocCatFilter');if(!sel)return;
+  var cats=[];
+  (kbState.docs||[]).forEach(function(d){
+    var c=String(d&&d.category||'通用');
+    if(cats.indexOf(c)<0)cats.push(c);
+  });
+  var cur=String(kbState.docCatFilter||'');
+  if(cur&&cats.indexOf(cur)<0)cats.push(cur);
+  cats.sort();
+  var html='<option value="">全部分类</option>';
+  cats.forEach(function(c){
+    html+='<option value="'+esc(c)+'"'+(cur===c?' selected':'')+'>'+esc(c)+'</option>';
+  });
+  sel.innerHTML=html;
+}
 function kbDocItemHtml(d,manage){
   var isNas=kbDocIsNas(d);
   var active=Number(kbState.activeId)===Number(d.id);
+  var disabled=d.enabled!==undefined&&Number(d.enabled)===0;
   var pvAttr=(isNas&&d.source_path)?(' data-preview-ref="'+esc('nas:'+String(d.space_id||'')+':'+String(d.source_path))+'" data-preview-title="'+esc(d.title||'原件预览')+'"'):'';
   var html='<div class="tv-row tv-doc-row'+(active?' selected':'')+'" data-doc-open="'+esc(d.id)+'"'+pvAttr+' style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;padding:6px 8px;border-bottom:1px solid var(--border);cursor:pointer">';
   html+='<b style="flex:1;min-width:120px">'+esc(d.title||'未命名文档')+'</b>';
+  if(disabled)html+='<span class="tv-badge red">已停用</span>';
   html+='<span class="tv-badge">'+esc(d.category||'通用')+'</span>'+kbDocSourceBadge(d);
   html+='<span class="tv-muted">'+esc(String(d.chunk_count||0))+' 块</span>';
   if(manage&&!isNas&&d.editable!==false){
@@ -63,8 +81,11 @@ function kbDocItemHtml(d,manage){
 function kbRenderDocsList(){
   var box=$('#kbDocList');if(!box)return;
   var manage=can('can_manage_kb');
-  var rows=kbState.docs||[];
-  if(!rows.length){box.innerHTML='<p class="tv-muted" style="padding:8px">当前筛选下还没有站内文档或零星上传资料。点右上角「+ 新增文档」或「上传文件」。</p>';return}
+  var cat=String(kbState.docCatFilter||'');
+  var rows=(kbState.docs||[]).filter(function(d){
+    return !cat||String(d&&d.category||'通用')===cat;
+  });
+  if(!rows.length){box.innerHTML='<p class="tv-muted" style="padding:8px">当前筛选下没有匹配的知识文档。可切换来源筛选或点右上角「+ 新增文档」「上传文件」。</p>';return}
   var groups={},order=[];
   rows.forEach(function(d){
     var k=(d&&d.department_id&&Number(d.department_id)>0)?String(d.department_id):'public';
@@ -81,10 +102,14 @@ function kbRenderDocsList(){
 async function kbLoadDocs(){
   var box=$('#kbDocList');if(!box)return;
   try{
-    var qs=['doc_source=non_nas'];
+    var qs=[];
+    if(kbState.docSourceFilter)qs.push('doc_source='+encodeURIComponent(kbState.docSourceFilter));
     if(kbState.docDeptFilter)qs.push('department_id='+encodeURIComponent(kbState.docDeptFilter));
-    var rows=(await TV.api('GET','/api/kb/docs?'+qs.join('&')))||[];
+    if(kbState.docSearch)qs.push('search='+encodeURIComponent(kbState.docSearch));
+    var url='/api/kb/docs'+(qs.length?('?'+qs.join('&')):'');
+    var rows=(await TV.api('GET',url))||[];
     kbState.docs=rows;
+    kbRefreshCatSelect();
     if(kbState.activeId&&!rows.some(function(d){return Number(d.id)===Number(kbState.activeId)})){
       kbState.activeId=0;kbState.active=null;kbResetDetail();
     }
@@ -95,6 +120,7 @@ async function kbDocOpen(id){
   var docId=Number(id);
   if(!docId)return;
   kbState.activeId=docId;
+  kbState.chunkFilter='';
   kbRenderDocsList();
   var box=$('#kbDocDetail');
   if(box)box.innerHTML='<p class="tv-muted">正在加载文档正文…</p>';
@@ -147,11 +173,26 @@ function kbDocModal(){
       TV.toast('文档已保存并自动切片','ok');
       TV.closeModal();
       var id=doc&&doc.id;
-      return kbLoadDocs().then(function(){if(id)kbDocOpen(id)});
+      return kbLoadDocs().then(function(){if(id)kbDocOpen(id);if(typeof kbLoadOverview==='function')kbLoadOverview()});
     }).catch(function(e){btn.disabled=false;TV.toast(e.message||'保存失败','err')});
   };
 }
 function kbWireDocs(){
+  var srcF=$('#kbDocSrcFilter');
+  if(srcF){srcF.value=kbState.docSourceFilter;srcF.onchange=function(){kbState.docSourceFilter=String(srcF.value||'');kbLoadDocs()}}
+  var df=$('#kbDocDeptFilter');
+  if(df)df.onchange=function(){kbState.docDeptFilter=String(df.value||'');kbLoadDocs()};
+  var cf=$('#kbDocCatFilter');
+  if(cf)cf.onchange=function(){kbState.docCatFilter=String(cf.value||'');kbRenderDocsList()};
+  var qf=$('#kbDocSearch');
+  if(qf){
+    qf.value=kbState.docSearch||'';
+    qf.oninput=function(){
+      kbState.docSearch=String(qf.value||'').trim();
+      if(kbDocSearchTimer)clearTimeout(kbDocSearchTimer);
+      kbDocSearchTimer=setTimeout(function(){kbDocSearchTimer=null;kbLoadDocs()},220);
+    };
+  }
   var addBtn=$('#kbDocAdd');
   if(addBtn)addBtn.onclick=function(){
     if(!can('can_manage_kb')){TV.toast('权限不足，请联系管理员开通','warn');return}
@@ -162,10 +203,9 @@ function kbWireDocs(){
     tplBtn.disabled=true;
     TV.api('POST','/api/kb/docs/load-templates',{}).then(function(res){
       tplBtn.disabled=false;
-      var loaded=Number((res&&res.loaded)||0);
-      var skipped=Number((res&&res.skipped)||0);
+      var loaded=Number((res&&res.loaded)||0),skipped=Number((res&&res.skipped)||0);
       TV.toast('已载入 '+loaded+' 篇示例文档'+(skipped?('，跳过已存在的 '+skipped+' 篇'):''),'ok');
-      kbLoadDocs();
+      kbLoadDocs();if(typeof kbLoadOverview==='function')kbLoadOverview();
     }).catch(function(e){tplBtn.disabled=false;TV.toast(e.message||'载入模板失败','err')});
   };
   var list=$('#kbDocList');
@@ -179,7 +219,7 @@ function kbWireDocs(){
         TV.api('DELETE','/api/kb/docs/'+did).then(function(){
           TV.toast('文档已删除','ok');
           if(Number(kbState.activeId)===did){kbState.activeId=0;kbState.active=null;kbResetDetail()}
-          kbLoadDocs();
+          kbLoadDocs();if(typeof kbLoadOverview==='function')kbLoadOverview();
         }).catch(function(e){TV.toast(e.message||'删除失败','err')});
       });
       return;

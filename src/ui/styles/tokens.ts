@@ -75,7 +75,7 @@ button,input,select,textarea{font-family:inherit}
 .tv-modal-body{padding:14px;overflow-y:auto}
 .tv-modal-foot{display:flex;justify-content:flex-end;gap:8px;padding:10px 14px;border-top:1px solid var(--border)}
 /* 轻提示与登录层 */
-#tv-toast-root{position:fixed;top:64px;left:50%;transform:translateX(-50%);z-index:100;display:flex;flex-direction:column;gap:8px;align-items:center;pointer-events:none}
+#tv-toast-root{position:fixed;top:64px;left:50%;transform:translateX(-50%);z-index:2000;display:flex;flex-direction:column;gap:8px;align-items:center;pointer-events:none}
 #tv-login-root{position:fixed;inset:0;background:var(--bg);z-index:120;display:none;align-items:center;justify-content:center;padding:16px}
 #tv-login-root.open{display:flex}
 .tv-login-card{width:min(380px,96vw);background:var(--card);border:1px solid var(--border);border-radius:var(--radius);box-shadow:var(--shadow);padding:26px}
@@ -93,7 +93,7 @@ button,input,select,textarea{font-family:inherit}
 .tv-explorer-row{display:flex;align-items:center;gap:8px;min-width:0;padding:6px 10px;border:1px solid transparent;border-radius:var(--radius-sm);color:var(--text);cursor:pointer;font-size:13px}
 .tv-explorer-row:hover{border-color:var(--border);background:var(--surface-2)}
 .tv-explorer-row.selected,.tv-explorer-card.selected{border-color:var(--primary);background:var(--primary-soft)}
-#tv-preview-overlay{position:fixed;inset:0;z-index:90;display:flex;align-items:center;justify-content:center;padding:10px;background:var(--scrim)}
+#tv-preview-overlay{position:fixed;inset:0;z-index:92;display:flex;align-items:center;justify-content:center;padding:10px;background:var(--scrim)}
 #tv-preview-overlay>.tv-modal{margin:0;width:min(1280px,96vw);height:92vh;max-height:92vh}
 #tv-preview-overlay .tv-modal-body{flex:1;min-height:0;display:flex;flex-direction:column}
 .tv-preview-toolbar{display:flex;align-items:center;gap:6px;flex-wrap:wrap;padding:6px 12px;border-bottom:1px solid var(--border);background:var(--surface-2)}

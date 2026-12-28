@@ -86,21 +86,38 @@ function toggleMobileSidebar(){
 
 /* ---------- 登录 / 退出 ---------- */
 function hideLogin(){ var root = $('tv-login-root'); if(root) root.classList.remove('open'); }
-function showLogin(){
+function showLogin(opts){
   var root = $('tv-login-root');
-  if(!root || root.classList.contains('open')) return;
+  if(!root) return;
+  if(root.classList.contains('open') && !(opts && opts.force)) return;
+  opts = opts || {};
+  var noticeHtml = opts.notice
+    ? '<div class="tv-card" style="padding:8px 10px;margin-bottom:10px;background:var(--green-soft);border-color:var(--green);color:var(--green);font-size:12.5px">' + TV.esc(opts.notice) + '</div>'
+    : '';
   root.innerHTML = '<div class="tv-login-card">'
     + '<div class="tv-login-brand"><img src="/assets/logo-full.png" alt="TeamVault" class="tv-login-logo"></div>'
     + '<p class="tv-login-sub">企业私有知识库与智能业务台账</p>'
+    + noticeHtml
     + '<div class="tv-login-field"><label class="tv-muted" for="tv-login-user">用户名</label>'
-    + '<input class="tv-input" id="tv-login-user" autocomplete="username"></div>'
+    + '<input class="tv-input" id="tv-login-user" autocomplete="username" value="' + TV.esc(opts.username || '') + '"></div>'
     + '<div class="tv-login-field"><label class="tv-muted" for="tv-login-pass">密码</label>'
     + '<input class="tv-input" id="tv-login-pass" type="password" autocomplete="current-password"></div>'
     + '<div class="tv-login-err" id="tv-login-err"></div>'
     + '<button type="button" class="tv-btn tv-btn-primary" id="tv-login-btn" style="width:100%">登录</button>'
+    + '<div id="tv-login-reg-slot" style="margin-top:12px;text-align:center"></div>'
     + '</div>';
   root.classList.add('open');
   var userEl = $('tv-login-user'), passEl = $('tv-login-pass'), btn = $('tv-login-btn'), errEl = $('tv-login-err');
+  function onLoginSuccess(me){
+    TV.state.me = me || null;
+    if(me && Array.isArray(me.spaces)) TV.state.spaces = me.spaces;
+    hideLogin();
+    if(TV.viewAs && typeof TV.viewAs.reset === 'function'){ try{ TV.viewAs.reset(); }catch(e){} }
+    route();
+    if(TV.viewAs && typeof TV.viewAs.mount === 'function'){ try{ TV.viewAs.mount(); }catch(e){} }
+    if(TV.progress && typeof TV.progress.refresh === 'function') TV.progress.refresh();
+    try{ TV.refreshDepartments(); TV.refreshAlertCount(); }catch(e){}
+  }
   function submit(){
     var u = userEl ? String(userEl.value || '').trim() : '';
     var p = passEl ? String(passEl.value || '') : '';
@@ -109,16 +126,7 @@ function showLogin(){
     if(btn){ btn.disabled = true; btn.textContent = '正在登录…'; }
     TV.api('POST','/api/auth/login',{ username:u, password:p }).then(function(){
       return TV.api('GET','/api/auth/me');
-    }).then(function(me){
-      TV.state.me = me || null;
-      if(me && Array.isArray(me.spaces)) TV.state.spaces = me.spaces;
-      hideLogin();
-      if(TV.viewAs && typeof TV.viewAs.reset === 'function'){ try{ TV.viewAs.reset(); }catch(e){} }
-      route();
-      if(TV.viewAs && typeof TV.viewAs.mount === 'function'){ try{ TV.viewAs.mount(); }catch(e){} }
-      if(TV.progress && typeof TV.progress.refresh === 'function') TV.progress.refresh();
-      try{ TV.refreshDepartments(); TV.refreshAlertCount(); }catch(e){}
-    }).catch(function(e){
+    }).then(onLoginSuccess).catch(function(e){
       if(errEl) errEl.textContent = (e && e.message) || '登录失败';
       if(btn){ btn.disabled = false; btn.textContent = '登录'; }
     });
@@ -126,10 +134,19 @@ function showLogin(){
   if(btn) btn.onclick = submit;
   if(passEl) passEl.onkeydown = function(ev){ if(ev.key === 'Enter') submit(); };
   if(userEl) userEl.onkeydown = function(ev){ if(ev.key === 'Enter' && passEl) passEl.focus(); };
-  if(userEl && typeof userEl.focus === 'function') userEl.focus();
+  if(opts.username && passEl && typeof passEl.focus === 'function') passEl.focus();
+  else if(userEl && typeof userEl.focus === 'function') userEl.focus();
+  if(TV.authRegister && typeof TV.authRegister.mountLoginFooter === 'function'){
+    TV.authRegister.mountLoginFooter(onLoginSuccess, function(backOpts){
+      showLogin(Object.assign({ force:true }, backOpts || {}));
+    });
+  }
 }
 function closeTransientOverlays(){
   try{ if(TV.fileLevel && typeof TV.fileLevel.close === 'function') TV.fileLevel.close(); }catch(e){}
+  var lvlPop = $('tv-file-lvl-pop'); if(lvlPop && lvlPop.parentNode) lvlPop.parentNode.removeChild(lvlPop);
+  var tg = $('tv-tags-overlay'); if(tg && tg.parentNode) tg.parentNode.removeChild(tg);
+  var spd = $('tv-spdir-overlay'); if(spd && spd.parentNode) spd.parentNode.removeChild(spd);
   try{ if(TV.fileExplorerClose) TV.fileExplorerClose(); }catch(e){}
   var pv = $('tv-preview-overlay'); if(pv && pv.parentNode) pv.parentNode.removeChild(pv);
   var wb = $('ctWbDrawer'); if(wb && wb.parentNode) wb.parentNode.removeChild(wb);
@@ -213,6 +230,10 @@ function wireGlobal(){
     if(pendingConfirm){ var fn = pendingConfirm; fn(false); return; }
     var lvlPop = $('tv-file-lvl-pop');
     if(lvlPop && lvlPop.parentNode){ lvlPop.parentNode.removeChild(lvlPop); return; }
+    var tg = $('tv-tags-overlay');
+    if(tg && tg.parentNode){ tg.parentNode.removeChild(tg); return; }
+    var spd = $('tv-spdir-overlay');
+    if(spd && spd.parentNode){ spd.parentNode.removeChild(spd); return; }
     var pv = $('tv-preview-overlay');
     if(pv && pv.parentNode){ pv.parentNode.removeChild(pv); return; }
     var fx = $('tv-explorer-overlay');

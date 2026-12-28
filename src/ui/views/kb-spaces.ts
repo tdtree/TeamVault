@@ -1,7 +1,6 @@
 /**
- * 资料视图附：NAS 挂载空间卡片（直接使用接口返回的 file_stats 统计）、立即同步、
- * 手动识字、空间表单、弹窗文件浏览入口（TV.openFileExplorer）与状态清单文件列表。
- * 与 kb.ts 拼进同一个闭包。
+ * 资料视图附：NAS 挂载空间卡片、批量设置、连接方式编辑（本地/SMB/WebDAV）、浏览选择目录、立即同步与手动识字。
+ * 文件治理清单在 kb-space-files.ts。与 kb.ts 拼进同一个闭包。
  */
 export const kbSpacesJs = String.raw`
 function kbRelPath(p){
@@ -36,8 +35,8 @@ function kbBatchSpaceSettingsModal(){
   if(!ids.length){TV.toast('请先勾选至少 1 个挂载空间','warn');return}
   var html='<div style="display:grid;gap:10px">'
     +'<div class="tv-muted">已选 <b>'+ids.length+'</b> 个挂载空间；只修改勾选了左侧复选框的参数，未勾选的保持原值不变。</div>'
-    +'<label class="tv-row"><input type="checkbox" id="bsChkIdx" checked><span style="width:120px">默认索引级别</span><select class="tv-select" id="bsValIdx"><option value="meta_only">L1 仅文件（最省算力）</option><option value="text_only">L2 全文（不耗模型）</option><option value="full_rag">L3 核心RAG（向量/识字）</option></select></label>'
-    +'<label class="tv-row"><input type="checkbox" id="bsChkMode"><span style="width:120px">空间模式</span><select class="tv-select" id="bsValMode"><option value="kb_only">仅查资料</option><option value="ledger_inbox">自动识别入账</option><option value="both">资料与入账双开启</option></select></label>'
+    +'<label class="tv-row"><input type="checkbox" id="bsChkIdx" checked><span style="width:120px">默认索引级别</span><select class="tv-select" id="bsValIdx"><option value="meta_only">L1 仅文件（最省算力）</option><option value="text_only">L2 全文（不耗模型）</option><option value="full_rag">L3 核心问答</option></select></label>'
+    +'<label class="tv-row"><input type="checkbox" id="bsChkMode"><span style="width:120px">空间模式</span><select class="tv-select" id="bsValMode"><option value="'+MODE_SEARCH+'">仅查资料</option><option value="'+MODE_LEDGER+'">自动识别入账</option><option value="'+MODE_BOTH+'">资料与入账双开启</option></select></label>'
     +'<label class="tv-row"><input type="checkbox" id="bsChkOcr"><span style="width:120px">允许云端识字</span><select class="tv-select" id="bsValOcr"><option value="0">关闭（仅文本层）</option><option value="1">开启</option></select></label>'
     +'<label class="tv-row"><input type="checkbox" id="bsChkPromo"><span style="width:120px">标签自动升 L3</span><select class="tv-select" id="bsValPromo"><option value="0">关闭</option><option value="1">开启</option></select></label>'
     +'<label class="tv-row"><input type="checkbox" id="bsChkImg"><span style="width:120px">允许图片识字</span><select class="tv-select" id="bsValImg"><option value="0">关闭</option><option value="1">开启</option></select></label>'
@@ -49,7 +48,7 @@ function kbBatchSpaceSettingsModal(){
     var patch={};
     if(c.querySelector('#bsChkIdx').checked)patch.index_mode=c.querySelector('#bsValIdx').value;
     if(c.querySelector('#bsChkMode').checked)patch.ingest_mode=c.querySelector('#bsValMode').value;
-    if(c.querySelector('#bsChkOcr').checked)patch.allow_cloud_ocr=Number(c.querySelector('#bsValOcr').value);
+    if(c.querySelector('#bsChkOcr').checked)patch[F_ALLOW_OCR]=Number(c.querySelector('#bsValOcr').value);
     if(c.querySelector('#bsChkPromo').checked)patch.auto_promote_by_tag=Number(c.querySelector('#bsValPromo').value);
     if(c.querySelector('#bsChkImg').checked)patch.allow_image_ocr=Number(c.querySelector('#bsValImg').value);
     if(c.querySelector('#bsChkEn').checked)patch.enabled=Number(c.querySelector('#bsValEn').value);
@@ -64,17 +63,20 @@ function kbBatchSpaceSettingsModal(){
 function kbSpaceCardHtml(s){
   var sel=Number(kbState.selectedSpaceId)===Number(s.id);
   var chk=Boolean(kbState.selectedSpaceIds&&kbState.selectedSpaceIds[s.id]);
+  var manage=can('is_admin')||can('can_manage_kb');
+  var srcType=String(s.source_type||'local');
+  var pathText=srcType==='local'?(s.host_mount_path||'（站内文档库）'):((srcType==='smb'?'SMB ':'WebDAV ')+(s.remote_host||'')+(s.remote_share?('/'+s.remote_share):'')+(s.remote_subpath?('/'+s.remote_subpath):''));
   var html='<div class="tv-card tv-space-row'+(sel?' selected':'')+'" data-space-card="'+esc(s.id)+'" style="padding:8px 12px">';
   html+='<div class="tv-row" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">'+(can('is_admin')?'<input type="checkbox" data-sp-chk="'+esc(s.id)+'"'+(chk?' checked':'')+' aria-label="选择空间">':'')+'<b>'+esc(s.name||'')+'</b>'+kbModeBadge(s.ingest_mode)+kbIndexBadge(s.index_mode||'text_only');
   html+='<span class="tv-badge '+(Number(s.enabled)?'green':'red')+'">'+(Number(s.enabled)?'已启用':'已停用')+'</span><span class="tv-badge">'+(Number(s[F_ALLOW_OCR])?'允许云端识字':'仅解析文本层')+'</span>';
   if(Number(s.rule_count||0)>0)html+='<span class="tv-badge">规则 '+Number(s.rule_count)+'</span>';
   html+='<span style="flex:1"></span>';
-  html+='<button type="button" class="tv-btn tv-btn-primary tv-btn-sm" data-sp-scan="'+esc(s.id)+'">立即同步</button>'
-   +'<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-sp-explore="'+esc(s.id)+'">浏览文件</button>'
-   +'<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-sp-rules="'+esc(s.id)+'">目录规则</button>'
-   +'<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-sp-files="'+esc(s.id)+'">状态清单</button>';
+  if(manage)html+='<button type="button" class="tv-btn tv-btn-primary tv-btn-sm" data-sp-scan="'+esc(s.id)+'">立即同步</button>';
+  html+='<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-sp-explore="'+esc(s.id)+'">浏览文件</button>';
+  if(manage)html+='<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-sp-rules="'+esc(s.id)+'">目录规则</button>';
+  html+='<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-sp-files="'+esc(s.id)+'">文件清单</button>';
   if(can('is_admin'))html+='<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-sp-edit="'+esc(s.id)+'">设置</button>';
-  html+='</div><div class="tv-muted" style="display:flex;gap:12px;flex-wrap:wrap;margin-top:4px"><span>路径：'+esc(s.host_mount_path||'（站内文档库）')+'</span>'
+  html+='</div><div class="tv-muted" style="display:flex;gap:12px;flex-wrap:wrap;margin-top:4px"><span>路径：'+esc(pathText)+'</span>'
    +'<span>上次同步：'+esc(fmtTime(s.last_scan_at))+'</span><span data-sp-count="'+esc(s.id)+'">'+esc(kbStatsText(s))+'</span></div>';
   return html+'<div data-sp-files-box="'+esc(s.id)+'"></div></div>';
 }
@@ -107,23 +109,81 @@ async function kbLoadSpaces(){
   try{
     var res=await TV.api('GET','/api/spaces');
     kbState.spaces=Array.isArray(res)?res:((res&&(res.spaces||res.items))||[]);
+    if(TV.state)TV.state.spaces=kbState.spaces;
     kbRenderSpacesList();
   }catch(e){box.innerHTML='<p class="tv-error">空间加载失败：'+esc(e.message||'')+'</p>'}
 }
-function kbSpaceModal(space){
-  var isEdit=Boolean(space&&space.id),s=space||{ingest_mode:MODE_SEARCH,enabled:1,inbox_hints:''};
+function kbPickLocalDir(onPick){
+  var old=$('#tv-spdir-overlay');if(old&&old.parentNode)old.parentNode.removeChild(old);
+  var ov=document.createElement('div');
+  ov.id='tv-spdir-overlay';
+  ov.style.cssText='position:fixed;inset:0;z-index:96;display:flex;align-items:center;justify-content:center;padding:12px';
+  ov.innerHTML='<div class="tv-modal-mask" data-spd-close="1" style="position:fixed;inset:0"></div>'
+    +'<div class="tv-modal" role="dialog" aria-modal="true" style="position:relative;z-index:1;margin:0;width:min(520px,94vw)">'
+    +'<div class="tv-modal-head"><div class="tv-modal-title">选择宿主机共享目录</div>'
+    +'<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-spd-close="1">关闭</button></div>'
+    +'<div class="tv-modal-body"><div id="spdCrumbs" class="tv-row" style="gap:4px;flex-wrap:wrap;margin-bottom:8px"></div>'
+    +'<div id="spdList" class="tv-list" style="max-height:50vh;overflow:auto"></div></div></div>';
+  document.body.appendChild(ov);
+  function close(){if(ov.parentNode)ov.parentNode.removeChild(ov)}
+  $$('[data-spd-close]',ov).forEach(function(b){b.onclick=close});
+  function load(sub){
+    var cr=$('#spdCrumbs',ov),ls=$('#spdList',ov);
+    var ch='<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-spd-go="">根目录</button>',acc='';
+    String(sub||'').split('/').filter(Boolean).forEach(function(seg){
+      acc=acc?(acc+'/'+seg):seg;
+      ch+='<span class="tv-muted">/</span><button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-spd-go="'+esc(acc)+'">'+esc(seg)+'</button>';
+    });
+    if(cr)cr.innerHTML=ch;
+    if(ls)ls.innerHTML='<p class="tv-muted">正在读取目录…</p>';
+    TV.api('POST','/api/spaces/browse-dirs',{sourceType:'local',subPath:sub||'',includeFiles:false}).then(function(res){
+      var dirs=(res&&(res.dirs||res.entries||res.items))||[];
+      if(!dirs.length){ls.innerHTML='<p class="tv-muted">当前目录下没有子文件夹。</p>';return}
+      ls.innerHTML=dirs.map(function(d){
+        var full=String(d.fullPath||d.relPath||d.name||'');
+        return '<div class="tv-row" style="gap:8px;padding:5px 6px;border-bottom:1px solid var(--border);align-items:center">'
+          +'<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-spd-go="'+esc(d.relPath||'')+'">'+esc(d.name||full)+'</button>'
+          +'<span style="flex:1"></span>'
+          +'<button type="button" class="tv-btn tv-btn-primary tv-btn-sm" data-spd-pick="'+esc(full)+'">选用</button></div>';
+      }).join('');
+    }).catch(function(e){if(ls)ls.innerHTML='<p class="tv-error">'+esc((e&&e.message)||'读取失败')+'</p>'});
+  }
+  ov.onclick=function(ev){
+    var t=ev.target;if(!t||!t.closest)return;
+    var go=t.closest('[data-spd-go]');if(go){load(go.getAttribute('data-spd-go')||'');return}
+    var pk=t.closest('[data-spd-pick]');if(pk){var v=pk.getAttribute('data-spd-pick')||'';close();if(onPick)onPick(v)}
+  };
+  load('');
+}
+async function kbSpaceModal(space){
+  await kbEnsureDepts();
+  var isEdit=Boolean(space&&space.id),s=space||{ingest_mode:MODE_SEARCH,enabled:1,inbox_hints:'',source_type:'local'};
   if(!space)s[F_ALLOW_OCR]=1;
   var cur=s.ingest_mode||MODE_SEARCH;
   var curIdx=String(s.index_mode||'text_only');
+  var curSrc=String(s.source_type||'local');
   var curDept=isEdit?(s.department_id?String(s.department_id):'public'):'';
   function opt(val,label){return '<option value="'+esc(val)+'"'+(cur===val?' selected':'')+'>'+label+'</option>'}
   function idxOpt(val,label){return '<option value="'+esc(val)+'"'+(curIdx===val?' selected':'')+'>'+label+'</option>'}
+  function srcOpt(val,label){return '<option value="'+esc(val)+'"'+(curSrc===val?' selected':'')+'>'+label+'</option>'}
   var html='<div class="tv-grid" style="display:grid;gap:8px">'
    +'<label class="tv-row"><span class="tv-muted">归属部门（必选）</span><select class="tv-select" data-k="department_id">'+kbDeptOptsHtml(curDept,true,'')+'</select></label>'
-   +'<label class="tv-row"><span class="tv-muted">空间编码（字母、数字、下划线）</span><input class="tv-input" data-k="code" value="'+esc(s.code||'')+'"></label><label class="tv-row"><span class="tv-muted">空间名称</span><input class="tv-input" data-k="name" value="'+esc(s.name||'')+'"></label>'
-   +'<label class="tv-row"><span class="tv-muted">只读挂载路径（纯网页文档可留空）</span><input class="tv-input" data-k="host_mount_path" value="'+esc(s.host_mount_path||'')+'"></label><label class="tv-row"><span class="tv-muted">局域网路径前缀（复制路径时用）</span><input class="tv-input" data-k="lan_path_prefix" value="'+esc(s.lan_path_prefix||'')+'"></label>'
+   +'<label class="tv-row"><span class="tv-muted">空间编码（字母、数字、下划线）</span><input class="tv-input" data-k="code" value="'+esc(s.code||'')+'"></label>'
+   +'<label class="tv-row"><span class="tv-muted">空间名称</span><input class="tv-input" data-k="name" value="'+esc(s.name||'')+'"></label>'
+   +'<label class="tv-row"><span class="tv-muted">连接方式</span><select class="tv-select" data-k="source_type" id="kbSpSrcType">'+srcOpt('local','本地挂载目录')+srcOpt('smb','SMB 共享')+srcOpt('webdav','WebDAV')+'</select></label>'
+   +'<div data-sp-sec="local"'+(curSrc==='local'?'':' hidden')+'><div class="tv-row" style="gap:6px;align-items:center">'
+   +'<span class="tv-muted">只读挂载路径（纯网页文档可留空）</span>'
+   +'<input class="tv-input" data-k="host_mount_path" id="kbSpMountPath" style="flex:1;min-width:160px" value="'+esc(s.host_mount_path||'')+'">'
+   +'<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" id="kbSpBrowseDir">浏览选择</button></div></div>'
+   +'<div data-sp-sec="remote"'+(curSrc==='local'?' hidden':'')+' style="display:grid;gap:6px;grid-template-columns:repeat(auto-fit,minmax(190px,1fr))">'
+   +'<label class="tv-row"><span class="tv-muted">远程主机 / 地址</span><input class="tv-input" data-k="remote_host" value="'+esc(s.remote_host||'')+'"></label>'
+   +'<label class="tv-row" data-sp-smb'+(curSrc==='smb'?'':' hidden')+'><span class="tv-muted">共享名</span><input class="tv-input" data-k="remote_share" value="'+esc(s.remote_share||'')+'"></label>'
+   +'<label class="tv-row"><span class="tv-muted">子目录</span><input class="tv-input" data-k="remote_subpath" value="'+esc(s.remote_subpath||'')+'"></label>'
+   +'<label class="tv-row"><span class="tv-muted">账号</span><input class="tv-input" data-k="remote_user" value="'+esc(s.remote_user||'')+'"></label>'
+   +'<label class="tv-row"><span class="tv-muted">密码</span><input class="tv-input" type="password" autocomplete="new-password" data-k="remote_pass" placeholder="'+(s.has_remote_pass?'已保存，留空表示不修改':'可选')+'"></label></div>'
+   +'<label class="tv-row"><span class="tv-muted">局域网路径前缀（复制路径时用）</span><input class="tv-input" data-k="lan_path_prefix" value="'+esc(s.lan_path_prefix||'')+'"></label>'
    +'<label class="tv-row"><span class="tv-muted">空间模式</span><select class="tv-select" data-k="ingest_mode">'+opt(MODE_SEARCH,'仅查资料')+opt(MODE_LEDGER,'自动识别入账')+opt(MODE_BOTH,'资料与入账双开启')+'</select></label>'
-   +'<label class="tv-row"><span class="tv-muted">默认索引级别</span><select class="tv-select" data-k="index_mode">'+idxOpt('meta_only','L1 仅文件（最省算力）')+idxOpt('text_only','L2 全文（不耗模型）')+idxOpt('full_rag','L3 核心RAG（向量/识字）')+'</select></label>'
+   +'<label class="tv-row"><span class="tv-muted">默认索引级别</span><select class="tv-select" data-k="index_mode">'+idxOpt('meta_only','L1 仅文件（最省算力）')+idxOpt('text_only','L2 全文（不耗模型）')+idxOpt('full_rag','L3 核心问答')+'</select></label>'
    +'<label class="tv-row"><span class="tv-muted">入库提示（英文逗号分隔，可留空）</span><input class="tv-input" data-k="inbox_hints" value="'+esc(s.inbox_hints||'')+'"></label>'
    +'<label class="tv-row"><input type="checkbox" id="kbSpAutoPromote"'+(Number(s.auto_promote_by_tag===undefined?1:s.auto_promote_by_tag)?' checked':'')+'> <span>命中核心业务标签（合同/发票/流水/报价/证照）自动升至 L3</span></label>'
    +'<label class="tv-row"><input type="checkbox" id="kbSpAllowImgOcr"'+(Number(s.allow_image_ocr||0)?' checked':'')+'> <span>允许图片自动识字（仅 L3 生效；设计部建议关闭）</span></label>'
@@ -131,6 +191,18 @@ function kbSpaceModal(space){
    +'</div><div class="tv-row" style="margin-top:10px;gap:8px"><button type="button" class="tv-btn tv-btn-primary" id="kbSpSave">保存空间</button>'
    +(isEdit?'<button type="button" class="tv-btn tv-btn-ghost" id="kbSpOpenRules">管理目录规则</button>':'')+'</div>';
   var content=TV.modal(isEdit?'编辑挂载空间':'新增挂载空间',html);if(!content)return;
+  var srcSel=content.querySelector('#kbSpSrcType');
+  if(srcSel)srcSel.onchange=function(){
+    var v=srcSel.value||'local';
+    var lSec=content.querySelector('[data-sp-sec="local"]'),rSec=content.querySelector('[data-sp-sec="remote"]'),smbEl=content.querySelector('[data-sp-smb]');
+    if(lSec)lSec.hidden=v!=='local';
+    if(rSec)rSec.hidden=v==='local';
+    if(smbEl)smbEl.hidden=v!=='smb';
+  };
+  var brBtn=content.querySelector('#kbSpBrowseDir');
+  if(brBtn)brBtn.onclick=function(){
+    kbPickLocalDir(function(path){var inp=content.querySelector('#kbSpMountPath');if(inp)inp.value=path});
+  };
   var rBtn=content.querySelector('#kbSpOpenRules');if(rBtn)rBtn.onclick=function(){kbSpaceRulesModal(space)};
   var btn=content.querySelector('#kbSpSave');if(!btn)return;
   btn.onclick=function(){
@@ -138,6 +210,7 @@ function kbSpaceModal(space){
     $$('[data-k]',content).forEach(function(inp){payload[inp.getAttribute('data-k')]=String(inp.value||'').trim()});
     if(!payload.department_id){TV.toast('请选择归属部门（或全员公共）','warn');return}
     payload.department_id=payload.department_id==='public'?null:Number(payload.department_id);
+    if(isEdit&&!payload.remote_pass)delete payload.remote_pass;
     var allow=content.querySelector('#kbSpAllowOcr'),enabled=content.querySelector('#kbSpEnabled');
     var promo=content.querySelector('#kbSpAutoPromote'),imgOcr=content.querySelector('#kbSpAllowImgOcr');
     payload[F_ALLOW_OCR]=allow&&allow.checked?1:0;payload.enabled=enabled&&enabled.checked?1:0;
@@ -146,7 +219,7 @@ function kbSpaceModal(space){
     btn.disabled=true;btn.textContent='保存中…';
     var req=isEdit?TV.api('PUT','/api/spaces/'+space.id,payload):TV.api('POST','/api/spaces',payload);
     req.then(function(){TV.toast('空间已保存','ok');TV.closeModal();if(typeof TV.refreshSpaces==='function'){try{TV.refreshSpaces()}catch(e){}}
-      kbLoadSpaces();
+      kbLoadSpaces();if(typeof kbLoadOverview==='function')kbLoadOverview();
     }).catch(function(e){btn.disabled=false;btn.textContent='保存空间';TV.toast(e.message||'保存失败','err')});
   };
 }
@@ -154,12 +227,17 @@ async function kbScanSpace(spaceId,btn){
   if(btn){btn.disabled=true;btn.textContent='同步中…'}
   try{
     var res=await TV.api('POST','/api/spaces/'+spaceId+'/scan',{});
-    var summary='同步完成：处理 '+(res.processed||0)+' 个，生效 '+(res.indexed||0)+' 个，跳过 '+(res.skipped||0)+' 个';
-    if(res.encrypted)summary+='，加密跳过 '+(res.encrypted)+' 个';
-    if(res.capped)summary+='，超页待识字 '+(res.capped)+' 个';
-    if(res.errors)summary+='，失败 '+(res.errors)+' 个';
-    TV.toast(summary,'ok');
-    await kbLoadSpaces();
+    if(res&&res.skippedReason){
+      TV.toast(String(res.skippedReason),'warn');
+    }else{
+      var summary='同步完成：处理 '+(res.processed||0)+' 个，生效 '+(res.indexed||0)+' 个，跳过 '+(res.skipped||0)+' 个';
+      if(res.encrypted)summary+='，加密跳过 '+res.encrypted+' 个';
+      if(res.capped)summary+='，超页待识字 '+res.capped+' 个';
+      if(res.errors)summary+='，失败 '+res.errors+' 个';
+      TV.toast(summary,'ok');
+    }
+    if(btn){btn.disabled=false;btn.textContent='立即同步'}
+    await kbLoadSpaces();if(typeof kbLoadOverview==='function')kbLoadOverview();
   }catch(e){
     if(btn){btn.disabled=false;btn.textContent='立即同步'}
     TV.toast(e.message||'同步失败','err');
@@ -170,18 +248,14 @@ async function kbRunReindex(spaceId,fileId,maxOcrPages,btn){
   try{
     var res=await TV.api('POST','/api/spaces/'+spaceId+'/files/'+fileId+'/reindex',{maxOcrPages:maxOcrPages||200});
     var st=res&&res.status?String(res.status):'';
-    if(st==='indexed'){
-      TV.toast('已重新解析完成（识字 '+Number(res.ocr_pages_used||0)+' 页）','ok');
-    }else if(st===ST_CAPPED||st==='error'){
-      TV.toast('仍未全部识别：'+String(res.error_msg||'请检查视觉模型配置与服务端渲染组件'),'warn');
-    }else if(st==='missing'){
-      TV.toast('未在挂载目录中找到该文件，请确认文件是否被移动或忽略','warn');
-    }else{
-      TV.toast('已重新解析该文件','ok');
-    }
+    if(st==='indexed')TV.toast('已重新解析完成（识字 '+Number(res[OCR+'_pages_used']||0)+' 页）','ok');
+    else if(st===ST_CAPPED||st==='error')TV.toast('仍未全部识别：'+String(res.error_msg||'请检查视觉模型配置与服务端渲染组件'),'warn');
+    else if(st==='missing')TV.toast('未在挂载目录中找到该文件，请确认文件是否被移动或忽略','warn');
+    else TV.toast('已重新解析该文件','ok');
     var prevOpen=Boolean(kbState.files[spaceId]&&kbState.files[spaceId].open);
     await kbLoadSpaces();
-    if(prevOpen)await kbRenderFiles(spaceId);
+    if(prevOpen)kbFetchFiles(spaceId);
+    if(typeof kbLoadOverview==='function')kbLoadOverview();
   }catch(e){
     if(btn){btn.disabled=false;btn.textContent='手动识字'}
     TV.toast(e.message||'重新解析失败','err');
@@ -208,49 +282,5 @@ function kbReindex(spaceId,fileId,btn){
     TV.closeModal();
     kbRunReindex(spaceId,fileId,cap,btn);
   };
-}
-function kbFileRowHtml(spaceId,f){
-  var st=f.status||'';
-  var cls=st==='indexed'?'green':(st==='error'?'red':(st==='skipped'?'blue':'amber'));
-  var html='<tr><td>'+esc(kbRelPath(f.rel_path))+'</td>';
-  html+='<td><span class="tv-badge '+cls+'">'+esc(FILE_STATUS_LABEL[st]||st||'未知')+'</span></td>';
-  html+='<td class="tv-muted">'+esc(f.error_msg||'')+(Number(f[OCR+'_pages_used'])?(' · 已识字 '+esc(String(f[OCR+'_pages_used']))+' 页'):'')+'</td>';
-  html+='<td>';
-  if(st===ST_CAPPED||st==='error')html+='<button type="button" class="tv-btn tv-btn-ghost" data-reindex="'+esc(f.id)+'" data-reindex-space="'+esc(spaceId)+'">'+(st===ST_CAPPED?'手动识字':'重新解析')+'</button>';
-  html+='</td></tr>';
-  return html;
-}
-async function kbRenderFiles(spaceId){
-  var box=$('[data-sp-files-box="'+spaceId+'"]');if(!box)return;
-  var st=kbState.files[spaceId]||{status:'',offset:0,limit:20,total:0,items:[],open:false};
-  if(!st.open){box.innerHTML='';return}
-  var html='<div class="tv-card" style="margin-top:8px"><div class="tv-row" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">'
-   +'<b>状态清单</b>'
-   +'<select class="tv-select" data-file-status="'+esc(spaceId)+'">'
-   +'<option value="">全部状态</option>';
-  ['indexed',ST_ENCRYPTED,ST_CAPPED,'error','skipped'].forEach(function(v){
-    html+='<option value="'+esc(v)+'"'+(st.status===v?' selected':'')+'>'+esc(FILE_STATUS_LABEL[v]||v)+'</option>';
-  });
-  html+='</select><span class="tv-muted" data-file-total="'+esc(spaceId)+'">…</span><span style="flex:1"></span>'
-   +'<button type="button" class="tv-btn tv-btn-ghost" data-file-close="'+esc(spaceId)+'">收起</button></div>';
-  html+='<div style="overflow-x:auto;margin-top:6px"><table class="tv-table"><thead><tr><th>文件</th><th>状态</th><th>说明</th><th>操作</th></tr></thead><tbody data-file-body="'+esc(spaceId)+'"><tr><td colspan="4" class="tv-muted">正在加载…</td></tr></tbody></table></div>';
-  html+='<div class="tv-row" style="display:flex;gap:8px;align-items:center;margin-top:6px"><button type="button" class="tv-btn tv-btn-ghost" data-file-page="prev" data-file-space="'+esc(spaceId)+'">上一页</button>'
-   +'<button type="button" class="tv-btn tv-btn-ghost" data-file-page="next" data-file-space="'+esc(spaceId)+'">下一页</button></div></div>';
-  box.innerHTML=html;
-  var body=box.querySelector('[data-file-body="'+spaceId+'"]');
-  var qs=['limit='+st.limit,'offset='+st.offset];
-  if(st.status)qs.push('status='+encodeURIComponent(st.status));
-  try{
-    var res=await TV.api('GET','/api/spaces/'+spaceId+'/files?'+qs.join('&'));
-    var items=res.files||res.items||[];
-    st.items=items;st.total=Number(res.total||0);
-    kbState.files[spaceId]=st;
-    var totalEl=box.querySelector('[data-file-total="'+spaceId+'"]');
-    if(totalEl)totalEl.textContent='共 '+st.total+' 个，当前显示 '+(st.total?((st.offset+1)+' - '+(st.offset+items.length)):'0');
-    if(!items.length){if(body)body.innerHTML='<tr><td colspan="4" class="tv-muted">该状态下没有文件</td></tr>';return}
-    if(body)body.innerHTML=items.map(function(f){return kbFileRowHtml(spaceId,f)}).join('');
-  }catch(e){
-    if(body)body.innerHTML='<tr><td colspan="4" class="tv-error">'+esc(e.message||'加载失败')+'</td></tr>';
-  }
 }
 `

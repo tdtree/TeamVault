@@ -34,6 +34,7 @@ export interface UserRow {
   can_manage_kb: number
   active: number
   must_change_pwd: number
+  pending_approval?: number
   primary_department_id?: number | null
   created_at: number
 }
@@ -374,6 +375,10 @@ export interface AppSettingsRow {
   remind_hour: number
   updated_at: number
   model_config_v2_json?: string
+  allow_self_register?: number
+  register_require_approval?: number
+  register_invite_code?: string
+  register_default_dept_id?: number | null
 }
 
 // ==================== V1.1 新增：部门板块、部门记忆与扩展台账 ====================

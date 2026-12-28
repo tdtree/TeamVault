@@ -1,11 +1,13 @@
 /**
  * 视图 4：资料与知识库（#/kb）。
- * 两个 Tab：NAS 挂载空间（模式胶囊 / 批量挂载向导 / 拖拽批量入队 / 同步 / 弹窗浏览与状态清单）
- * 与网页知识文档（在 kb-docs.ts）。拼进同一个闭包：kb.ts 提供页面骨架、公共辅助与空间逻辑。
+ * 两个 Tab：NAS 挂载空间 与 知识文档库，顶部含资产与治理总览条。
+ * 拼进同一个闭包：kb.ts 提供页面骨架、公共辅助与空间事件分发。
  */
+import { kbOverviewJs } from './kb-overview.js'
 import { kbDocsJs } from './kb-docs.js'
 import { kbDocDetailJs } from './kb-doc-detail.js'
 import { kbSpacesJs } from './kb-spaces.js'
+import { kbSpaceFilesJs } from './kb-space-files.js'
 import { kbSpaceRulesJs } from './kb-space-rules.js'
 import { kbBatchMountJs } from './kb-batch-mount.js'
 
@@ -23,27 +25,40 @@ var ST_CAPPED='ocr'+'_capped',ST_ENCRYPTED='encrypted'+'_skipped',F_ALLOW_OCR='a
 var MODE_LABEL={};MODE_LABEL[MODE_SEARCH]='仅查资料';MODE_LABEL[MODE_LEDGER]='自动识别入账';MODE_LABEL[MODE_BOTH]='资料与入账双开启';
 var FILE_STATUS_LABEL={indexed:'已生效',skipped:'已跳过'};
 FILE_STATUS_LABEL[ST_ENCRYPTED]='加密跳过';FILE_STATUS_LABEL[ST_CAPPED]='超页待手动识字';FILE_STATUS_LABEL['error']='失败';
-var kbState={tab:'spaces',spaces:[],files:{},docs:[],activeId:0,active:null,spacesTried:false,spacesLoading:null,spaceDeptFilter:'',docDeptFilter:'',selectedSpaceId:0,selectedSpaceIds:{}};
+var kbState={tab:'spaces',spaces:[],files:{},docs:[],activeId:0,active:null,spacesTried:false,spacesLoading:null,spaceDeptFilter:'',docSourceFilter:'non_nas',docDeptFilter:'',docCatFilter:'',docSearch:'',chunkFilter:'',selectedSpaceId:0,selectedSpaceIds:{}};
 function kbDepts(){return (TV.state&&Array.isArray(TV.state.departments))?TV.state.departments:[]}
+function kbEnsureDepts(){
+  if(kbDepts().length)return Promise.resolve(kbDepts());
+  if(TV.refreshDepartments)return TV.refreshDepartments().catch(function(){return []});
+  return Promise.resolve([]);
+}
 function kbDeptName(id){
   if(id===null||id===undefined||id===''||id==='public'||Number(id)<=0)return '全员公共';
   var list=kbDepts();for(var i=0;i<list.length;i++){if(Number(list[i].id)===Number(id))return list[i].name||list[i].code||('部门 #'+id)}
-  return '全员公共';
+  return '部门 #'+id;
 }
 function kbDeptOptsHtml(selected,withPlaceholder,allLabel){
   var cur=(selected===null||selected===undefined)?'':String(selected);
   var h=withPlaceholder?('<option value=""'+(cur===''?' selected':'')+'>请选择归属部门</option>'):(allLabel?('<option value=""'+(cur===''?' selected':'')+'>'+esc(allLabel)+'</option>'):'');
   h+='<option value="public"'+(cur==='public'?' selected':'')+'>全员公共</option>';
-  kbDepts().forEach(function(d){h+='<option value="'+esc(d.id)+'"'+(cur===String(d.id)?' selected':'')+'>'+esc(d.name||d.code)+'</option>'});
+  var hit=false;
+  kbDepts().forEach(function(d){
+    var sel=cur===String(d.id);if(sel)hit=true;
+    h+='<option value="'+esc(d.id)+'"'+(sel?' selected':'')+'>'+esc(d.name||d.code)+'</option>';
+  });
+  if(cur&&cur!=='public'&&!hit&&Number(cur)>0){
+    h+='<option value="'+esc(cur)+'" selected>部门 #'+esc(cur)+'</option>';
+  }
   return h;
 }
 function kbRefreshDeptSelects(){
   var sf=$('#kbSpaceDeptFilter');if(sf)sf.innerHTML=kbDeptOptsHtml(kbState.spaceDeptFilter,false,'全部部门');
   var df=$('#kbDocDeptFilter');if(df)df.innerHTML=kbDeptOptsHtml(kbState.docDeptFilter,false,'全部部门');
 }
-var KB_HTML='<div class="tv-tabs" id="kbTabs">'
+var KB_HTML='<div id="kbOverviewBar" style="margin-bottom:8px"></div>'
+ +'<div class="tv-tabs" id="kbTabs">'
  +'<button type="button" class="tv-tab active" data-ktab="spaces">NAS 挂载空间</button>'
- +'<button type="button" class="tv-tab" data-ktab="docs">网页知识文档</button></div>'
+ +'<button type="button" class="tv-tab" data-ktab="docs">知识文档库</button></div>'
  +'<div data-kpanel="spaces" style="margin-top:8px">'
  +'<div class="tv-kb-bar">'
  +'<select class="tv-select" id="kbSpaceDeptFilter" aria-label="按部门筛选"></select>'
@@ -59,8 +74,12 @@ var KB_HTML='<div class="tv-tabs" id="kbTabs">'
  +'<div id="kbSpaceList" class="tv-list"></div></div>'
  +'<div data-kpanel="docs" hidden style="margin-top:8px">'
  +'<div class="tv-kb-bar">'
+ +'<select class="tv-select" id="kbDocSrcFilter" aria-label="按来源筛选">'
+ +'<option value="non_nas">站内与上传（不含NAS）</option><option value="">全部知识文档（含NAS）</option>'
+ +'<option value="web">仅站内手写</option><option value="upload">仅零星上传</option><option value="nas">仅NAS挂载解析</option></select>'
  +'<select class="tv-select" id="kbDocDeptFilter" aria-label="按部门筛选文档"></select>'
- +'<span class="tv-kb-tip" title="此处仅展示站内编写文档与零星上传资料，绝不混入 NAS 挂载扫描文件。">?</span>'
+ +'<select class="tv-select" id="kbDocCatFilter" aria-label="按分类筛选文档"><option value="">全部分类</option></select>'
+ +'<input class="tv-input" id="kbDocSearch" placeholder="搜索标题 / 路径 / 分类" style="width:190px">'
  +'<span style="flex:1"></span>'
  +'<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" id="kbDocTpl">载入示例模板</button>'
  +'<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" id="kbDocUpload">上传文件</button>'
@@ -121,15 +140,13 @@ function kbWireDrop(){
     if(!activeKb())return;
     var types=ev.dataTransfer&&ev.dataTransfer.types;
     if(!types||Array.prototype.indexOf.call(types,'Files')<0)return;
-    var ov=$('#kbGlobalDrop');
-    depth++;if(ov)ov.removeAttribute('hidden');
+    var ov=$('#kbGlobalDrop');depth++;if(ov)ov.removeAttribute('hidden');
   });
   window.addEventListener('dragover',function(ev){if(!activeKb())return;ev.preventDefault()});
   window.addEventListener('dragleave',function(){if(!activeKb())return;var ov=$('#kbGlobalDrop');depth=Math.max(0,depth-1);if(depth===0&&ov)ov.setAttribute('hidden','hidden')});
   window.addEventListener('drop',function(ev){
     if(!activeKb())return;
-    var ov=$('#kbGlobalDrop');
-    ev.preventDefault();depth=0;if(ov)ov.setAttribute('hidden','hidden');
+    var ov=$('#kbGlobalDrop');ev.preventDefault();depth=0;if(ov)ov.setAttribute('hidden','hidden');
     var fs=ev.dataTransfer&&ev.dataTransfer.files?Array.prototype.slice.call(ev.dataTransfer.files):[];
     if(fs.length)kbOpenUploadModal(fs);
   });
@@ -148,94 +165,69 @@ function kbWire(){
   if(bSetBtn){if(isAdm)bSetBtn.removeAttribute('hidden');bSetBtn.onclick=function(){kbBatchSpaceSettingsModal()}}
   if(clBtn){if(isAdm||can('can_manage_kb'))clBtn.removeAttribute('hidden');clBtn.onclick=function(){if(TV.ragCleanupModal)TV.ragCleanupModal()}}
   var sf=$('#kbSpaceDeptFilter');if(sf)sf.onchange=function(){kbState.spaceDeptFilter=String(sf.value||'');kbRenderSpacesList()};
-  var df=$('#kbDocDeptFilter');if(df)df.onchange=function(){kbState.docDeptFilter=String(df.value||'');kbLoadDocs()};
   kbRefreshDeptSelects();
   kbWireDrop();
   var list=$('#kbSpaceList');
   if(list)list.addEventListener('dblclick',function(ev){
     var card=ev.target&&ev.target.closest?ev.target.closest('[data-space-card]'):null;
-    if(!card)return;
+    if(!card||ev.target.closest('[data-sp-files-box]')||ev.target.closest('button,input,select,a'))return;
     var xsid=Number(card.getAttribute('data-space-card'));
     var spx=kbState.spaces.filter(function(x){return Number(x.id)===xsid})[0];
     if(TV.openFileExplorer)TV.openFileExplorer(xsid,{spaceName:spx?String(spx.name||''):'',lanPathPrefix:spx?String(spx.lan_path_prefix||''):''});
   });
   if(list)list.onclick=function(ev){
+    if(kbSpaceFilesClick(ev))return;
     var t=ev.target;
     var scan=t&&t.closest?t.closest('[data-sp-scan]'):null;
     if(scan){kbScanSpace(Number(scan.getAttribute('data-sp-scan')),scan);return}
     var edit=t&&t.closest?t.closest('[data-sp-edit]'):null;
-    if(edit){
-      var eid=Number(edit.getAttribute('data-sp-edit'));
-      var sp=kbState.spaces.filter(function(x){return Number(x.id)===eid})[0];
-      if(sp)kbSpaceModal(sp);return;
-    }
+    if(edit){var eid=Number(edit.getAttribute('data-sp-edit'));var sp=kbState.spaces.filter(function(x){return Number(x.id)===eid})[0];if(sp)kbSpaceModal(sp);return}
     var rulesBtn=t&&t.closest?t.closest('[data-sp-rules]'):null;
-    if(rulesBtn){
-      var rid=Number(rulesBtn.getAttribute('data-sp-rules'));
-      var rsp=kbState.spaces.filter(function(x){return Number(x.id)===rid})[0];
-      if(rsp)kbSpaceRulesModal(rsp);return;
-    }
+    if(rulesBtn){var rid=Number(rulesBtn.getAttribute('data-sp-rules'));var rsp=kbState.spaces.filter(function(x){return Number(x.id)===rid})[0];if(rsp)kbSpaceRulesModal(rsp);return}
     var re=t&&t.closest?t.closest('[data-reindex]'):null;
     if(re){kbReindex(Number(re.getAttribute('data-reindex-space')),Number(re.getAttribute('data-reindex')),re);return}
     var ex=t&&t.closest?t.closest('[data-sp-explore]'):null;
-    if(ex){
-      var xsid=Number(ex.getAttribute('data-sp-explore'));
-      var spx=kbState.spaces.filter(function(x){return Number(x.id)===xsid})[0];
-      if(TV.openFileExplorer)TV.openFileExplorer(xsid,{spaceName:spx?String(spx.name||''):'',lanPathPrefix:spx?String(spx.lan_path_prefix||''):''});
-      return;
-    }
+    if(ex){var xsid=Number(ex.getAttribute('data-sp-explore'));var spx=kbState.spaces.filter(function(x){return Number(x.id)===xsid})[0];
+      if(TV.openFileExplorer)TV.openFileExplorer(xsid,{spaceName:spx?String(spx.name||''):'',lanPathPrefix:spx?String(spx.lan_path_prefix||''):''});return}
     var fl=t&&t.closest?t.closest('[data-sp-files]'):null;
-    if(fl){
-      var fid=Number(fl.getAttribute('data-sp-files'));
-      var st=kbState.files[fid]||{status:'',offset:0,limit:20,total:0,items:[],open:false};
-      st.open=!st.open;if(st.open){st.offset=0;st.status=''}
-      kbState.files[fid]=st;kbRenderFiles(fid);return;
-    }
+    if(fl){var fid=Number(fl.getAttribute('data-sp-files'));var st=kbFileStateOf(fid);st.open=!st.open;if(st.open){st.offset=0;st.status=''}kbRenderFiles(fid);return}
     var closeBtn=t&&t.closest?t.closest('[data-file-close]'):null;
-    if(closeBtn){
-      var cid=Number(closeBtn.getAttribute('data-file-close'));
-      var s2=kbState.files[cid]||{};s2.open=false;kbState.files[cid]=s2;kbRenderFiles(cid);return;
-    }
+    if(closeBtn){var cid=Number(closeBtn.getAttribute('data-file-close'));var s2=kbFileStateOf(cid);s2.open=false;kbRenderFiles(cid);return}
     var pageBtn=t&&t.closest?t.closest('[data-file-page]'):null;
     if(pageBtn){
-      var pid=Number(pageBtn.getAttribute('data-file-space'));
-      var s3=kbState.files[pid]||{offset:0,limit:20,total:0,open:true};
+      var pid=Number(pageBtn.getAttribute('data-file-space'));var s3=kbFileStateOf(pid);
       var dir=pageBtn.getAttribute('data-file-page');
       var next=dir==='next'?s3.offset+s3.limit:Math.max(0,s3.offset-s3.limit);
       if(dir==='next'&&next>=s3.total)return;
-      s3.offset=next;kbState.files[pid]=s3;kbRenderFiles(pid);
+      s3.offset=next;kbFetchFiles(pid);
     }
   };
-  var listEl=$('#kbSpaceList');
-  if(listEl)listEl.addEventListener('change',function(ev){
+  if(list)list.addEventListener('change',function(ev){
+    if(kbSpaceFilesChange(ev))return;
     var chk=ev.target&&ev.target.closest?ev.target.closest('[data-sp-chk]'):null;
     if(chk){kbState.selectedSpaceIds[chk.getAttribute('data-sp-chk')]=Boolean(chk.checked);kbUpdateBatchBtn();return}
     var sel=ev.target&&ev.target.closest?ev.target.closest('[data-file-status]'):null;
     if(!sel)return;
     var sid=Number(sel.getAttribute('data-file-status'));
-    var s=kbState.files[sid]||{offset:0,limit:20,total:0,open:true};
-    s.status=sel.value;s.offset=0;kbState.files[sid]=s;
-    kbRenderFiles(sid);
+    var s=kbFileStateOf(sid);s.status=sel.value;s.offset=0;kbFetchFiles(sid);
   });
+  if(list)list.addEventListener('input',kbSpaceFilesInput);
   kbWireDocs();
 }
-
 `
 
 const kbBootJs = String.raw`
 TV.registerView('kb',{render:function(root){
-  if(!(TV.state&&TV.state.me)){
-    return TV.api('GET','/api/auth/me').then(function(fresh){
-      if(TV.state&&fresh)TV.state.me=fresh;
-      root.innerHTML=KB_HTML;kbWire();kbSwitchTab(kbState.tab||'spaces');
-    }).catch(function(){
-      root.innerHTML=KB_HTML;kbWire();kbSwitchTab(kbState.tab||'spaces');
-    });
+  function init(){
+    root.innerHTML=KB_HTML;kbWire();kbLoadOverview();
+    if(!kbCheckDeepLink())kbSwitchTab(kbState.tab||'spaces');
+    kbEnsureDepts().then(kbRefreshDeptSelects);
   }
-  root.innerHTML=KB_HTML;
-  kbWire();
-  kbSwitchTab(kbState.tab||'spaces');
+  if(!(TV.state&&TV.state.me)){
+    return TV.api('GET','/api/auth/me').then(function(fresh){if(TV.state&&fresh)TV.state.me=fresh;init()}).catch(init);
+  }
+  init();
 }});
 `
 
-export const kbViewJs = [kbCoreJs, kbSpaceRulesJs, kbSpacesJs, kbBatchMountJs, kbDocsJs, kbDocDetailJs, kbBootJs, '\n})();\n'].join('\n')
+export const kbViewJs = [kbCoreJs, kbOverviewJs, kbSpaceRulesJs, kbSpaceFilesJs, kbSpacesJs, kbBatchMountJs, kbDocsJs, kbDocDetailJs, kbBootJs, '\n})();\n'].join('\n')

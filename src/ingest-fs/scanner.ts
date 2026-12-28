@@ -26,9 +26,11 @@ import {
   compileSpaceRules,
   isImageCandidateExt,
   isUnsupportedMetaOnlyExt,
+  loadDetailedTagMapForSpace,
   loadSpaceIndexRules,
   MAX_DOC_SCAN_BYTES,
   resolveIndexPolicy,
+  resolveTagCodesFromMap,
   toPolicySpaceInput,
   type ResolvedIndexPolicy,
 } from './index-policy.js'
@@ -733,6 +735,7 @@ async function scanSpaceWithWorker(
   const rules = loadIgnoreRules(rootReal)
   const ragIgnoreRules = loadRagIgnoreRules(rootReal)
   const compiledSpaceRules = compileSpaceRules(loadSpaceIndexRules(db, spaceId))
+  const tagMap = loadDetailedTagMapForSpace(db, spaceId)
   const mode = space.ingest_mode
   const baseAllowCloudOcr = opts.parserOptions?.allowCloudOcr ?? Number(space.allow_cloud_ocr) === 1
   const policySpace = toPolicySpaceInput(space, baseAllowCloudOcr)
@@ -983,6 +986,7 @@ async function scanSpaceWithWorker(
             fileExt: row.ext,
             fileSize: row.file_size,
             indexLevelOverride: existing?.index_level_override ?? null,
+            tagCodes: resolveTagCodesFromMap(tagMap, row.rel_path, row.ext),
           },
           policySpace,
           compiledSpaceRules,
@@ -1445,6 +1449,7 @@ async function runScanSpace(
     const rules = loadIgnoreRules(rootReal)
     const ragIgnoreRules = loadRagIgnoreRules(rootReal)
     const compiledSpaceRules = compileSpaceRules(loadSpaceIndexRules(db, spaceId))
+    const tagMap = loadDetailedTagMapForSpace(db, spaceId)
     const items: ScanItem[] = []
     const counters: CollectCounters = { ignored: 0 }
     let scopedItems: ScanItem[]
@@ -1637,6 +1642,7 @@ async function runScanSpace(
           fileExt: item.fileExt,
           fileSize: item.size,
           indexLevelOverride: existing?.index_level_override ?? null,
+          tagCodes: resolveTagCodesFromMap(tagMap, item.relPath, item.fileExt),
         },
         policySpace,
         compiledSpaceRules,

@@ -23,7 +23,9 @@ kbBatchMountModal=function(){
    +'<label class="tv-row" style="display:flex;gap:4px;align-items:center"><input type="checkbox" id="bmPublic"><span>全员公共</span></label>'
    +(depts.length?depts.map(function(d){return '<label class="tv-row" style="display:flex;gap:4px;align-items:center"><input type="checkbox" data-bm-dept="'+esc(d.id)+'"><span>'+esc(d.name||d.code||('部门 #'+d.id))+'</span></label>'}).join(''):'<span class="tv-muted">暂无部门板块。</span>')
    +'</div></div><label class="tv-row"><span class="tv-muted">工作模式</span><select class="tv-select" id="bmModeSel">'
-   +'<option value="'+esc(MODE_SEARCH)+'">仅查资料</option><option value="'+esc(MODE_LEDGER)+'">自动识别入账</option><option value="'+esc(MODE_BOTH)+'">资料与入账双开启</option></select></label></div>'
+   +'<option value="'+esc(MODE_SEARCH)+'">仅查资料</option><option value="'+esc(MODE_LEDGER)+'">自动识别入账</option><option value="'+esc(MODE_BOTH)+'">资料与入账双开启</option></select></label>'
+   +'<label class="tv-row"><span class="tv-muted">默认索引级别</span><select class="tv-select" id="bmIndexMode">'
+   +'<option value="">按部门智能推荐</option><option value="meta_only">L1 仅文件</option><option value="text_only">L2 全文</option><option value="full_rag">L3 核心问答</option></select></label></div>'
    +'</div><div class="tv-row" style="margin-top:10px"><button type="button" class="tv-btn tv-btn-primary" id="bmSubmit">一键批量挂载</button></div>';
   var content=TV.modal('批量挂载 NAS 目录',html);if(!content)return;
   var modal=content.closest?content.closest('.tv-modal'):null;if(modal){modal.style.maxWidth='820px';modal.style.width='94vw'}
@@ -96,6 +98,7 @@ kbBatchMountModal=function(){
     var deptIds=isPub?[]:$$('[data-bm-dept]',content).filter(function(x){return x.checked}).map(function(x){return Number(x.getAttribute('data-bm-dept'))}).filter(function(n){return n>0});
     if(!isPub&&!deptIds.length){TV.toast('请选择归属部门或勾选「全员公共」','warn');return}
     var mode=val('#bmModeSel')||MODE_SEARCH;
+    var indexMode=val('#bmIndexMode');
     var folders=fkeys.map(function(key){
       var it=bm.selectedFolders[key]||{};var f={name:it.name||'目录',ingestMode:mode,departmentIds:deptIds};
       if(bm.mode==='local'){f.sourceType='local';f.hostMountPath=it.fullPath||it.relPath||''}
@@ -111,7 +114,9 @@ kbBatchMountModal=function(){
       return f;
     });
     submit.disabled=true;submit.textContent='正在批量挂载…';
-    TV.api('POST','/api/spaces/batch',{folders:folders,files:files}).then(function(res){
+    var batchPayload={folders:folders,files:files};
+    if(indexMode)batchPayload.indexMode=indexMode;
+    TV.api('POST','/api/spaces/batch',batchPayload).then(function(res){
       var mounted=res&&(res.createdSpaces||res.spaces||res.created),mCount=Array.isArray(mounted)?mounted.length:folders.length;
       var q=res&&res.queuedFiles,qCount=Array.isArray(q)?q.length:(typeof q==='number'?q:files.length);
       var errs=(res&&Array.isArray(res.errors))?res.errors.length:0;

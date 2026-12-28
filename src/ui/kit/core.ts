@@ -116,7 +116,7 @@ TV.confirmDialog = function(title, message){
     if(pendingConfirm){ var prev = pendingConfirm; pendingConfirm = null; prev(false); }
     var ov = document.createElement('div');
     ov.id = 'tv-confirm-overlay';
-    ov.style.cssText = 'position:fixed;inset:0;z-index:95;display:flex;align-items:center;justify-content:center;padding:16px';
+    ov.style.cssText = 'position:fixed;inset:0;z-index:110;display:flex;align-items:center;justify-content:center;padding:16px';
     ov.innerHTML = '<div class="tv-modal-mask" data-cf="cancel"></div>'
       + '<div class="tv-modal" role="dialog" aria-modal="true" style="margin:0;width:min(460px,94vw)">'
       + '<div class="tv-modal-head"><div class="tv-modal-title">' + TV.esc(title || '请确认') + '</div>'

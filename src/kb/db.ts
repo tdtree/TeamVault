@@ -431,6 +431,8 @@ export interface ListDocumentsOptions {
   allowedDeptIds?: number[] | null
   department_id?: number | null | 'public'
   doc_source?: 'nas' | 'web' | 'upload' | 'non_nas'
+  category?: string
+  enabled?: 0 | 1 | 'all'
   search?: string
   /** 是否包含历史版本（默认仅 is_latest = 1） */
   includeHistorical?: boolean
@@ -492,6 +494,15 @@ export function listDocuments(db: Db, opts: ListDocumentsOptions = {}): KbDocume
     where.push(`(doc_source = 'upload' AND indexed_file_id IS NULL)`)
   } else if (opts.doc_source === 'non_nas') {
     where.push(`(indexed_file_id IS NULL AND doc_source IN ('web', 'upload'))`)
+  }
+  const category = (opts.category ?? '').trim()
+  if (category) {
+    where.push('category = ?')
+    params.push(category)
+  }
+  if (opts.enabled === 0 || opts.enabled === 1) {
+    where.push('enabled = ?')
+    params.push(opts.enabled)
   }
   const search = (opts.search ?? '').trim()
   if (search) {

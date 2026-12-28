@@ -835,11 +835,16 @@ const APP_SETTINGS_MIGRATE_COLUMNS: Array<[string, string]> = [
   ['rag_cleanup_l2_days', `INTEGER NOT NULL DEFAULT 14`],
   ['rag_cleanup_l3_days', `INTEGER NOT NULL DEFAULT 30`],
   ['ai_auto_commit_ledger', `INTEGER NOT NULL DEFAULT 0`],
+  ['allow_self_register', `INTEGER NOT NULL DEFAULT 1`],
+  ['register_require_approval', `INTEGER NOT NULL DEFAULT 0`],
+  ['register_invite_code', `TEXT NOT NULL DEFAULT ''`],
+  ['register_default_dept_id', `INTEGER DEFAULT NULL`],
 ]
 
-// V6：用户主部门（可空）
+// V6：用户主部门（可空）与自助注册待审核标记
 const USERS_MIGRATE_COLUMNS: Array<[string, string]> = [
   ['primary_department_id', `INTEGER`],
+  ['pending_approval', `INTEGER NOT NULL DEFAULT 0`],
 ]
 
 const SESSIONS_MIGRATE_COLUMNS: Array<[string, string]> = [

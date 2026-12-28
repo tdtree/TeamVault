@@ -46,12 +46,24 @@ function applyCapsule(prog, cleanup){
     setCapsule('索引正常', false);
   }
 }
+function mergeSpaces(nextList){
+  var prev = Array.isArray(TV.state.spaces) ? TV.state.spaces : [];
+  var byId = {};
+  for(var i=0;i<prev.length;i++){
+    var p = prev[i];
+    if(p && p.id !== undefined && p.id !== null) byId[String(p.id)] = p;
+  }
+  return (Array.isArray(nextList) ? nextList : []).map(function(sp){
+    if(!sp) return sp;
+    return Object.assign({}, byId[String(sp.id)] || {}, sp);
+  });
+}
 async function refresh(){
   if(!(TV.state && TV.state.me)) return;
   try{
     var snap = await fetchProgressSnapshot(openFlag);
     var spaces = (snap && Array.isArray(snap.spaces)) ? snap.spaces : [];
-    TV.state.spaces = spaces;
+    TV.state.spaces = mergeSpaces(spaces);
     applyCapsule(snap && snap.progress, snap && snap.cleanup);
     if(openFlag) renderDrawer(snap);
   }catch(e){
@@ -243,7 +255,7 @@ async function loadDrawer(){
   if(body) body.innerHTML = '<p class="tv-muted">正在加载同步进度…</p>';
   try{
     var snap = await fetchProgressSnapshot(true);
-    if(snap && Array.isArray(snap.spaces)) TV.state.spaces = snap.spaces;
+    if(snap && Array.isArray(snap.spaces)) TV.state.spaces = mergeSpaces(snap.spaces);
     applyCapsule(snap && snap.progress, snap && snap.cleanup);
     renderDrawer(snap);
   }catch(e){

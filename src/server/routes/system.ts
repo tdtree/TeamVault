@@ -493,6 +493,20 @@ function serializeSettings(ctx: ApiContext, row: AppSettingsRow): Record<string,
     webhook_url_set: webhookSet,
     webhook_url_masked: webhookMasked,
     ai_auto_commit_ledger: Number((r as any).ai_auto_commit_ledger) === 1 ? 1 : 0,
+    allow_self_register:
+      r.allow_self_register === undefined || r.allow_self_register === null
+        ? 1
+        : Number(r.allow_self_register) === 1
+          ? 1
+          : 0,
+    register_require_approval: Number(r.register_require_approval ?? 0) === 1 ? 1 : 0,
+    register_invite_code: String(r.register_invite_code ?? ''),
+    register_default_dept_id:
+      r.register_default_dept_id !== undefined &&
+      r.register_default_dept_id !== null &&
+      Number(r.register_default_dept_id) > 0
+        ? Number(r.register_default_dept_id)
+        : null,
     modelConfig,
   }
 }
@@ -1565,6 +1579,31 @@ export function registerSystemRoutes(router: Router, _appCtx: AppContext): void 
       next.max_ledger_ingest_per_scan = maxLedgerIngest
       next.ocr_concurrency = ocrConcurrency
 
+      const v1ModelFields = new Set([
+        'base_url',
+        'chat_base_url',
+        'vision_base_url',
+        'embed_base_url',
+        'rerank_base_url',
+        'chat_model',
+        'vision_model',
+        'embed_model',
+        'rerank_model',
+        'vision_same_as_chat',
+        'embed_same_as_chat',
+        'rerank_enabled',
+        'rerank_same_as_embed',
+        'rerank_top_n',
+        'api_key',
+        'chat_api_key',
+        'vision_api_key',
+        'embed_api_key',
+        'rerank_api_key',
+      ])
+      const nextModelConfigV2 = changed.some((c) => v1ModelFields.has(c))
+        ? ''
+        : String(existing.model_config_v2_json ?? '')
+
       ctx.db
         .prepare(
           `UPDATE app_settings SET
@@ -1577,7 +1616,7 @@ export function registerSystemRoutes(router: Router, _appCtx: AppContext): void 
              similarity_threshold = ?, max_ocr_pages_per_file = ?, daily_ocr_page_budget = ?,
              max_ledger_ingest_per_scan = ?, ocr_concurrency = ?,
              ar_aging_alert_days = ?, scan_interval_min = ?, webhook_type = ?,
-             webhook_url_enc = ?, remind_hour = ?, model_config_v2_json = '', updated_at = ?
+             webhook_url_enc = ?, remind_hour = ?, model_config_v2_json = ?, updated_at = ?
            WHERE id = 1`,
         )
         .run(
@@ -1610,6 +1649,7 @@ export function registerSystemRoutes(router: Router, _appCtx: AppContext): void 
           next.webhook_type,
           next.webhook_url_enc,
           next.remind_hour,
+          nextModelConfigV2,
           now,
         )
 
@@ -2197,6 +2237,109 @@ export function registerSystemRoutes(router: Router, _appCtx: AppContext): void 
         }
       }
     }
+  })
+
+  // ==================== 自助注册与审批策略 ====================
+
+  router.add('GET', '/api/settings/register', async (ctx) => {
+    requireAdmin(ctx)
+    const r: any = loadSettings(ctx)
+    ctx.ok({
+      allow_self_register:
+        r.allow_self_register === undefined || r.allow_self_register === null
+          ? 1
+          : Number(r.allow_self_register) === 1
+            ? 1
+            : 0,
+      register_require_approval: Number(r.register_require_approval ?? 0) === 1 ? 1 : 0,
+      register_invite_code: String(r.register_invite_code ?? ''),
+      register_default_dept_id:
+        r.register_default_dept_id !== undefined &&
+        r.register_default_dept_id !== null &&
+        Number(r.register_default_dept_id) > 0
+          ? Number(r.register_default_dept_id)
+          : null,
+    })
+  })
+
+  router.add('PUT', '/api/settings/register', async (ctx) => {
+    const admin = requireAdmin(ctx)
+    const body = await ctx.readJson<Record<string, any>>()
+    const existing: any = loadSettings(ctx)
+    const allowSelf =
+      hasOwn(body, 'allow_self_register') || hasOwn(body, 'allowSelfRegister')
+        ? parseBoolFlag(
+            body.allow_self_register ?? body.allowSelfRegister,
+            '是否开放自助注册',
+          )
+        : existing.allow_self_register === undefined || existing.allow_self_register === null
+          ? 1
+          : Number(existing.allow_self_register) === 1
+            ? 1
+            : 0
+    const requireApproval =
+      hasOwn(body, 'register_require_approval') || hasOwn(body, 'registerRequireApproval')
+        ? parseBoolFlag(
+            body.register_require_approval ?? body.registerRequireApproval,
+            '是否需要管理员审核',
+          )
+        : Number(existing.register_require_approval ?? 0) === 1
+          ? 1
+          : 0
+    const inviteCode =
+      hasOwn(body, 'register_invite_code') || hasOwn(body, 'registerInviteCode')
+        ? asText(body.register_invite_code ?? body.registerInviteCode).slice(0, 64)
+        : String(existing.register_invite_code ?? '').trim()
+    let defaultDeptId: number | null =
+      existing.register_default_dept_id !== undefined &&
+      existing.register_default_dept_id !== null &&
+      Number(existing.register_default_dept_id) > 0
+        ? Number(existing.register_default_dept_id)
+        : null
+    if (hasOwn(body, 'register_default_dept_id') || hasOwn(body, 'registerDefaultDeptId')) {
+      const raw = body.register_default_dept_id ?? body.registerDefaultDeptId
+      if (raw === null || raw === '' || raw === 0 || raw === '0' || raw === 'null') {
+        defaultDeptId = null
+      } else {
+        const dn = Number(raw)
+        if (!Number.isInteger(dn) || dn <= 0) throw ctx.fail(400, '无效的默认部门编号')
+        const dept = ctx.db.prepare(`SELECT id FROM departments WHERE id = ?`).get(dn)
+        if (!dept) throw ctx.fail(400, `默认部门 #${dn} 不存在`)
+        defaultDeptId = dn
+      }
+    }
+    const now = ctx.nowMs()
+    ctx.db
+      .prepare(
+        `UPDATE app_settings SET
+           allow_self_register = ?, register_require_approval = ?,
+           register_invite_code = ?, register_default_dept_id = ?, updated_at = ?
+         WHERE id = 1`,
+      )
+      .run(allowSelf, requireApproval, inviteCode, defaultDeptId, now)
+    writeAuditLog(
+      ctx.db,
+      {
+        username: admin.username,
+        action: 'register_policy',
+        target_type: 'app_settings',
+        target_id: 1,
+        summary: `更新自助注册策略（开放=${allowSelf}，审核=${requireApproval}，邀请码=${inviteCode ? '已设置' : '未设置'}）`,
+        snapshot: {
+          allow_self_register: allowSelf,
+          register_require_approval: requireApproval,
+          has_invite_code: Boolean(inviteCode),
+          register_default_dept_id: defaultDeptId,
+        },
+      },
+      now,
+    )
+    ctx.ok({
+      allow_self_register: allowSelf,
+      register_require_approval: requireApproval,
+      register_invite_code: inviteCode,
+      register_default_dept_id: defaultDeptId,
+    })
   })
 
   // ==================== AI 自动直写正式台账与专用 Excel 导出目录 ====================

@@ -190,6 +190,174 @@ export function extractTagCodesForFile(relPath: string, fileExt: string): string
   }
 }
 
+export interface FileTagMapEntry {
+  hasManual: boolean
+  manualCodes: string[]
+  autoCodes: string[]
+}
+
+// 预加载某空间在 file_tags 中的人工/自动标签，供扫盘与批量策略重算复用（避免 N+1 查询）
+export function loadManualTagMapForSpace(
+  db: Database.Database | null | undefined,
+  spaceId: number | null | undefined,
+): Map<string, string[]> {
+  const out = new Map<string, string[]>()
+  const sid = Number(spaceId)
+  if (!db || !Number.isInteger(sid) || sid <= 0) return out
+  const prefix = `nas:${sid}:`
+  const escaped = prefix.replace(/[\\%_]/g, '\\$&')
+  try {
+    const rows = db
+      .prepare(
+        `SELECT source_ref, tag_code, source
+         FROM file_tags
+         WHERE (space_id = ? OR source_ref LIKE ? ESCAPE '\\')
+           AND source_ref LIKE ? ESCAPE '\\'
+           AND needs_review = 0`,
+      )
+      .all(sid, `${escaped}%`, `${escaped}%`) as Array<{
+      source_ref: string
+      tag_code: string
+      source: string
+    }>
+    const grouped = new Map<string, { manual: Set<string>; auto: Set<string>; hasManual: boolean }>()
+    for (const r of rows) {
+      const ref = String(r.source_ref ?? '')
+      if (!ref.startsWith(prefix)) continue
+      const rel = normalizeRel(ref.slice(prefix.length))
+      if (!rel) continue
+      const code = String(r.tag_code ?? '').trim()
+      if (!code) continue
+      let g = grouped.get(rel)
+      if (!g) {
+        g = { manual: new Set(), auto: new Set(), hasManual: false }
+        grouped.set(rel, g)
+      }
+      if (r.source === 'manual' || r.source === 'user_confirmed') {
+        g.hasManual = true
+        g.manual.add(code)
+      } else {
+        g.auto.add(code)
+      }
+    }
+    for (const [rel, g] of grouped.entries()) {
+      if (g.hasManual) out.set(rel, Array.from(g.manual))
+      else if (g.auto.size > 0) out.set(rel, Array.from(g.auto))
+    }
+  } catch {
+    /* 旧库或无 file_tags 表时静默回退文件名推断 */
+  }
+  return out
+}
+
+// 统一解析文件业务标签：存在人工确认（manual / user_confirmed）标签时以人工为准，否则合并库标签与文件名推断
+export function resolveFileTagCodes(
+  db: Database.Database | null | undefined,
+  spaceId: number | null | undefined,
+  relPath: string,
+  fileExt: string,
+  preloadedTagMap?: Map<string, string[]>,
+): string[] {
+  const clean = normalizeRel(relPath)
+  const sid = Number(spaceId)
+  const fallback = extractTagCodesForFile(clean, fileExt)
+  if (preloadedTagMap) {
+    const hit = preloadedTagMap.get(clean)
+    if (!hit) return fallback
+    // 如果 preloadedMap 来自 loadManualTagMapForSpace，人工覆盖可能不含自动项；为精确区分，单查场景走下面 SQL，
+    // 批量场景直接用 preloaded（若要严格区分 manual/auto 可调用 loadDetailedTagMapForSpace）。
+    return hit
+  }
+  if (!db || !Number.isInteger(sid) || sid <= 0) return fallback
+  const sourceRef = `nas:${sid}:${clean}`
+  try {
+    const rows = db
+      .prepare(
+        `SELECT tag_code, source FROM file_tags WHERE source_ref = ? AND needs_review = 0`,
+      )
+      .all(sourceRef) as Array<{ tag_code: string; source: string }>
+    if (rows.length === 0) return fallback
+    const manual = new Set<string>()
+    const auto = new Set<string>()
+    let hasManual = false
+    for (const r of rows) {
+      const code = String(r.tag_code ?? '').trim()
+      if (!code) continue
+      if (r.source === 'manual' || r.source === 'user_confirmed') {
+        hasManual = true
+        manual.add(code)
+      } else {
+        auto.add(code)
+      }
+    }
+    if (hasManual) return Array.from(manual)
+    return Array.from(new Set([...auto, ...fallback]))
+  } catch {
+    return fallback
+  }
+}
+
+export function resolveTagCodesFromMap(
+  tagMap: Map<string, FileTagMapEntry> | null | undefined,
+  relPath: string,
+  fileExt: string,
+): string[] {
+  const clean = normalizeRel(relPath)
+  const fallback = extractTagCodesForFile(clean, fileExt)
+  const entry = tagMap?.get(clean)
+  if (!entry) return fallback
+  if (entry.hasManual) return entry.manualCodes
+  return Array.from(new Set([...entry.autoCodes, ...fallback]))
+}
+
+export function loadDetailedTagMapForSpace(
+  db: Database.Database | null | undefined,
+  spaceId: number | null | undefined,
+): Map<string, FileTagMapEntry> {
+  const out = new Map<string, FileTagMapEntry>()
+  const sid = Number(spaceId)
+  if (!db || !Number.isInteger(sid) || sid <= 0) return out
+  const prefix = `nas:${sid}:`
+  const escaped = prefix.replace(/[\\%_]/g, '\\$&')
+  try {
+    const rows = db
+      .prepare(
+        `SELECT source_ref, tag_code, source
+         FROM file_tags
+         WHERE (space_id = ? OR source_ref LIKE ? ESCAPE '\\')
+           AND source_ref LIKE ? ESCAPE '\\'
+           AND needs_review = 0`,
+      )
+      .all(sid, `${escaped}%`, `${escaped}%`) as Array<{
+      source_ref: string
+      tag_code: string
+      source: string
+    }>
+    for (const r of rows) {
+      const ref = String(r.source_ref ?? '')
+      if (!ref.startsWith(prefix)) continue
+      const rel = normalizeRel(ref.slice(prefix.length))
+      if (!rel) continue
+      const code = String(r.tag_code ?? '').trim()
+      if (!code) continue
+      let entry = out.get(rel)
+      if (!entry) {
+        entry = { hasManual: false, manualCodes: [], autoCodes: [] }
+        out.set(rel, entry)
+      }
+      if (r.source === 'manual' || r.source === 'user_confirmed') {
+        entry.hasManual = true
+        if (!entry.manualCodes.includes(code)) entry.manualCodes.push(code)
+      } else if (!entry.autoCodes.includes(code)) {
+        entry.autoCodes.push(code)
+      }
+    }
+  } catch {
+    /* ignore */
+  }
+  return out
+}
+
 export function toPolicySpaceInput(space: Partial<MountSpaceRow>, overrideAllowCloudOcr?: boolean): PolicySpaceInput {
   return {
     ingestMode: space.ingest_mode ?? 'kb_only',

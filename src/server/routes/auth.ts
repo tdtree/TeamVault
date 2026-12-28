@@ -17,9 +17,68 @@ import {
   resolveEffectiveUser,
   type SessionUserRow,
 } from '../../auth/session.js'
-import { writeAuditLog } from '../../ledger/db.js'
+import { getManualPublicSpace, writeAuditLog } from '../../ledger/db.js'
 import type { UserRow } from '../../ledger/types.js'
 import type { ApiContext, AppContext, Router } from '../http.js'
+
+const REGISTER_WINDOW_MS = 10 * 60 * 1000
+const REGISTER_MAX_PER_WINDOW = 30
+const registerHitsByIp = new Map<string, number[]>()
+
+export function resetRegisterRateLimit(): void {
+  registerHitsByIp.clear()
+}
+
+function checkRegisterRateLimit(ip: string, nowMs: number): boolean {
+  if (!ip) return true
+  const cutoff = nowMs - REGISTER_WINDOW_MS
+  const prev = registerHitsByIp.get(ip) ?? []
+  const recent = prev.filter((ts) => ts > cutoff)
+  if (recent.length >= REGISTER_MAX_PER_WINDOW) {
+    registerHitsByIp.set(ip, recent)
+    return false
+  }
+  recent.push(nowMs)
+  registerHitsByIp.set(ip, recent)
+  if (registerHitsByIp.size > 2000) {
+    for (const [k, arr] of registerHitsByIp.entries()) {
+      const keep = arr.filter((ts) => ts > cutoff)
+      if (keep.length === 0) registerHitsByIp.delete(k)
+      else registerHitsByIp.set(k, keep)
+    }
+  }
+  return true
+}
+
+function readRegisterSettings(db: ApiContext['db']): {
+  allow_self_register: number
+  register_require_approval: number
+  register_invite_code: string
+  register_default_dept_id: number | null
+} {
+  const row = db
+    .prepare(
+      `SELECT allow_self_register, register_require_approval, register_invite_code, register_default_dept_id
+       FROM app_settings WHERE id = 1`,
+    )
+    .get() as Record<string, any> | undefined
+  const rawDept = row?.register_default_dept_id
+  const deptId =
+    rawDept !== undefined && rawDept !== null && Number.isInteger(Number(rawDept)) && Number(rawDept) > 0
+      ? Number(rawDept)
+      : null
+  return {
+    allow_self_register:
+      row?.allow_self_register === undefined || row?.allow_self_register === null
+        ? 1
+        : Number(row.allow_self_register) === 1
+          ? 1
+          : 0,
+    register_require_approval: Number(row?.register_require_approval ?? 0) === 1 ? 1 : 0,
+    register_invite_code: String(row?.register_invite_code ?? '').trim(),
+    register_default_dept_id: deptId,
+  }
+}
 
 function asFlag(value: unknown, fallback: number): number {
   if (value === undefined || value === null || value === '') return fallback
@@ -44,6 +103,7 @@ function hasOwnKey(obj: any, key: string): boolean {
 function publicUser(row: UserRow | SessionUserRow | Record<string, any>): Record<string, any> {
   const { password_hash: _passwordHash, __default_member: _defaultMember, ...rest } = row as any
   if (rest.primary_department_id === undefined) rest.primary_department_id = null
+  rest.pending_approval = Number(rest.pending_approval ?? 0)
   return rest
 }
 
@@ -279,6 +339,173 @@ function countOtherActiveAdmins(ctx: ApiContext, excludeId: number): number {
 }
 
 export function registerAuthRoutes(router: Router, _appCtx: AppContext): void {
+  // ---------- 自助注册配置（公开） ----------
+  router.add(
+    'GET',
+    '/api/auth/register-config',
+    async (ctx) => {
+      const s = readRegisterSettings(ctx.db)
+      const enabled = s.allow_self_register === 1
+      const departments = enabled
+        ? (ctx.db
+            .prepare(
+              `SELECT id, code, name FROM departments WHERE enabled = 1 ORDER BY sort_order ASC, id ASC`,
+            )
+            .all() as Array<{ id: number; code: string; name: string }>)
+        : []
+      ctx.ok({
+        enabled,
+        requireApproval: s.register_require_approval === 1,
+        requireInviteCode: s.register_invite_code.length > 0,
+        defaultDeptId: s.register_default_dept_id,
+        departments,
+      })
+    },
+    { public: true },
+  )
+
+  // ---------- 成员自助注册（公开） ----------
+  router.add(
+    'POST',
+    '/api/auth/register',
+    async (ctx) => {
+      const now = ctx.nowMs()
+      const ip = String(ctx.req?.socket?.remoteAddress ?? '').trim()
+      if (!checkRegisterRateLimit(ip, now)) {
+        throw ctx.fail(429, '注册请求过于频繁，请稍后再试')
+      }
+      const s = readRegisterSettings(ctx.db)
+      if (s.allow_self_register !== 1) {
+        throw ctx.fail(403, '当前未开放自助注册，请联系管理员开通账号')
+      }
+      const body = await ctx.readJson()
+      const username = asText(body?.username)
+      if (!/^[A-Za-z0-9_.\-\u4e00-\u9fff]{2,32}$/.test(username) || username.toLowerCase() === DEFAULT_MEMBER_USERNAME.toLowerCase()) {
+        throw ctx.fail(400, '用户名需为 2~32 位中英文、数字或 ._ -，且不可使用保留名称')
+      }
+      const exists = ctx.db
+        .prepare(`SELECT id FROM users WHERE LOWER(username) = LOWER(?)`)
+        .get(username)
+      if (exists) throw ctx.fail(400, '用户名已被占用，请更换后重试')
+
+      const displayRaw = asText(body?.display_name ?? body?.displayName) || username
+      const displayName = displayRaw.slice(0, 40)
+      const password = typeof body?.password === 'string' ? body.password : ''
+      if (password.length < 6) throw ctx.fail(400, '密码长度至少 6 位')
+
+      const inviteCode = asText(body?.invite_code ?? body?.inviteCode)
+      if (s.register_invite_code && inviteCode !== s.register_invite_code) {
+        throw ctx.fail(400, '企业注册邀请码不正确')
+      }
+
+      const rawDept = body?.department_id ?? body?.departmentId
+      let requestedDeptId: number | null = null
+      if (rawDept !== undefined && rawDept !== null && rawDept !== '' && rawDept !== 'public' && rawDept !== 'null') {
+        const dn = Number(rawDept)
+        if (!Number.isInteger(dn) || dn <= 0) throw ctx.fail(400, '所选部门不存在或已停用')
+        const deptRow = ctx.db
+          .prepare(`SELECT id FROM departments WHERE id = ? AND enabled = 1`)
+          .get(dn) as { id: number } | undefined
+        if (!deptRow) throw ctx.fail(400, '所选部门不存在或已停用')
+        requestedDeptId = Number(deptRow.id)
+      }
+
+      let defaultDeptId: number | null = null
+      if (s.register_default_dept_id) {
+        const defRow = ctx.db
+          .prepare(`SELECT id FROM departments WHERE id = ? AND enabled = 1`)
+          .get(s.register_default_dept_id) as { id: number } | undefined
+        defaultDeptId = defRow ? Number(defRow.id) : null
+      }
+      const primaryDeptId = requestedDeptId ?? defaultDeptId ?? null
+      const requireApproval = s.register_require_approval === 1
+
+      const tx = ctx.db.transaction(() => {
+        const info = ctx.db
+          .prepare(
+            `INSERT INTO users (
+               username, display_name, password_hash, is_admin, can_view_finance,
+               can_view_all_quotes, can_edit_ledger, can_manage_kb, active, must_change_pwd,
+               pending_approval, primary_department_id, created_at
+             ) VALUES (?, ?, ?, 0, 0, 0, 0, 0, ?, 0, ?, ?, ?)`,
+          )
+          .run(
+            username,
+            displayName,
+            hashPassword(password),
+            requireApproval ? 0 : 1,
+            requireApproval ? 1 : 0,
+            primaryDeptId,
+            now,
+          )
+        const userId = Number(info.lastInsertRowid)
+        const publicSpace = getManualPublicSpace(ctx.db)
+        if (publicSpace?.id) {
+          ctx.db
+            .prepare(`INSERT OR IGNORE INTO user_spaces (user_id, space_id) VALUES (?, ?)`)
+            .run(userId, Number(publicSpace.id))
+        }
+        if (requireApproval) {
+          if (primaryDeptId) {
+            ctx.db
+              .prepare(
+                `INSERT OR IGNORE INTO user_departments (user_id, department_id, can_edit_memory, role)
+                 VALUES (?, ?, 0, 'read')`,
+              )
+              .run(userId, primaryDeptId)
+          }
+        } else if (defaultDeptId) {
+          // 防越权：无需审核时仅自动授予管理员配置的默认部门只读权限
+          ctx.db
+            .prepare(
+              `INSERT OR IGNORE INTO user_departments (user_id, department_id, can_edit_memory, role)
+               VALUES (?, ?, 0, 'read')`,
+            )
+            .run(userId, defaultDeptId)
+        }
+        writeAuditLog(
+          ctx.db,
+          {
+            username,
+            action: 'self_register',
+            target_type: 'user',
+            target_id: userId,
+            summary: requireApproval
+              ? `成员提交自助注册申请：${username}（待管理员审核）`
+              : `成员自助注册成功：${username}`,
+            snapshot: {
+              username,
+              display_name: displayName,
+              primary_department_id: primaryDeptId,
+              default_dept_id: defaultDeptId,
+              require_approval: requireApproval,
+            },
+          },
+          now,
+        )
+        return userId
+      })
+      const userId = tx()
+      if (requireApproval) {
+        ctx.ok({
+          registered: true,
+          pendingApproval: true,
+          message: '注册申请已提交，请等待管理员审核通过后登录',
+        })
+        return
+      }
+      const row = ctx.db.prepare(`SELECT * FROM users WHERE id = ?`).get(userId) as UserRow
+      const session = createSession(ctx.db, userId)
+      ctx.setCookie(buildSessionCookie(session.token))
+      ctx.ok({
+        registered: true,
+        pendingApproval: false,
+        user: publicUser(row),
+      })
+    },
+    { public: true },
+  )
+
   // ---------- 登录 ----------
   router.add(
     'POST',
@@ -292,7 +519,12 @@ export function registerAuthRoutes(router: Router, _appCtx: AppContext): void {
         | UserRow
         | undefined
       if (!user) throw ctx.fail(401, '用户名或密码错误')
-      if (Number(user.active) !== 1) throw ctx.fail(403, '账号已停用，请联系管理员')
+      if (Number(user.active) !== 1) {
+        if (Number((user as any).pending_approval) === 1) {
+          throw ctx.fail(403, '账号正在等待管理员审核，审核通过后即可登录')
+        }
+        throw ctx.fail(403, '账号已停用，请联系管理员')
+      }
       if (!verifyPassword(password, user.password_hash)) throw ctx.fail(401, '用户名或密码错误')
 
       const session = createSession(ctx.db, Number(user.id))
@@ -620,13 +852,14 @@ export function registerAuthRoutes(router: Router, _appCtx: AppContext): void {
     const primaryAfter = primaryDeptId === undefined ? primaryBefore : primaryDeptId
     const rolesBefore = listUserDepartmentRoles(ctx.db, userId)
 
+    const nextPendingApproval = active === 1 ? 0 : Number((row as any).pending_approval ?? 0)
     const tx = ctx.db.transaction(() => {
       ctx.db
         .prepare(
           `UPDATE users SET
              display_name = ?, password_hash = ?, is_admin = ?, can_view_finance = ?,
              can_view_all_quotes = ?, can_edit_ledger = ?, can_manage_kb = ?, active = ?,
-             must_change_pwd = ?, primary_department_id = ?
+             must_change_pwd = ?, pending_approval = ?, primary_department_id = ?
            WHERE id = ?`,
         )
         .run(
@@ -639,6 +872,7 @@ export function registerAuthRoutes(router: Router, _appCtx: AppContext): void {
           canManageKb,
           active,
           mustChangePwd,
+          nextPendingApproval,
           primaryAfter,
           userId,
         )
@@ -727,6 +961,73 @@ export function registerAuthRoutes(router: Router, _appCtx: AppContext): void {
       now,
     )
     ctx.ok({ deleted: true, id: userId })
+  })
+
+  // 管理员一键审核通过待审批注册账号
+  router.add('POST', '/api/users/:id/approve', async (ctx) => {
+    const admin = requireAdmin(ctx)
+    const userId = parseIdParam(ctx)
+    const row = ctx.db.prepare(`SELECT * FROM users WHERE id = ?`).get(userId) as UserRow | undefined
+    if (!row) throw ctx.fail(404, '用户不存在')
+    const now = ctx.nowMs()
+    const tx = ctx.db.transaction(() => {
+      ctx.db
+        .prepare(`UPDATE users SET active = 1, pending_approval = 0 WHERE id = ?`)
+        .run(userId)
+      const existingSpaces = listUserSpaceIds(ctx.db, userId)
+      if (existingSpaces.length === 0) {
+        const publicSpace = getManualPublicSpace(ctx.db)
+        if (publicSpace?.id) {
+          ctx.db
+            .prepare(`INSERT OR IGNORE INTO user_spaces (user_id, space_id) VALUES (?, ?)`)
+            .run(userId, Number(publicSpace.id))
+        }
+      }
+      const primaryDeptId =
+        row.primary_department_id !== undefined &&
+        row.primary_department_id !== null &&
+        Number(row.primary_department_id) > 0
+          ? Number(row.primary_department_id)
+          : null
+      if (primaryDeptId) {
+        const deptExists = ctx.db
+          .prepare(`SELECT id FROM departments WHERE id = ?`)
+          .get(primaryDeptId)
+        if (deptExists) {
+          const ud = ctx.db
+            .prepare(`SELECT 1 FROM user_departments WHERE user_id = ? AND department_id = ?`)
+            .get(userId, primaryDeptId)
+          if (!ud) {
+            ctx.db
+              .prepare(
+                `INSERT INTO user_departments (user_id, department_id, can_edit_memory, role)
+                 VALUES (?, ?, 0, 'read')`,
+              )
+              .run(userId, primaryDeptId)
+          }
+        }
+      }
+      writeAuditLog(
+        ctx.db,
+        {
+          username: admin.username,
+          action: 'approve_user',
+          target_type: 'user',
+          target_id: userId,
+          summary: `审核通过注册账号 ${row.username}`,
+          snapshot: { username: row.username, primary_department_id: primaryDeptId },
+        },
+        now,
+      )
+    })
+    tx()
+    const updated = ctx.db.prepare(`SELECT * FROM users WHERE id = ?`).get(userId) as UserRow
+    ctx.ok({
+      ...publicUser(updated),
+      primary_department_id: (updated as any).primary_department_id ?? null,
+      department_roles: listUserDepartmentRoles(ctx.db, userId),
+      space_ids: listUserSpaceIds(ctx.db, userId),
+    })
   })
 
   // 用户空间授权（供需要独立操作时使用）
