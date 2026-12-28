@@ -30,6 +30,7 @@ function ctInvoiceHtml(inv){
   html+='<span class="tv-muted">'+esc(inv.issue_date||'')+'</span>';
   html+='<span class="tv-muted">'+esc(inv.issuer_entity||'开票方未填写')+'</span>';
   html+='<span class="tv-badge '+(st==='valid'?'green':'red')+'">'+ctInvLabel(st)+'</span>';
+  html+='<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-inv-edit="'+esc(inv.id)+'">编辑</button>';
   if(st==='valid'){
     html+='<button type="button" class="tv-btn tv-btn-ghost" data-inv="'+esc(inv.id)+'" data-inv-status="voided">作废</button>';
     html+='<button type="button" class="tv-btn tv-btn-ghost" data-inv="'+esc(inv.id)+'" data-inv-status="red_offset">红冲</button>';
@@ -42,6 +43,7 @@ function ctPaymentHtml(p){
   html+='<b>'+money(p.amount)+'</b><span class="tv-muted">'+esc(p.pay_date||'')+'</span>';
   html+='<span>'+esc(p.payer_name||'付款方未填写')+'</span>';
   html+='<span class="tv-muted">收款主体：'+esc(p.receiver_entity||'未填写')+'</span>';
+  html+='<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-pay-edit="'+esc(p.id)+'">编辑</button>';
   if(p.source_ref)html+='<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-preview-open="'+esc(p.source_ref)+'" data-preview-title="收款回单">预览</button>';
   return html+'</div>';
 }
@@ -103,6 +105,22 @@ function ctWireDetail(box,cid){
       TV.api('PUT','/api/contracts/milestones/'+mid,{status:st}).then(function(){
         TV.toast(st==='paid'?'已标记为已收款':'已标记为豁免','ok');ctReloadDetail(cid);
       }).catch(function(e){msBtn.disabled=false;TV.toast(e.message||'更新节点失败','err')});
+      return;
+    }
+    var invEdit=t&&t.closest?t.closest('[data-inv-edit]'):null;
+    if(invEdit){
+      var ieid=Number(invEdit.getAttribute('data-inv-edit'));
+      var det=ctState.details[cid]||{};
+      var irow=(det.invoices||[]).filter(function(x){return Number(x.id)===ieid})[0];
+      if(irow)ctEditInvoiceModal(irow,cid);
+      return;
+    }
+    var payEdit=t&&t.closest?t.closest('[data-pay-edit]'):null;
+    if(payEdit){
+      var peid=Number(payEdit.getAttribute('data-pay-edit'));
+      var det2=ctState.details[cid]||{};
+      var prow=(det2.payments||[]).filter(function(x){return Number(x.id)===peid})[0];
+      if(prow)ctEditPaymentModal(prow,cid);
       return;
     }
     var invBtn=t&&t.closest?t.closest('[data-inv]'):null;

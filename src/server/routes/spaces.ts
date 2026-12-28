@@ -1912,7 +1912,7 @@ export function registerSpacesRoutes(router: Router, _appCtx: AppContext): void 
       ? (ctx.db.prepare(`SELECT id FROM mount_spaces ORDER BY id ASC`).all() as Array<{ id: number }>).map((r) => Number(r.id))
       : getSpaceScope(ctx.db, user)
     if (spaceIdsAll.length === 0) {
-      ctx.ok({ total: 0, byStatus: { ocr_capped: 0, encrypted_skipped: 0 }, spaces: [], items: [] })
+      ctx.ok({ total: 0, byStatus: { ocr_capped: 0, encrypted_skipped: 0 }, errorCount: 0, spaces: [], items: [] })
       return
     }
     const rawSpaceId = Number(ctx.query.get('spaceId') ?? '0')
@@ -1921,8 +1921,8 @@ export function registerSpacesRoutes(router: Router, _appCtx: AppContext): void 
       throw ctx.fail(403, PERMISSION_DENIED_ERROR)
     }
     const statusParam = asText(ctx.query.get('status'))
-    if (statusParam && statusParam !== 'ocr_capped' && statusParam !== 'encrypted_skipped') {
-      throw ctx.fail(400, '状态筛选只能为 ocr_capped 或 encrypted_skipped')
+    if (statusParam && statusParam !== 'ocr_capped' && statusParam !== 'encrypted_skipped' && statusParam !== 'error') {
+      throw ctx.fail(400, '状态筛选只能为 ocr_capped、encrypted_skipped 或 error')
     }
     const limitRaw = Number(ctx.query.get('limit') ?? '50')
     const offsetRaw = Number(ctx.query.get('offset') ?? '0')
@@ -1930,12 +1930,13 @@ export function registerSpacesRoutes(router: Router, _appCtx: AppContext): void 
     const offset = Number.isFinite(offsetRaw) ? Math.max(0, Math.floor(offsetRaw)) : 0
 
     const phAll = spaceIdsAll.map(() => '?').join(',')
+    const countStatuses = statusParam === 'error' ? `'error'` : `'ocr_capped', 'encrypted_skipped'`
     const spaceCountRows = ctx.db
       .prepare(
         `SELECT f.space_id, s.name AS space_name, COUNT(*) AS cnt
          FROM indexed_files f
          LEFT JOIN mount_spaces s ON s.id = f.space_id
-         WHERE f.space_id IN (${phAll}) AND f.status IN ('ocr_capped', 'encrypted_skipped')
+         WHERE f.space_id IN (${phAll}) AND f.status IN (${countStatuses})
          GROUP BY f.space_id
          ORDER BY cnt DESC, f.space_id ASC`,
       )
@@ -1946,19 +1947,26 @@ export function registerSpacesRoutes(router: Router, _appCtx: AppContext): void 
     const byStatusRows = ctx.db
       .prepare(
         `SELECT status, COUNT(*) AS cnt FROM indexed_files
-         WHERE space_id IN (${phScope}) AND status IN ('ocr_capped', 'encrypted_skipped')
+         WHERE space_id IN (${phScope}) AND status IN ('ocr_capped', 'encrypted_skipped', 'error')
          GROUP BY status`,
       )
       .all(...scopeIds) as Array<{ status: string; cnt: number }>
     const byStatus = { ocr_capped: 0, encrypted_skipped: 0 }
+    let errorCount = 0
     for (const r of byStatusRows) {
       if (r.status === 'ocr_capped') byStatus.ocr_capped = Number(r.cnt ?? 0)
       if (r.status === 'encrypted_skipped') byStatus.encrypted_skipped = Number(r.cnt ?? 0)
+      if (r.status === 'error') errorCount = Number(r.cnt ?? 0)
     }
 
     const whereStatuses = statusParam ? [statusParam] : ['ocr_capped', 'encrypted_skipped']
     const phStatus = whereStatuses.map(() => '?').join(',')
-    const total = statusParam ? byStatus[statusParam as 'ocr_capped' | 'encrypted_skipped'] : byStatus.ocr_capped + byStatus.encrypted_skipped
+    const total =
+      statusParam === 'error'
+        ? errorCount
+        : statusParam
+          ? byStatus[statusParam as 'ocr_capped' | 'encrypted_skipped']
+          : byStatus.ocr_capped + byStatus.encrypted_skipped
     const items = ctx.db
       .prepare(
         `SELECT f.id, f.space_id, s.name AS space_name, f.rel_path, f.file_ext, f.status,
@@ -1974,6 +1982,7 @@ export function registerSpacesRoutes(router: Router, _appCtx: AppContext): void 
     ctx.ok({
       total,
       byStatus,
+      errorCount,
       spaces: spaceCountRows.map((r) => ({
         id: Number(r.space_id),
         name: String(r.space_name || `空间 #${r.space_id}`),
@@ -2015,7 +2024,7 @@ export function registerSpacesRoutes(router: Router, _appCtx: AppContext): void 
       targetRows = ctx.db
         .prepare(
           `SELECT id, space_id, rel_path, status, content_hash FROM indexed_files
-           WHERE id IN (${phIds}) AND space_id IN (${phSp}) AND status IN ('ocr_capped', 'encrypted_skipped')`,
+           WHERE id IN (${phIds}) AND space_id IN (${phSp}) AND status IN ('ocr_capped', 'encrypted_skipped', 'error')`,
         )
         .all(...fileIds, ...allowedSpaces) as typeof targetRows
     } else if (body?.scope) {
@@ -2023,7 +2032,7 @@ export function registerSpacesRoutes(router: Router, _appCtx: AppContext): void 
       const sid = Number.isInteger(rawSid) && rawSid > 0 ? rawSid : 0
       if (sid && !allowedSpaces.includes(sid)) throw ctx.fail(403, PERMISSION_DENIED_ERROR)
       const statusParam = asText(body.scope.status)
-      if (statusParam && statusParam !== 'ocr_capped' && statusParam !== 'encrypted_skipped') {
+      if (statusParam && statusParam !== 'ocr_capped' && statusParam !== 'encrypted_skipped' && statusParam !== 'error') {
         throw ctx.fail(400, '无效的状态筛选')
       }
       const scopeIds = sid ? [sid] : allowedSpaces
@@ -2103,7 +2112,7 @@ export function registerSpacesRoutes(router: Router, _appCtx: AppContext): void 
       // requeue_ocr / set_text_only：加密包不能重识别；单批最多入队 100 个异步任务防打爆接口
       const isOcr = action === 'requeue_ocr'
       const targetLevel: IndexLevel = isOcr ? 'full_rag' : 'text_only'
-      const eligible = targetRows.filter((r) => r.status === 'ocr_capped')
+      const eligible = targetRows.filter((r) => r.status === 'ocr_capped' || r.status === 'error')
       skipped = targetRows.length - eligible.length
       const toQueue = eligible.slice(0, 100)
       const rest = eligible.slice(100)

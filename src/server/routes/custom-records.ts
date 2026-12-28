@@ -8,6 +8,7 @@ import {
   updateCustomRecord,
 } from '../../ledger/custom-records.js'
 import { normalizeAmountValue } from '../../ai/draft-validator.js'
+import { maybeRefreshAiLedgerWorkbooks } from '../../ledger/ai-ledger-export.js'
 import type { ApiContext, AppContext, Router } from '../http.js'
 
 function requireEditor(ctx: ApiContext) {
@@ -93,6 +94,7 @@ export function registerCustomRecordsRoutes(router: Router, _appCtx: AppContext)
         },
         ctx.nowMs(),
       )
+      maybeRefreshAiLedgerWorkbooks(ctx.db, ctx.dataDir, user.username)
       ctx.ok(row)
     } catch (err: any) {
       throw ctx.fail(400, String(err?.message ?? '保存记录失败'))
@@ -121,6 +123,7 @@ export function registerCustomRecordsRoutes(router: Router, _appCtx: AppContext)
       if (body?.status !== undefined) patch.status = String(body.status).trim()
       const updated = updateCustomRecord(ctx.db, id, patch, user.username, ctx.nowMs())
       if (!updated) throw ctx.fail(404, `记录 #${id} 不存在`)
+      maybeRefreshAiLedgerWorkbooks(ctx.db, ctx.dataDir, user.username)
       ctx.ok(updated)
     } catch (err: any) {
       if (typeof err?.status === 'number') throw err
@@ -133,6 +136,7 @@ export function registerCustomRecordsRoutes(router: Router, _appCtx: AppContext)
     const id = parseId(ctx)
     const ok = deleteCustomRecord(ctx.db, id, user.username, ctx.nowMs())
     if (!ok) throw ctx.fail(404, `记录 #${id} 不存在`)
+    maybeRefreshAiLedgerWorkbooks(ctx.db, ctx.dataDir, user.username)
     ctx.ok({ deleted: true, id })
   })
 }

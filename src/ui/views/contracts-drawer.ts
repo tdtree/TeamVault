@@ -19,7 +19,7 @@ async function ctOpenDrawer(cid){
   if(!dr){
     dr=document.createElement('aside');
     dr.id='ctWbDrawer';dr.className='tv-drawer tv-wb-drawer';dr.setAttribute('hidden','hidden');
-    dr.innerHTML='<div class="tv-drawer-head"><b id="ctDrTitle" style="flex:1">项目明细</b><button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" id="ctDrClose">关闭</button></div><div class="tv-drawer-body" id="ctDrBody"></div>';
+    dr.innerHTML='<div class="tv-drawer-head"><b id="ctDrTitle" style="flex:1">项目明细</b><button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" id="ctDrEdit">编辑合同</button><button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" id="ctDrClose">关闭</button></div><div class="tv-drawer-body" id="ctDrBody"></div>';
     document.body.appendChild(dr);
     var cb=dr.querySelector('#ctDrClose');if(cb)cb.onclick=ctCloseDrawer;
   }
@@ -30,6 +30,9 @@ async function ctOpenDrawer(cid){
     var d=await TV.api('GET','/api/contracts/'+id+'/workbook-detail');
     if(Number(ctState.activeCid)!==id)return;
     var c=d.contract||{};
+    ctState.details[id]=d;
+    var edBtn=dr.querySelector('#ctDrEdit');
+    if(edBtn)edBtn.onclick=function(){ctEditContractModal(c)};
     if(title)title.textContent=(c.project_name||c.customer_name||('合同 #'+id))+(c.contract_no?(' · '+c.contract_no):'');
     var ms=d.milestones||[],inv=d.invoices||[],pay=d.payments||[],subs=d.subcontracts||[];
     var h='<div class="tv-wb-kpis" style="padding:0 0 8px;margin-bottom:8px">'

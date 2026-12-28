@@ -1,12 +1,116 @@
 import { randomBytes } from 'node:crypto'
 import { existsSync, lstatSync, mkdirSync, readdirSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { resolveRealInsideRoot } from '../auth/permissions.js'
-import type { Db } from './db.js'
+import { getAccessibleDepartmentIds, resolveRealInsideRoot } from '../auth/permissions.js'
+import type { SessionUserRow } from '../auth/session.js'
+import { writeAuditLog, type Db } from './db.js'
 import { buildXlsxBuffer, type XlsxSheetInput } from './xlsx-builder.js'
 
 const MAX_EXPORT_ROWS = 5000
 const SAFE_XLSX_NAME_RE = /^[\w\u4e00-\u9fa5-]+\.xlsx$/
+
+export const AI_LEDGER_COMBINED_FILENAME = 'AI自动入账总表.xlsx'
+
+export interface AiLedgerSheetMeta {
+  key: string
+  filename: string
+  label: string
+  sensitive?: boolean
+}
+
+export const AI_LEDGER_SHEETS: AiLedgerSheetMeta[] = [
+  { key: 'contracts', filename: '合同台账.xlsx', label: '合同台账', sensitive: true },
+  { key: 'invoices', filename: '发票与账龄.xlsx', label: '发票与账龄', sensitive: true },
+  { key: 'payments', filename: '回款记录.xlsx', label: '回款记录', sensitive: true },
+  { key: 'quotes', filename: '报价记录.xlsx', label: '报价记录', sensitive: true },
+  { key: 'expirations', filename: '到期台账.xlsx', label: '到期台账' },
+  { key: 'custom_records', filename: '自定义业务台账.xlsx', label: '自定义业务台账' },
+  { key: 'ai_logs', filename: 'AI入账日志.xlsx', label: 'AI入账日志' },
+]
+
+export type AiLedgerDeptAcl = Record<string, number[]>
+
+const SHEET_BY_FILENAME = new Map<string, AiLedgerSheetMeta>(
+  AI_LEDGER_SHEETS.map((s) => [s.filename, s]),
+)
+const VALID_SHEET_KEYS = new Set<string>(AI_LEDGER_SHEETS.map((s) => s.key))
+
+export function normalizeAiLedgerDeptAcl(raw: unknown): AiLedgerDeptAcl {
+  const out: AiLedgerDeptAcl = {}
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    const key = VALID_SHEET_KEYS.has(k) ? k : SHEET_BY_FILENAME.get(k)?.key ?? ''
+    if (!key || !Array.isArray(v)) continue
+    const ids = Array.from(
+      new Set(v.map((x) => Number(x)).filter((n) => Number.isInteger(n) && n > 0)),
+    ).sort((a, b) => a - b)
+    if (ids.length > 0) out[key] = ids
+  }
+  return out
+}
+
+export function loadAiLedgerDeptAcl(db: Db): AiLedgerDeptAcl {
+  try {
+    const row = db
+      .prepare(`SELECT ai_ledger_dept_acl_json FROM app_settings WHERE id = 1`)
+      .get() as { ai_ledger_dept_acl_json?: string } | undefined
+    const text = String(row?.ai_ledger_dept_acl_json ?? '').trim()
+    if (!text) return {}
+    return normalizeAiLedgerDeptAcl(JSON.parse(text))
+  } catch {
+    return {}
+  }
+}
+
+export function saveAiLedgerDeptAcl(db: Db, rawAcl: unknown, nowMs = Date.now()): AiLedgerDeptAcl {
+  const clean = normalizeAiLedgerDeptAcl(rawAcl)
+  db.prepare(`UPDATE app_settings SET ai_ledger_dept_acl_json = ?, updated_at = ? WHERE id = 1`).run(
+    JSON.stringify(clean),
+    nowMs,
+  )
+  return clean
+}
+
+export function canUserAccessAiLedgerFile(
+  db: Db,
+  user: SessionUserRow,
+  filename: string,
+): boolean {
+  if (Number(user.is_admin) === 1) return true
+  const sheet = SHEET_BY_FILENAME.get(String(filename ?? '').trim())
+  if (!sheet) return false
+  const acl = loadAiLedgerDeptAcl(db)
+  const allowedDepts = acl[sheet.key] ?? []
+  if (allowedDepts.length === 0) return false
+  const userDepts = getAccessibleDepartmentIds(db, user)
+  return userDepts.some((did) => allowedDepts.includes(did))
+}
+
+export function listAccessibleAiLedgerFilesForDept(
+  db: Db,
+  dataDir: string,
+  user: SessionUserRow,
+  deptId: number,
+): Array<AiLedgerFileInfo & { key: string; label: string }> {
+  const all = listAiLedgerFiles(dataDir)
+  if (all.length === 0) return []
+  const byName = new Map(all.map((f) => [f.name, f]))
+  const isAdm = Number(user.is_admin) === 1
+  const acl = loadAiLedgerDeptAcl(db)
+  const out: Array<AiLedgerFileInfo & { key: string; label: string }> = []
+  for (const sheet of AI_LEDGER_SHEETS) {
+    const file = byName.get(sheet.filename)
+    if (!file) continue
+    const allowedDepts = acl[sheet.key] ?? []
+    if (!allowedDepts.includes(deptId) && !isAdm) continue
+    out.push({ ...file, key: sheet.key, label: sheet.label })
+  }
+  if (isAdm) {
+    const combined = byName.get(AI_LEDGER_COMBINED_FILENAME)
+    if (combined) out.unshift({ ...combined, key: 'all', label: 'AI自动入账总表' })
+  }
+  return out
+}
 
 export interface AiLedgerFileInfo {
   name: string
@@ -255,4 +359,23 @@ export function exportAiLedgerWorkbooks(db: Db, dataDir: string): AiLedgerExport
   files.push({ name: combinedName, size: combinedBuf.length, rows: totalRows })
 
   return { dir, files, totalRows }
+}
+
+export function maybeRefreshAiLedgerWorkbooks(db: Db, dataDir: string, username = 'system'): void {
+  if (!isAiAutoCommitEnabled(db)) return
+  try {
+    exportAiLedgerWorkbooks(db, dataDir)
+  } catch (err: any) {
+    try {
+      writeAuditLog(db, {
+        username,
+        action: 'ai_auto_export_failed',
+        target_type: 'ai_ledger',
+        target_id: 0,
+        summary: `台账变更后自动刷新 data/ai-ledger/ 导出失败：${String(err?.message ?? err)}`,
+      })
+    } catch {
+      /* ignore */
+    }
+  }
 }

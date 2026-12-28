@@ -133,11 +133,30 @@ async function loadBoard(container){
     if(grid)grid.innerHTML='<p class="tv-error" style="padding:12px">资料看板加载失败：'+esc(e.message||'请稍后重试')+'</p>';
   }
 }
+async function loadDeptAiLedgers(container,deptId){
+  var box=$('#bdAiLedgerBar',container);if(!box)return;
+  try{
+    var res=await TV.api('GET','/api/ai-ledger/dept/'+deptId);
+    if(st.deptId!==Number(deptId))return;
+    var files=(res&&Array.isArray(res.files))?res.files:[];
+    if(!files.length){box.setAttribute('hidden','hidden');box.innerHTML='';return}
+    box.removeAttribute('hidden');
+    box.innerHTML='<span class="tv-muted" style="font-size:12px"><b>可下载台账表：</b></span>'
+      +files.map(function(f){
+        var name=String(f.name||'');
+        return '<a class="tv-btn tv-btn-ghost tv-btn-sm" href="/api/ai-ledger/download?name='+encodeURIComponent(name)+'" download>'
+          +esc(f.label||name)+'（'+esc(fmtSize(f.size))+'）</a>';
+      }).join('');
+  }catch(e){
+    box.setAttribute('hidden','hidden');box.innerHTML='';
+  }
+}
 function boardPanel(container,dept){
   if(st.deptId!==Number(dept.id)){
     st.deptId=Number(dept.id);st.q='';st.source='all';st.ext='';st.tag='';st.selectedKey='';
   }
   container.innerHTML='<div class="tv-workbook">'
+    +'<div class="tv-row" id="bdAiLedgerBar" hidden style="gap:6px;flex-wrap:wrap;align-items:center;padding:6px 10px;border-bottom:1px solid var(--border);background:var(--surface-2)"></div>'
     +'<div class="tv-wb-bar">'
     +'<input class="tv-input" id="bdSearch" value="'+esc(st.q)+'" placeholder="检索本部门资料、图纸、文档、成果、标签…" style="min-width:210px;flex:1;max-width:340px">'
     +'<span class="tv-muted" id="bdCountInfo">正在加载…</span><span style="flex:1"></span>'
@@ -202,6 +221,7 @@ function boardPanel(container,dept){
     }
   };
   loadBoard(container);
+  loadDeptAiLedgers(container,dept.id);
 }
 TV.deptBoard={panel:boardPanel};
 })();

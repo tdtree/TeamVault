@@ -98,27 +98,70 @@ async function stLoadBackups(){
   }
 }
 
+var stAiLedgerState={enabled:false,dir:'data/ai-ledger',files:[],sheets:[],deptAcl:{},depts:[]};
+function stRenderAiLedgerAcl(){
+  var box=$('#stAiLedgerAcl');if(!box)return;
+  var sheets=Array.isArray(stAiLedgerState.sheets)?stAiLedgerState.sheets:[];
+  var depts=Array.isArray(stAiLedgerState.depts)?stAiLedgerState.depts:[];
+  if(!sheets.length){box.innerHTML='';return}
+  var acl=stAiLedgerState.deptAcl||{};
+  var rows=sheets.map(function(s){
+    var allowed=Array.isArray(acl[s.key])?acl[s.key].map(Number):[];
+    var chks=depts.length?depts.map(function(d){
+      var on=allowed.indexOf(Number(d.id))>=0;
+      return '<label style="display:inline-flex;gap:4px;align-items:center;margin-right:10px;cursor:pointer;font-size:12.5px">'
+        +'<input type="checkbox" data-al-sheet="'+esc(s.key)+'" data-al-dept="'+esc(d.id)+'"'+(on?' checked':'')+'>'
+        +'<span>'+esc(d.name||d.code||('部门 #'+d.id))+'</span></label>';
+    }).join(''):'<span class="tv-muted">暂无启用部门</span>';
+    return '<tr><td style="white-space:nowrap"><b>'+esc(s.label||s.filename)+'</b>'
+      +(s.sensitive?' <span class="tv-badge amber">财务/报价敏感</span>':'')+'</td>'
+      +'<td>'+chks+'</td></tr>';
+  }).join('');
+  box.innerHTML='<div style="background:var(--surface-2);border-radius:6px;padding:8px 10px">'
+    +'<div class="tv-row" style="gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:6px">'
+    +'<b style="font-size:12.5px">分表部门查看与下载权限</b>'
+    +'<span class="tv-muted" style="font-size:12px">勾选后，对应部门成员可在该部门「资料看板」顶部下载该表 Excel；总表（AI自动入账总表.xlsx）始终仅管理员可见。</span>'
+    +'<span style="flex:1"></span>'
+    +'<button type="button" class="tv-btn tv-btn-primary tv-btn-sm" id="stSaveAiLedgerAcl">保存部门权限</button></div>'
+    +'<div style="overflow-x:auto"><table class="tv-table tv-table-dense"><thead><tr><th style="width:180px">台账工作簿</th><th>允许查看与下载的部门</th></tr></thead><tbody>'+rows+'</tbody></table></div></div>';
+  var saveBtn=$('#stSaveAiLedgerAcl',box);
+  if(saveBtn)saveBtn.onclick=function(){stSaveAiLedgerAcl(saveBtn)};
+}
 function stRenderAiLedger(data){
   data=data||{};
-  var chk=$('#stAiAutoLedger');if(chk)chk.checked=Boolean(data.enabled);
+  stAiLedgerState.enabled=Boolean(data.enabled);
+  stAiLedgerState.dir=data.dir||'data/ai-ledger';
+  stAiLedgerState.files=Array.isArray(data.files)?data.files:[];
+  if(Array.isArray(data.sheets))stAiLedgerState.sheets=data.sheets;
+  if(data.deptAcl&&typeof data.deptAcl==='object')stAiLedgerState.deptAcl=data.deptAcl;
+  var chk=$('#stAiAutoLedger');if(chk)chk.checked=stAiLedgerState.enabled;
   var hint=$('#stAiLedgerHint');
-  if(hint)hint.textContent='保存目录：'+(data.dir||'data/ai-ledger')+(data.enabled?' · 当前已开启':' · 当前已关闭');
-  var box=$('#stAiLedgerFiles');if(!box)return;
-  var files=Array.isArray(data.files)?data.files:[];
-  if(!files.length){box.innerHTML='<p class="tv-muted">尚未生成导出文件，点击「立即刷新导出 Excel」即可生成全套台账。</p>';return}
-  box.innerHTML=files.map(function(f){
-    var name=String(f.name||'');
-    return '<div class="tv-row" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:4px 0;border-bottom:1px solid var(--border)">'
-      +'<span style="flex:1">'+esc(name)+'</span>'
-      +'<span class="tv-muted">'+esc(stFmtSize(f.size))+'</span>'
-      +'<span class="tv-muted">'+esc(f.mtimeMs?fmtTime(f.mtimeMs):'')+'</span>'
-      +'<a class="tv-btn tv-btn-ghost tv-btn-sm" href="/api/ai-ledger/download?name='+encodeURIComponent(name)+'" download>下载</a>'
-      +'</div>';
-  }).join('');
+  if(hint)hint.textContent='保存目录：'+stAiLedgerState.dir+(stAiLedgerState.enabled?' · 当前已开启':' · 当前已关闭');
+  var box=$('#stAiLedgerFiles');if(box){
+    var files=stAiLedgerState.files;
+    if(!files.length){box.innerHTML='<p class="tv-muted">尚未生成导出文件，点击「立即刷新导出 Excel」即可生成全套台账。</p>'}
+    else{
+      box.innerHTML=files.map(function(f){
+        var name=String(f.name||'');
+        return '<div class="tv-row" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:4px 0;border-bottom:1px solid var(--border)">'
+          +'<span style="flex:1">'+esc(name)+'</span>'
+          +'<span class="tv-muted">'+esc(stFmtSize(f.size))+'</span>'
+          +'<span class="tv-muted">'+esc(f.mtimeMs?fmtTime(f.mtimeMs):'')+'</span>'
+          +'<a class="tv-btn tv-btn-ghost tv-btn-sm" href="/api/ai-ledger/download?name='+encodeURIComponent(name)+'" download>下载</a>'
+          +'</div>';
+      }).join('');
+    }
+  }
+  stRenderAiLedgerAcl();
 }
 async function stLoadAiLedger(){
   try{
-    var res=await TV.api('GET','/api/ai-ledger');
+    var [res,deptRes]=await Promise.all([
+      TV.api('GET','/api/ai-ledger'),
+      TV.api('GET','/api/departments').catch(function(){return (TV.state&&TV.state.departments)||[]})
+    ]);
+    var depts=Array.isArray(deptRes)?deptRes:((deptRes&&deptRes.departments)||[]);
+    stAiLedgerState.depts=depts.filter(function(d){return d&&d.enabled!==0&&d.enabled!==false});
     stRenderAiLedger(res);
   }catch(e){
     var box=$('#stAiLedgerFiles');
@@ -136,11 +179,30 @@ async function stSaveAiLedger(btn){
   }catch(e){TV.toast((e&&e.message)||'保存失败','err')}
   if(btn){btn.disabled=false;btn.textContent='保存开关'}
 }
+async function stSaveAiLedgerAcl(btn){
+  var box=$('#stAiLedgerAcl');if(!box)return;
+  var acl={};
+  $$('input[data-al-sheet]',box).forEach(function(inp){
+    if(!inp.checked)return;
+    var k=inp.getAttribute('data-al-sheet');
+    var did=Number(inp.getAttribute('data-al-dept'));
+    if(!k||!did)return;
+    if(!acl[k])acl[k]=[];
+    if(acl[k].indexOf(did)<0)acl[k].push(did);
+  });
+  if(btn){btn.disabled=true;btn.textContent='保存中…'}
+  try{
+    var res=await TV.api('PUT','/api/ai-ledger/config',{deptAcl:acl});
+    stRenderAiLedger(res);
+    TV.toast('已保存各台账表的部门查看与下载权限','ok');
+  }catch(e){TV.toast((e&&e.message)||'保存权限失败','err')}
+  if(btn){btn.disabled=false;btn.textContent='保存部门权限'}
+}
 async function stExportAiLedgerNow(btn){
   if(btn){btn.disabled=true;btn.textContent='导出中…'}
   try{
     var res=await TV.api('POST','/api/ai-ledger/export',{});
-    stRenderAiLedger({enabled:Boolean(($('#stAiAutoLedger')||{}).checked),dir:(res&&res.dir)||'data/ai-ledger',files:(res&&res.files)||[]});
+    stRenderAiLedger({enabled:Boolean(($('#stAiAutoLedger')||{}).checked),dir:(res&&res.dir)||'data/ai-ledger',files:(res&&res.files)||[],sheets:(res&&res.sheets)||stAiLedgerState.sheets,deptAcl:(res&&res.deptAcl)||stAiLedgerState.deptAcl});
     TV.toast('已刷新导出 '+((res&&res.files)||[]).length+' 个 Excel 台账文件','ok');
   }catch(e){TV.toast((e&&e.message)||'导出失败','err')}
   if(btn){btn.disabled=false;btn.textContent='立即刷新导出 Excel'}

@@ -5,6 +5,7 @@
 import { contractsDetailJs } from './contracts-detail.js'
 import { contractsSheetsJs } from './contracts-sheets.js'
 import { contractsDrawerJs } from './contracts-drawer.js'
+import { contractsEditJs } from './contracts-edit.js'
 
 const contractsCoreJs = String.raw`
 (function(){
@@ -177,6 +178,18 @@ async function ctRenderView(root){
       var row=(ctState.wb.milestones||[]).filter(function(x){return Number(x.id)===eid})[0];
       if(row)ctMsQuickModal(row);return;
     }
+    var cedit=t.closest('[data-wb-cedit]');
+    if(cedit){
+      var ceid=Number(cedit.getAttribute('data-wb-cedit'));
+      var crow=(ctState.wb.summary||[]).filter(function(x){return Number(x.id)===ceid})[0];
+      if(crow)ctEditContractModal(crow);return;
+    }
+    var ie=t.closest('[data-wb-invedit]');
+    if(ie){
+      var ieid=Number(ie.getAttribute('data-wb-invedit'));
+      var irow=(ctState.wb.invoices||[]).filter(function(x){return Number(x.id)===ieid})[0];
+      if(irow)ctEditInvoiceModal(irow);return;
+    }
     var invb=t.closest('[data-wb-invst]');
     if(invb){
       var iid=Number(invb.getAttribute('data-wb-inv')),next=invb.getAttribute('data-wb-invst'),w=next==='voided'?'作废':'红冲';
@@ -223,4 +236,4 @@ const contractsBootJs = String.raw`
 TV.registerView('contracts',{render:ctRenderView});
 `
 
-export const contractsViewJs = [contractsCoreJs, contractsDetailJs, contractsSheetsJs, contractsDrawerJs, contractsBootJs, '\n})();\n'].join('\n')
+export const contractsViewJs = [contractsCoreJs, contractsDetailJs, contractsSheetsJs, contractsEditJs, contractsDrawerJs, contractsBootJs, '\n})();\n'].join('\n')

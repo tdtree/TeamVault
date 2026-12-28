@@ -17,6 +17,7 @@ import {
   type QuoteQueryOptions,
 } from '../../ledger/queries.js'
 import { renewExpiration, setInvoiceStatus } from '../../ledger/drafts.js'
+import { maybeRefreshAiLedgerWorkbooks } from '../../ledger/ai-ledger-export.js'
 import { normalizeExtraFields, normalizeLineItems } from '../../ledger/custom-records.js'
 import { writeAuditLog } from '../../ledger/db.js'
 import type {
@@ -255,6 +256,7 @@ export function registerLedgerRoutes(router: Router, _appCtx: AppContext): void 
         now,
       )
       const row = ctx.db.prepare(`SELECT * FROM contracts WHERE id = ?`).get(id) as ContractRow
+      maybeRefreshAiLedgerWorkbooks(ctx.db, ctx.dataDir, user.username)
       ctx.ok(row)
     } catch (err: any) {
       throw ctx.fail(400, String(err?.message ?? '新建合同失败'))
@@ -338,6 +340,7 @@ export function registerLedgerRoutes(router: Router, _appCtx: AppContext): void 
         },
         now,
       )
+      maybeRefreshAiLedgerWorkbooks(ctx.db, ctx.dataDir, user.username)
       ctx.ok(ctx.db.prepare(`SELECT * FROM contracts WHERE id = ?`).get(id))
     } catch (err: any) {
       throw ctx.fail(400, String(err?.message ?? '更新合同失败'))
@@ -558,6 +561,7 @@ export function registerLedgerRoutes(router: Router, _appCtx: AppContext): void 
         },
         now,
       )
+      maybeRefreshAiLedgerWorkbooks(ctx.db, ctx.dataDir, user.username)
       ctx.ok(ctx.db.prepare(`SELECT * FROM invoices WHERE id = ?`).get(id) as InvoiceRow)
     } catch (err: any) {
       throw ctx.fail(400, String(err?.message ?? '新建发票失败'))
@@ -650,6 +654,7 @@ export function registerLedgerRoutes(router: Router, _appCtx: AppContext): void 
         },
         now,
       )
+      maybeRefreshAiLedgerWorkbooks(ctx.db, ctx.dataDir, user.username)
       ctx.ok(ctx.db.prepare(`SELECT * FROM invoices WHERE id = ?`).get(id))
     } catch (err: any) {
       throw ctx.fail(400, String(err?.message ?? '更新发票失败'))
@@ -667,6 +672,7 @@ export function registerLedgerRoutes(router: Router, _appCtx: AppContext): void 
     const note = hasOwn(body, 'note') ? asText(body.note) : undefined
     try {
       const row = setInvoiceStatus(ctx.db, id, status, user.username, note)
+      maybeRefreshAiLedgerWorkbooks(ctx.db, ctx.dataDir, user.username)
       ctx.ok(row)
     } catch (err: any) {
       throw ctx.fail(400, String(err?.message ?? '更新发票状态失败'))
@@ -748,6 +754,7 @@ export function registerLedgerRoutes(router: Router, _appCtx: AppContext): void 
         },
         now,
       )
+      maybeRefreshAiLedgerWorkbooks(ctx.db, ctx.dataDir, user.username)
       ctx.ok(ctx.db.prepare(`SELECT * FROM payments WHERE id = ?`).get(id) as PaymentRow)
     } catch (err: any) {
       throw ctx.fail(400, String(err?.message ?? '新建收款失败'))
@@ -826,6 +833,7 @@ export function registerLedgerRoutes(router: Router, _appCtx: AppContext): void 
         },
         now,
       )
+      maybeRefreshAiLedgerWorkbooks(ctx.db, ctx.dataDir, user.username)
       ctx.ok(ctx.db.prepare(`SELECT * FROM payments WHERE id = ?`).get(id))
     } catch (err: any) {
       throw ctx.fail(400, String(err?.message ?? '更新收款失败'))
@@ -944,6 +952,7 @@ export function registerLedgerRoutes(router: Router, _appCtx: AppContext): void 
         },
         now,
       )
+      maybeRefreshAiLedgerWorkbooks(ctx.db, ctx.dataDir, user.username)
       ctx.ok(ctx.db.prepare(`SELECT * FROM quotes WHERE id = ?`).get(id) as QuoteRow)
     } catch (err: any) {
       throw ctx.fail(400, String(err?.message ?? '新建报价失败'))
@@ -1039,6 +1048,7 @@ export function registerLedgerRoutes(router: Router, _appCtx: AppContext): void 
         },
         now,
       )
+      maybeRefreshAiLedgerWorkbooks(ctx.db, ctx.dataDir, user.username)
       ctx.ok(ctx.db.prepare(`SELECT * FROM quotes WHERE id = ?`).get(id))
     } catch (err: any) {
       throw ctx.fail(400, String(err?.message ?? '更新报价失败'))
@@ -1120,6 +1130,7 @@ export function registerLedgerRoutes(router: Router, _appCtx: AppContext): void 
         },
         now,
       )
+      maybeRefreshAiLedgerWorkbooks(ctx.db, ctx.dataDir, user.username)
       ctx.ok(ctx.db.prepare(`SELECT * FROM expirations WHERE id = ?`).get(id) as ExpirationRow)
     } catch (err: any) {
       throw ctx.fail(400, String(err?.message ?? '新建到期记录失败'))
@@ -1175,6 +1186,7 @@ export function registerLedgerRoutes(router: Router, _appCtx: AppContext): void 
         },
         now,
       )
+      maybeRefreshAiLedgerWorkbooks(ctx.db, ctx.dataDir, user.username)
       ctx.ok(ctx.db.prepare(`SELECT * FROM expirations WHERE id = ?`).get(id))
     } catch (err: any) {
       throw ctx.fail(400, String(err?.message ?? '更新到期记录失败'))
@@ -1190,6 +1202,7 @@ export function registerLedgerRoutes(router: Router, _appCtx: AppContext): void 
     )
     try {
       const row = renewExpiration(ctx.db, id, newDate, user.username)
+      maybeRefreshAiLedgerWorkbooks(ctx.db, ctx.dataDir, user.username)
       ctx.ok(row)
     } catch (err: any) {
       throw ctx.fail(400, String(err?.message ?? '到期续期失败'))

@@ -169,6 +169,86 @@ describe('AI 自动直写正式台账与专用 Excel 导出目录', () => {
         { headers: { Cookie: adminCookie } },
       )
       expect(dlBad.status).toBe(400)
+
+      // 7. 分表部门查看与下载权限隔离（总表始终仅管理员）
+      const finDept = db.prepare(`SELECT id FROM departments WHERE code = 'finance'`).get() as { id: number }
+      const designDept = db.prepare(`SELECT id FROM departments WHERE code = 'design'`).get() as { id: number }
+      db.prepare(
+        `INSERT INTO users (username, display_name, password_hash, is_admin, can_view_finance, can_view_all_quotes, can_edit_ledger, can_manage_kb, active, must_change_pwd, created_at)
+         VALUES ('fin_member', '财务成员', ?, 0, 0, 0, 0, 0, 1, 0, ?),
+                ('des_member', '设计成员', ?, 0, 0, 0, 0, 0, 1, 0, ?)`,
+      ).run(hashPassword('pass123456'), Date.now(), hashPassword('pass123456'), Date.now())
+      const finUser = db.prepare(`SELECT id FROM users WHERE username = 'fin_member'`).get() as { id: number }
+      const desUser = db.prepare(`SELECT id FROM users WHERE username = 'des_member'`).get() as { id: number }
+      db.prepare(`INSERT INTO user_departments (user_id, department_id, role) VALUES (?, ?, 'read')`).run(finUser.id, finDept.id)
+      db.prepare(`INSERT INTO user_departments (user_id, department_id, role) VALUES (?, ?, 'read')`).run(desUser.id, designDept.id)
+      const finCookie = await login('fin_member')
+      const desCookie = await login('des_member')
+
+      const aclRes = await fetch(`${url}/api/ai-ledger/config`, {
+        method: 'PUT',
+        headers: { Cookie: adminCookie, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ deptAcl: { contracts: [finDept.id], quotes: [finDept.id] } }),
+      })
+      expect(aclRes.status).toBe(200)
+      expect((await aclRes.json()).data.deptAcl).toEqual({ contracts: [finDept.id], quotes: [finDept.id] })
+
+      const finListRes = await fetch(`${url}/api/ai-ledger/dept/${finDept.id}`, { headers: { Cookie: finCookie } })
+      expect(finListRes.status).toBe(200)
+      const finFiles = (await finListRes.json()).data.files.map((f: any) => f.name)
+      expect(finFiles.sort()).toEqual(['合同台账.xlsx', '报价记录.xlsx'].sort())
+
+      expect(
+        (await fetch(`${url}/api/ai-ledger/download?name=${encodeURIComponent('报价记录.xlsx')}`, { headers: { Cookie: finCookie } })).status,
+      ).toBe(200)
+      expect(
+        (await fetch(`${url}/api/ai-ledger/download?name=${encodeURIComponent('发票与账龄.xlsx')}`, { headers: { Cookie: finCookie } })).status,
+      ).toBe(403)
+      expect(
+        (await fetch(`${url}/api/ai-ledger/download?name=${encodeURIComponent('AI自动入账总表.xlsx')}`, { headers: { Cookie: finCookie } })).status,
+      ).toBe(403)
+      expect((await fetch(`${url}/api/ai-ledger/dept/${finDept.id}`, { headers: { Cookie: desCookie } })).status).toBe(403)
+      expect(
+        (await fetch(`${url}/api/ai-ledger/download?name=${encodeURIComponent('报价记录.xlsx')}`, { headers: { Cookie: desCookie } })).status,
+      ).toBe(403)
+
+      // 8. 人工调整台账（PUT /api/quotes/:id）自动刷新 data/ai-ledger/*.xlsx
+      const qRow = db.prepare(`SELECT id FROM quotes LIMIT 1`).get() as { id: number }
+      const editQRes = await fetch(`${url}/api/quotes/${qRow.id}`, {
+        method: 'PUT',
+        headers: { Cookie: adminCookie, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ amount: 31800, note: '人工调整价格' }),
+      })
+      expect(editQRes.status).toBe(200)
+      expect((db.prepare(`SELECT amount FROM quotes WHERE id = ?`).get(qRow.id) as any).amount).toBe(31800)
+
+      // 9. GET /api/kb/issues?status=error 与批量转为 L1
+      const spId = Number((db.prepare(`SELECT id FROM mount_spaces LIMIT 1`).get() as any).id)
+      const errFileId = Number(
+        db
+          .prepare(
+            `INSERT INTO indexed_files (space_id, rel_path, archive_parent, file_ext, mtime_ms, file_size, content_hash, ocr_pages_used, status, error_msg, updated_at, effective_index_level, parse_status)
+             VALUES (?, 'broken.pdf', '', 'pdf', ?, 0, '', 0, 'error', '文件为空（0 字节）', ?, 'meta_only', 'failed')`,
+          )
+          .run(spId, Date.now(), Date.now()).lastInsertRowid,
+      )
+      const errList = await (await fetch(`${url}/api/kb/issues?status=error`, { headers: { Cookie: adminCookie } })).json()
+      expect(errList.data.total).toBe(1)
+      expect(errList.data.errorCount).toBe(1)
+      expect(errList.data.items[0].rel_path).toBe('broken.pdf')
+
+      const fixErr = await (
+        await fetch(`${url}/api/kb/issues/batch-action`, {
+          method: 'POST',
+          headers: { Cookie: adminCookie, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: 'set_meta_only', fileIds: [errFileId] }),
+        })
+      ).json()
+      expect(fixErr.data.affected).toBe(1)
+      expect((db.prepare(`SELECT status, effective_index_level FROM indexed_files WHERE id = ?`).get(errFileId) as any)).toEqual({
+        status: 'skipped',
+        effective_index_level: 'meta_only',
+      })
     } finally {
       await new Promise<void>((resolve) => {
         server.close(() => resolve())

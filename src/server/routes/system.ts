@@ -15,6 +15,7 @@ import {
   maskSecret,
 } from '../../auth/crypto.js'
 import { PERMISSION_DENIED_ERROR } from '../../auth/permissions.js'
+import { canAccessDepartment } from '../../departments/service.js'
 import type { SessionUserRow } from '../../auth/session.js'
 import { reindexKnowledgeBase } from '../../kb/reindex.js'
 import { buildModelUrl, buildTeiEmbedUrl, isTeiEmbedUrl } from '../../ai/llm-client.js'
@@ -32,10 +33,16 @@ import { fetchWithOptionalProxy, maskUrlSecrets, resolveEffectiveProxy } from '.
 import { buildRerankCandidates, resolveRerankRequest } from '../../kb/rerank.js'
 import { writeAuditLog } from '../../ledger/db.js'
 import {
+  AI_LEDGER_SHEETS,
+  canUserAccessAiLedgerFile,
   exportAiLedgerWorkbooks,
   isAiAutoCommitEnabled,
+  listAccessibleAiLedgerFilesForDept,
   listAiLedgerFiles,
+  loadAiLedgerDeptAcl,
+  normalizeAiLedgerDeptAcl,
   resolveAiLedgerFilePath,
+  saveAiLedgerDeptAcl,
 } from '../../ledger/ai-ledger-export.js'
 import { backupDirOf, listBackups } from '../../ops/backup.js'
 import type { AppSettingsRow, AuditLogRow, QaFeedbackRow } from '../../ledger/types.js'
@@ -2350,18 +2357,59 @@ export function registerSystemRoutes(router: Router, _appCtx: AppContext): void 
       enabled: isAiAutoCommitEnabled(ctx.db),
       dir: 'data/ai-ledger',
       files: listAiLedgerFiles(ctx.dataDir),
+      sheets: AI_LEDGER_SHEETS,
+      deptAcl: loadAiLedgerDeptAcl(ctx.db),
+    })
+  })
+
+  router.add('GET', '/api/ai-ledger/dept/:deptId', async (ctx) => {
+    const user = ctx.requireUser()
+    const raw = ctx.params.deptId ?? ''
+    if (!/^\d+$/.test(raw)) throw ctx.fail(400, '无效的部门编号')
+    const deptId = Number(raw)
+    if (!canAccessDepartment(ctx.db, user, deptId)) {
+      throw ctx.fail(403, PERMISSION_DENIED_ERROR)
+    }
+    ctx.ok({
+      deptId,
+      enabled: isAiAutoCommitEnabled(ctx.db),
+      files: listAccessibleAiLedgerFilesForDept(ctx.db, ctx.dataDir, user, deptId),
     })
   })
 
   router.add('PUT', '/api/ai-ledger/config', async (ctx) => {
     const admin = requireAdmin(ctx)
-    const body = await ctx.readJson<{ enabled?: unknown; ai_auto_commit_ledger?: unknown }>()
-    const raw = hasOwn(body, 'enabled') ? body.enabled : body.ai_auto_commit_ledger
-    const enabled = raw === true || raw === 1 || raw === '1' || raw === 'true' ? 1 : 0
+    const body = await ctx.readJson<{
+      enabled?: unknown
+      ai_auto_commit_ledger?: unknown
+      deptAcl?: unknown
+      dept_acl?: unknown
+    }>()
     const now = ctx.nowMs()
-    ctx.db
-      .prepare(`UPDATE app_settings SET ai_auto_commit_ledger = ?, updated_at = ? WHERE id = 1`)
-      .run(enabled, now)
+    let enabled = isAiAutoCommitEnabled(ctx.db) ? 1 : 0
+    if (hasOwn(body, 'enabled') || hasOwn(body, 'ai_auto_commit_ledger')) {
+      const raw = hasOwn(body, 'enabled') ? body.enabled : body.ai_auto_commit_ledger
+      enabled = raw === true || raw === 1 || raw === '1' || raw === 'true' ? 1 : 0
+      ctx.db
+        .prepare(`UPDATE app_settings SET ai_auto_commit_ledger = ?, updated_at = ? WHERE id = 1`)
+        .run(enabled, now)
+    }
+    let deptAcl = loadAiLedgerDeptAcl(ctx.db)
+    if (hasOwn(body, 'deptAcl') || hasOwn(body, 'dept_acl')) {
+      const rawAcl = hasOwn(body, 'deptAcl') ? body.deptAcl : body.dept_acl
+      const normalized = normalizeAiLedgerDeptAcl(rawAcl)
+      const validDeptIds = new Set(
+        (ctx.db.prepare(`SELECT id FROM departments`).all() as Array<{ id: number }>).map((r) =>
+          Number(r.id),
+        ),
+      )
+      const filtered: Record<string, number[]> = {}
+      for (const [k, ids] of Object.entries(normalized)) {
+        const keep = ids.filter((id) => validDeptIds.has(id))
+        if (keep.length > 0) filtered[k] = keep
+      }
+      deptAcl = saveAiLedgerDeptAcl(ctx.db, filtered, now)
+    }
     writeAuditLog(
       ctx.db,
       {
@@ -2369,10 +2417,8 @@ export function registerSystemRoutes(router: Router, _appCtx: AppContext): void 
         action: 'ai_ledger_config',
         target_type: 'app_settings',
         target_id: 1,
-        summary: enabled
-          ? '开启 AI 自动直写正式台账（字段齐全且无重复警告自动入账并导出 data/ai-ledger/）'
-          : '关闭 AI 自动直写正式台账（恢复全部进入待确认）',
-        snapshot: { ai_auto_commit_ledger: enabled },
+        summary: `更新 AI 台账配置（自动直写=${enabled === 1 ? '开启' : '关闭'}，已授权表数=${Object.keys(deptAcl).length}）`,
+        snapshot: { ai_auto_commit_ledger: enabled, dept_acl: deptAcl },
       },
       now,
     )
@@ -2380,6 +2426,8 @@ export function registerSystemRoutes(router: Router, _appCtx: AppContext): void 
       enabled: enabled === 1,
       dir: 'data/ai-ledger',
       files: listAiLedgerFiles(ctx.dataDir),
+      sheets: AI_LEDGER_SHEETS,
+      deptAcl,
     })
   })
 
@@ -2402,11 +2450,13 @@ export function registerSystemRoutes(router: Router, _appCtx: AppContext): void 
       dir: 'data/ai-ledger',
       totalRows: result.totalRows,
       files: listAiLedgerFiles(ctx.dataDir),
+      sheets: AI_LEDGER_SHEETS,
+      deptAcl: loadAiLedgerDeptAcl(ctx.db),
     })
   })
 
   router.add('GET', '/api/ai-ledger/download', async (ctx) => {
-    requireAdmin(ctx)
+    const user = ctx.requireUser()
     const name = asText(ctx.query.get('name'))
     if (!name) throw ctx.fail(400, '缺少文件名参数')
     let filePath = ''
@@ -2414,6 +2464,9 @@ export function registerSystemRoutes(router: Router, _appCtx: AppContext): void 
       filePath = resolveAiLedgerFilePath(ctx.dataDir, name)
     } catch {
       throw ctx.fail(400, '非法的台账文件名')
+    }
+    if (!canUserAccessAiLedgerFile(ctx.db, user, name)) {
+      throw ctx.fail(403, PERMISSION_DENIED_ERROR)
     }
     if (!existsSync(filePath)) throw ctx.fail(404, '台账文件不存在，请先点击刷新导出')
     const info = await stat(filePath)

@@ -835,6 +835,7 @@ const APP_SETTINGS_MIGRATE_COLUMNS: Array<[string, string]> = [
   ['rag_cleanup_l2_days', `INTEGER NOT NULL DEFAULT 14`],
   ['rag_cleanup_l3_days', `INTEGER NOT NULL DEFAULT 30`],
   ['ai_auto_commit_ledger', `INTEGER NOT NULL DEFAULT 0`],
+  ['ai_ledger_dept_acl_json', `TEXT NOT NULL DEFAULT '{}'`],
   ['allow_self_register', `INTEGER NOT NULL DEFAULT 1`],
   ['register_require_approval', `INTEGER NOT NULL DEFAULT 0`],
   ['register_invite_code', `TEXT NOT NULL DEFAULT ''`],

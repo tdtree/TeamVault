@@ -45,7 +45,7 @@ function kbRenderOverview(d){
     html+='<button type="button" class="tv-badge amber" id="kbOvIssues" style="border:none;cursor:pointer">待人工处理 '+fIssues+'</button>';
   }
   if(fErrs>0){
-    html+='<span class="tv-badge red">解析异常 '+fErrs+'</span>';
+    html+='<button type="button" class="tv-badge red" id="kbOvErrors" style="border:none;cursor:pointer">解析异常 '+fErrs+'</button>';
   }
   if(fOos>0){
     html+='<button type="button" class="tv-badge amber" id="kbOvCleanup" style="border:none;cursor:pointer">待清理旧索引 '+fOos+'</button>';
@@ -56,6 +56,12 @@ function kbRenderOverview(d){
   if(ib)ib.onclick=function(){
     if(TV.openIssuesBatchModal){
       TV.openIssuesBatchModal(function(){kbLoadOverview();kbLoadSpaces()});
+    }
+  };
+  var eb=$('#kbOvErrors',box);
+  if(eb)eb.onclick=function(){
+    if(TV.openIssuesBatchModal){
+      TV.openIssuesBatchModal(function(){kbLoadOverview();kbLoadSpaces()},'error');
     }
   };
   var cb=$('#kbOvCleanup',box);

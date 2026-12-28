@@ -61,7 +61,8 @@ function ctSheet1Html(){
       +'<td class="num" style="color:var(--amber)">'+money(c.unpaid_amount)+'</td>'
       +'<td class="num">'+money(c.invoiced_amount)+'</td>'
       +'<td class="num">'+money(c.subcontract_amount)+(missing>0?(' <span class="tv-badge amber">缺票</span>'):'')+'</td>'
-      +'<td><span class="tv-badge '+(c.status==='completed'?'green':(c.status==='terminated'?'red':'blue'))+'">'+esc(CT_STATUS_LABEL[c.status]||c.status||'履约中')+'</span></td></tr>';
+      +'<td><span class="tv-badge '+(c.status==='completed'?'green':(c.status==='terminated'?'red':'blue'))+'">'+esc(CT_STATUS_LABEL[c.status]||c.status||'履约中')+'</span>'
+      +' <button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-wb-cedit="'+esc(c.id)+'">编辑</button></td></tr>';
   });
   return h+'</tbody></table>';
 }
@@ -126,7 +127,8 @@ function ctSheet3Html(){
       +'<td>'+esc(inv.buyer_name||'-')+'</td>'
       +'<td><span class="tv-badge '+(st==='valid'?'green':'red')+'">'+ctInvLabel(st)+'</span></td>'
       +'<td>'+ctRefBtn(inv.source_ref,inv.invoice_no||'销项发票')+'</td>'
-      +'<td style="white-space:nowrap">'+(st==='valid'?'<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-wb-invst="voided" data-wb-inv="'+esc(inv.id)+'">作废</button> <button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-wb-invst="red_offset" data-wb-inv="'+esc(inv.id)+'">红冲</button>':'-')+'</td></tr>';
+      +'<td style="white-space:nowrap"><button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-wb-invedit="'+esc(inv.id)+'">编辑</button>'
+      +(st==='valid'?' <button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-wb-invst="voided" data-wb-inv="'+esc(inv.id)+'">作废</button> <button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-wb-invst="red_offset" data-wb-inv="'+esc(inv.id)+'">红冲</button>':'')+'</td></tr>';
   });
   return h+'</tbody></table>';
 }

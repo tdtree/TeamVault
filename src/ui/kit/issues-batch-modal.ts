@@ -6,8 +6,8 @@ export const issuesBatchModalJs = String.raw`
 (function(){
 var TV = window.TV = window.TV || {};
 var esc = TV.esc;
-function openIssuesBatchModal(onChanged){
-  var st = { spaceId:0, status:'', page:0, limit:50, total:0, byStatus:{}, spaces:[], items:[], selected:{}, selectAllFiltered:false };
+function openIssuesBatchModal(onChanged, initialStatus){
+  var st = { spaceId:0, status:initialStatus||'', page:0, limit:50, total:0, byStatus:{}, errorCount:0, spaces:[], items:[], selected:{}, selectAllFiltered:false };
   var html = '<div style="display:grid;gap:10px">'
     + '<div class="tv-row" style="gap:8px;flex-wrap:wrap;align-items:center">'
     + '<select class="tv-select" id="ibmSpace"><option value="0">全部空间</option></select>'
@@ -76,11 +76,12 @@ function openIssuesBatchModal(onChanged){
     }
     var chips = content.querySelector('#ibmChips');
     if (chips) {
-      var c1 = Number(st.byStatus.ocr_capped || 0), c2 = Number(st.byStatus.encrypted_skipped || 0);
+      var c1 = Number(st.byStatus.ocr_capped || 0), c2 = Number(st.byStatus.encrypted_skipped || 0), c3 = Number(st.errorCount || 0);
       chips.innerHTML = ''
-        + '<button type="button" class="tv-chip' + (st.status === '' ? ' active' : '') + '" data-ibm-st="">全部 ' + (c1 + c2) + '</button>'
+        + '<button type="button" class="tv-chip' + (st.status === '' ? ' active' : '') + '" data-ibm-st="">待处理 ' + (c1 + c2) + '</button>'
         + '<button type="button" class="tv-chip' + (st.status === 'ocr_capped' ? ' active' : '') + '" data-ibm-st="ocr_capped">超页待识字 ' + c1 + '</button>'
-        + '<button type="button" class="tv-chip' + (st.status === 'encrypted_skipped' ? ' active' : '') + '" data-ibm-st="encrypted_skipped">加密跳过 ' + c2 + '</button>';
+        + '<button type="button" class="tv-chip' + (st.status === 'encrypted_skipped' ? ' active' : '') + '" data-ibm-st="encrypted_skipped">加密跳过 ' + c2 + '</button>'
+        + '<button type="button" class="tv-chip' + (st.status === 'error' ? ' active' : '') + '" data-ibm-st="error">解析异常 ' + c3 + '</button>';
     }
   }
   function renderRows(){
@@ -92,12 +93,15 @@ function openIssuesBatchModal(onChanged){
     }
     body.innerHTML = st.items.map(function(f){
       var isCap = f.status === 'ocr_capped';
+      var isErr = f.status === 'error';
+      var badgeCls = isErr ? 'red' : 'amber';
+      var badgeTxt = isErr ? '解析异常' : (isCap ? '超页待识字' : '加密跳过');
       var ref = 'nas:' + f.space_id + ':' + String(f.rel_path || '');
       return '<tr><td><input type="checkbox" data-ibm-chk="' + esc(f.id) + '"' + ((st.selectAllFiltered || st.selected[f.id]) ? ' checked' : '') + '></td>'
         + '<td class="tv-muted">' + esc(f.space_name || ('#' + f.space_id)) + '</td>'
         + '<td><div style="word-break:break-all">' + esc(f.rel_path || '') + '</div>'
-        + (f.error_msg ? '<div class="tv-muted">' + esc(String(f.error_msg).slice(0, 120)) + '</div>' : '') + '</td>'
-        + '<td><span class="tv-badge amber">' + (isCap ? '超页待识字' : '加密跳过') + '</span></td>'
+        + (f.error_msg ? '<div class="tv-muted">' + esc(String(f.error_msg).slice(0, 140)) + '</div>' : '') + '</td>'
+        + '<td><span class="tv-badge ' + badgeCls + '">' + badgeTxt + '</span></td>'
         + '<td><button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-ibm-pv="' + esc(ref) + '" data-ibm-pt="' + esc(f.rel_path || '原件') + '">预览</button></td></tr>';
     }).join('');
   }
@@ -112,6 +116,7 @@ function openIssuesBatchModal(onChanged){
       st.items = (res && res.items) || [];
       st.total = Number((res && res.total) || 0);
       st.byStatus = (res && res.byStatus) || {};
+      st.errorCount = Number((res && res.errorCount) || 0);
       st.spaces = (res && res.spaces) || [];
       st.selected = {};
       if (st.total === 0) st.selectAllFiltered = false;

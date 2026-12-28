@@ -1165,6 +1165,29 @@ async function scanSpaceWithWorker(
           continue
         }
 
+        // 0 字节空文件：跳过调用外部解析器并给出明确中文原因（保留 error 状态以便人工核查原件）
+        if (row.file_size === 0 && policy.level !== 'meta_only') {
+          const emptyMsg = '文件为空（0 字节），可能是损坏或未传输完成的空文件，请核查 NAS 原件；暂不补件可设为 L1 消除提示'
+          upsertIndexedFile(db, {
+            space_id: spaceId,
+            rel_path: row.rel_path,
+            archive_parent: '',
+            file_ext: row.ext,
+            mtime_ms: row.mtime_ms,
+            file_size: 0,
+            content_hash: '',
+            ocr_pages_used: 0,
+            status: 'error',
+            effective_index_level: 'meta_only',
+            parse_status: 'failed',
+            error_msg: emptyMsg,
+            updated_at: nowMs,
+          })
+          result.errors++
+          pushProgressError(`${row.rel_path}: ${emptyMsg}`)
+          continue
+        }
+
         // L1 meta_only（含默认降级的图片渲染图/现场照与命中 .ragignore 的文档）：软停用旧索引等待宽限期自动清理
         if (policy.level === 'meta_only') {
           const skipId = upsertIndexedFile(db, {
@@ -1870,6 +1893,29 @@ async function runScanSpace(
             deleteKbDocsForFile(db, indexedFileId > 0 ? indexedFileId : null, spaceId, item.relPath)
           }
           result.indexed++
+          continue
+        }
+
+        // 0 字节空文件：跳过调用外部解析器并给出明确中文原因（保留 error 状态以便人工核查原件）
+        if (!item.isArchiveInner && item.size === 0 && policy.level !== 'meta_only') {
+          const emptyMsg = '文件为空（0 字节），可能是损坏或未传输完成的空文件，请核查 NAS 原件；暂不补件可设为 L1 消除提示'
+          upsertIndexedFile(db, {
+            space_id: spaceId,
+            rel_path: item.relPath,
+            archive_parent: item.archiveParent,
+            file_ext: item.fileExt,
+            mtime_ms: item.mtimeMs,
+            file_size: 0,
+            content_hash: '',
+            ocr_pages_used: 0,
+            status: 'error',
+            effective_index_level: 'meta_only',
+            parse_status: 'failed',
+            error_msg: emptyMsg,
+            updated_at: nowMs,
+          })
+          result.errors++
+          pushProgressError(`${item.relPath}: ${emptyMsg}`)
           continue
         }
 
