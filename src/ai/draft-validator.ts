@@ -70,6 +70,34 @@ export const FIELD_LABELS: Record<string, string> = {
   line_items: '明细项次',
   extra_fields: '扩展项次',
   note: '备注',
+  deposit_type: '保证金类型',
+  payee_name: '收款单位',
+  payer_entity: '付款主体',
+  paid_amount: '缴纳金额',
+  paid_date: '缴纳日期',
+  expected_return_date: '预计退回日期',
+  return_condition: '退回条件',
+  returned_amount: '已退金额',
+  returned_date: '实际退回日期',
+  vendor_name: '分包单位',
+  specialty: '专业方向',
+  subcontract_amount: '分包金额',
+  invoiced_amount: '已收进项发票金额',
+  client_name: '甲方名称',
+  lead_owner: '项目负责人',
+  stage: '当前阶段',
+  progress_pct: '进度百分比',
+  overview: '项目概况',
+  client_requirements: '甲方要求',
+  staffing_plan: '人员安排计划',
+  next_milestone: '下一里程碑',
+  change_no: '变更批次号',
+  change_date: '变更日期',
+  initiator: '发起方',
+  change_summary: '变更摘要',
+  requirement_diff: '要求变化对比',
+  impact_schedule: '工期影响',
+  impact_amount: '费用影响',
 }
 
 export function fieldLabel(key: string): string {
@@ -287,6 +315,55 @@ const SCHEMA_BY_TYPE: Record<string, FieldSpec[]> = {
     { key: 'record_date', label: '日期', kind: 'date', required: false, aliases: ['date', 'quoted_date', 'sign_date'] },
     { key: 'category', label: '业务分类', kind: 'text', required: false, aliases: ['custom_category_name'] },
     { key: 'custom_category_name', label: '分类名称', kind: 'text', required: false },
+    { key: 'note', label: '备注', kind: 'text', required: false },
+  ],
+  deposit: [
+    { key: 'deposit_type', label: '保证金类型', kind: 'text', required: false, aliases: ['depositType', 'category'] },
+    { key: 'project_name', label: '项目名称', kind: 'text', required: true, aliases: ['projectName', 'project'] },
+    { key: 'payee_name', label: '收款单位', kind: 'text', required: true, aliases: ['payeeName', 'payee', 'customer_name'] },
+    { key: 'payer_entity', label: '付款主体', kind: 'text', required: false, aliases: ['payerEntity', 'payer_name'] },
+    { key: 'paid_amount', label: '缴纳金额', kind: 'amount', required: true, aliases: ['paidAmount', 'amount'] },
+    { key: 'paid_date', label: '缴纳日期', kind: 'date', required: false, aliases: ['paidDate', 'pay_date'] },
+    { key: 'expected_return_date', label: '预计退回日期', kind: 'date', required: false, aliases: ['expectedReturnDate', 'return_due_date'] },
+    { key: 'return_condition', label: '退回条件', kind: 'text', required: false, aliases: ['returnCondition'] },
+    { key: 'returned_amount', label: '已退金额', kind: 'amount', required: false, aliases: ['returnedAmount'] },
+    { key: 'returned_date', label: '实际退回日期', kind: 'date', required: false, aliases: ['returnedDate'] },
+    { key: 'contract_id', label: '关联合同ID', kind: 'pos_int', required: false, aliases: ['contractId'] },
+    { key: 'note', label: '备注', kind: 'text', required: false },
+  ],
+  subcontract: [
+    { key: 'contract_id', label: '关联合同ID', kind: 'pos_int', required: false, aliases: ['contractId'] },
+    { key: 'project_name', label: '项目名称', kind: 'text', required: false, aliases: ['projectName', 'project'] },
+    { key: 'vendor_name', label: '分包单位', kind: 'text', required: true, aliases: ['vendorName', 'vendor', 'subcontractor'] },
+    { key: 'specialty', label: '专业方向', kind: 'text', required: false },
+    { key: 'subcontract_amount', label: '分包金额', kind: 'amount', required: true, aliases: ['subcontractAmount', 'amount'] },
+    { key: 'paid_amount', label: '已付分包款', kind: 'amount', required: false, aliases: ['paidAmount'] },
+    { key: 'invoiced_amount', label: '已收进项发票金额', kind: 'amount', required: false, aliases: ['invoicedAmount'] },
+    { key: 'note', label: '备注', kind: 'text', required: false },
+  ],
+  project_track: [
+    { key: 'project_name', label: '项目名称', kind: 'text', required: true, aliases: ['projectName', 'project', 'title'] },
+    { key: 'project_code', label: '项目编号', kind: 'text', required: false, aliases: ['projectCode'] },
+    { key: 'client_name', label: '甲方名称', kind: 'text', required: false, aliases: ['clientName', 'customer_name'] },
+    { key: 'lead_owner', label: '项目负责人', kind: 'text', required: false, aliases: ['leadOwner', 'owner_name'] },
+    { key: 'stage', label: '当前阶段', kind: 'text', required: false },
+    { key: 'progress_pct', label: '进度百分比', kind: 'pos_int', required: false, aliases: ['progressPct'] },
+    { key: 'overview', label: '项目概况', kind: 'text', required: false },
+    { key: 'client_requirements', label: '甲方要求', kind: 'text', required: false, aliases: ['clientRequirements'] },
+    { key: 'staffing_plan', label: '人员安排计划', kind: 'text', required: false, aliases: ['staffingPlan'] },
+    { key: 'next_milestone', label: '下一里程碑', kind: 'text', required: false, aliases: ['nextMilestone'] },
+    { key: 'note', label: '备注', kind: 'text', required: false },
+  ],
+  project_change: [
+    { key: 'project_id', label: '项目ID', kind: 'pos_int', required: false, aliases: ['projectId'] },
+    { key: 'project_name', label: '项目名称', kind: 'text', required: true, aliases: ['projectName', 'project'] },
+    { key: 'change_no', label: '变更批次号', kind: 'text', required: false, aliases: ['changeNo'] },
+    { key: 'change_date', label: '变更日期', kind: 'date', required: false, aliases: ['changeDate'] },
+    { key: 'initiator', label: '发起方', kind: 'text', required: false },
+    { key: 'change_summary', label: '变更摘要', kind: 'text', required: true, aliases: ['changeSummary', 'summary'] },
+    { key: 'requirement_diff', label: '要求变化对比', kind: 'text', required: false, aliases: ['requirementDiff'] },
+    { key: 'impact_schedule', label: '工期影响', kind: 'text', required: false, aliases: ['impactSchedule'] },
+    { key: 'impact_amount', label: '费用影响', kind: 'amount', required: false, aliases: ['impactAmount'] },
     { key: 'note', label: '备注', kind: 'text', required: false },
   ],
 }
@@ -538,6 +615,16 @@ export function validateCommit(
       if (raw === undefined || raw === null || textOf(raw) === '') continue
       const n = typeof raw === 'number' ? raw : Number(textOf(raw))
       if (Number.isFinite(n)) fields[spec.key] = Math.max(0, Math.floor(n))
+    }
+  }
+
+  // 分包草稿：contract_id 或 project_name 至少填一项
+  if (type === 'subcontract') {
+    const hasContractId = positiveIntOf(fields.contract_id) !== null
+    const hasProjName = Boolean(textOf(fields.project_name))
+    if (!hasContractId && !hasProjName) {
+      missing.push('contract_id')
+      errors.push('委外分包须提供关联合同ID（contract_id）或项目名称（project_name）')
     }
   }
 

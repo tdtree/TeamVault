@@ -53,6 +53,8 @@ import { registerWorkbookRoutes } from './routes/workbook.js'
 import { registerDesignHubRoutes } from './routes/design-hub.js'
 import { registerDeptBoardRoutes } from './routes/dept-board.js'
 import { registerFileTagsRoutes } from './routes/file-tags.js'
+import { registerSectorReportsRoutes } from './routes/sector-reports.js'
+import { registerAiReportsRoutes } from './routes/ai-reports.js'
 
 export interface AppContext {
   db: Database.Database
@@ -838,6 +840,8 @@ export function createApp(ctx: AppContext): { server: Server; handler: (req: Inc
   registerDesignHubRoutes(router, appCtx)
   registerDeptBoardRoutes(router, appCtx)
   registerFileTagsRoutes(router, appCtx)
+  registerSectorReportsRoutes(router, appCtx)
+  registerAiReportsRoutes(router, appCtx)
   registerSearchRoutes(router, appCtx)
   registerSpacesRoutes(router, appCtx)
   registerSystemRoutes(router, appCtx)

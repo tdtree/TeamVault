@@ -40,7 +40,7 @@ var LG_HTML='<div class="tv-workbook">'
  +'<div class="tv-wb-bar">'
  +'<span class="tv-muted">红色=已过期 · 琥珀=提醒期内 · 绿色=正常</span><span style="flex:1"></span>'
  +'<button type="button" class="tv-btn tv-btn-primary tv-btn-sm" id="lgExpAdd">+ 新增到期提醒</button></div>'
- +'<div id="lgExpList" class="tv-list" style="padding:8px"></div></div>'
+ +'<div id="lgExpList" style="overflow-x:auto"></div></div>'
  +'<div data-lpanel="aliases" hidden>'
  +'<div class="tv-wb-bar">'
  +'<input class="tv-input" id="lgAliasSearch" placeholder="搜索简称或标准全称" style="min-width:150px;max-width:200px">'
@@ -73,6 +73,7 @@ function lgSwitchTab(name){
 }
 
 /* ---------- 客户报价 ---------- */
+function fit(txt,opts){return TV.fitTextHtml?TV.fitTextHtml(txt,opts||{}):esc(txt||'-')}
 function lgQuoteRowHtml(q){
   if(Number(lgState.quoteEditId)===Number(q.id))return lgQuoteEditRowHtml(q);
   var items=Array.isArray(q.line_items)?q.line_items:[];
@@ -80,9 +81,9 @@ function lgQuoteRowHtml(q){
   var meta=(q.category?('<span class="tv-badge">'+esc(q.category)+'</span> '):'')
     +(items.length?('<span class="tv-badge blue">'+items.length+' 项明细</span> '):'')
     +(extra.length?('<span class="tv-badge">'+extra.length+' 项扩展</span>'):'');
-  return '<tr><td>'+esc(q.customer_name||'')+'</td><td>'+esc(q.project_or_product||'')+'</td>'
-    +'<td class="num">'+money(q.amount)+'</td><td>'+esc(q.quoted_date||'')+'</td>'
-    +'<td>'+(meta||esc(q.tax_note||'-'))+'</td><td style="max-width:220px">'+esc(q.note||'-')+'</td>'
+  return '<tr><td class="tv-sticky-col">'+fit(q.customer_name,{bold:true,maxW:210})+'</td><td>'+fit(q.project_or_product,{maxW:230})+'</td>'
+    +'<td class="num">'+money(q.amount)+'</td><td class="num">'+esc(q.quoted_date||'')+'</td>'
+    +'<td>'+(meta||esc(q.tax_note||'-'))+'</td><td>'+fit(q.note,{maxW:200,muted:true})+'</td>'
     +'<td style="white-space:nowrap"><button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-quote-detail="'+esc(q.id)+'">明细/编辑</button> '
     +'<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-quote-edit="'+esc(q.id)+'">改行</button></td></tr>';
 }
@@ -147,29 +148,24 @@ function lgExpTone(x){
   return {cls:'green',badge:'green',text:'还剩 '+days+' 天'};
 }
 function lgExpItemHtml(x){
-  if(Number(lgState.expEditId)===Number(x.id))return lgExpEditCardHtml(x);
+  if(Number(lgState.expEditId)===Number(x.id))return '<tr class="tv-exp-edit-row"><td colspan="7">'+lgExpEditCardHtml(x)+'</td></tr>';
   var tone=lgExpTone(x);
-  var line=function(label,val){return '<span class="tv-muted">'+label+'：'+esc(val||'-')+'</span>'};
-  var html='<div class="tv-card tv-row" style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;border-left:4px solid '+(tone.cls==='red'?'#DC2626':(tone.cls==='amber'?'#D97706':(tone.cls==='green'?'#16A34A':'#CBD5E1')))+'">';
-  html+='<span class="tv-badge '+(tone.badge||'blue')+'">'+esc(x.category||'到期')+'</span>';
-  html+='<b>'+esc(x.target_name||'')+'</b>';
-  html+=line('到期日',x.expire_date)+line('负责人',x.owner_name);
-  if(x.status!=='active')html+='<span class="tv-badge">'+tone.text+'</span>';
-  else html+='<span class="tv-badge '+tone.badge+'">'+tone.text+'</span>';
-  if(x.last_reminded_date)html+=line('上次提醒',x.last_reminded_date);
-  html+='<span style="flex:1"></span>';
-  if((x.status||'active')==='active'){
-    html+='<button type="button" class="tv-btn tv-btn-primary" data-exp-renew="'+esc(x.id)+'">一键续期</button>';
-  }
-  html+='<button type="button" class="tv-btn tv-btn-ghost" data-exp-edit="'+esc(x.id)+'">编辑</button></div>';
-  return html;
+  return '<tr><td class="tv-sticky-col">'+fit(x.target_name,{bold:true,maxW:220})+'</td>'
+    +'<td><span class="tv-badge '+(tone.badge||'blue')+'">'+esc(x.category||'到期')+'</span></td>'
+    +'<td class="num">'+esc(x.expire_date||'-')+'</td>'
+    +'<td><span class="tv-badge '+(tone.badge||'')+'">'+esc(tone.text)+'</span></td>'
+    +'<td>'+esc(x.owner_name||'-')+'</td>'
+    +'<td class="num tv-muted">'+esc(x.last_reminded_date||'-')+'</td>'
+    +'<td style="white-space:nowrap">'+((x.status||'active')==='active'?'<button type="button" class="tv-btn tv-btn-primary tv-btn-sm" data-exp-renew="'+esc(x.id)+'">续期</button> ':'')
+    +'<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-exp-edit="'+esc(x.id)+'">编辑</button></td></tr>';
 }
 function lgRenderExps(){
   lgRefreshKpis();
   var box=$('#lgExpList');if(!box)return;
   var rows=lgState.exps||[];
-  if(!rows.length){box.innerHTML='<p class="tv-muted">还没有到期提醒。点「+ 新增到期提醒」登记人员证书或资质到期日。</p>';return}
-  box.innerHTML=rows.map(lgExpItemHtml).join('');
+  var h='<table class="tv-table tv-table-dense"><thead><tr><th class="tv-sticky-col">人员 / 资质名称</th><th>类别</th><th class="num">到期日期</th><th>状态 / 天数</th><th>负责人</th><th class="num">上次提醒</th><th>操作</th></tr></thead><tbody>';
+  if(!rows.length){box.innerHTML=h+'<tr><td colspan="7" class="tv-muted" style="text-align:center;padding:18px">还没有到期提醒。点「+ 新增到期提醒」登记。</td></tr></tbody></table>';return}
+  box.innerHTML=h+rows.map(lgExpItemHtml).join('')+'</tbody></table>';
 }
 async function lgLoadExps(){
   var box=$('#lgExpList');if(!box)return;

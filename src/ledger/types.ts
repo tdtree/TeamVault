@@ -1,6 +1,17 @@
 // TeamVault 台账域类型定义（与 WORK-ORDER §3 完整 DDL 一一对应）
 
-export type RecordType = 'contract' | 'invoice' | 'payment' | 'quote' | 'expiration' | 'kb_doc' | 'custom'
+export type RecordType =
+  | 'contract'
+  | 'invoice'
+  | 'payment'
+  | 'quote'
+  | 'expiration'
+  | 'kb_doc'
+  | 'custom'
+  | 'deposit'
+  | 'subcontract'
+  | 'project_track'
+  | 'project_change'
 export type DraftRecordType = RecordType
 export type DraftSourceOrigin = 'chat' | 'upload' | 'nas_auto'
 export type DraftStatus = 'pending' | 'confirmed' | 'discarded'
@@ -646,3 +657,83 @@ export interface WorkspaceFileRow {
 
 // 草稿字段通用类型
 export type DraftFields = Record<string, unknown>
+
+// ==================== 保证金追踪 & 项目持续跟进/变更 ====================
+
+export type DepositType =
+  | '投标保证金'
+  | '履约保证金'
+  | '质量保证金'
+  | '农民工工资保证金'
+  | '押金'
+  | '其他保证金'
+
+export type DepositStatus = 'unreturned' | 'partial' | 'returned' | 'forfeited'
+
+export interface ContractDepositRow {
+  id: number
+  contract_id: number | null
+  department_id: number | null
+  deposit_type: DepositType
+  project_name: string
+  payee_name: string
+  payer_entity: string
+  paid_amount: number
+  paid_date: string
+  expected_return_date: string
+  return_condition: string
+  returned_amount: number
+  returned_date: string
+  status: DepositStatus
+  paid_source_ref: string
+  return_source_ref: string
+  file_hash: string
+  note: string
+  created_by: string
+  created_at: number
+  updated_at: number
+}
+
+export type ProjectTrackStatus = 'active' | 'paused' | 'completed' | 'archived'
+
+export interface ProjectTrackRow {
+  id: number
+  department_id: number | null
+  contract_id: number | null
+  project_code: string
+  project_name: string
+  client_name: string
+  lead_owner: string
+  stage: string
+  progress_pct: number
+  status: ProjectTrackStatus
+  overview: string
+  client_requirements: string
+  staffing_plan: string
+  next_milestone: string
+  source_ref: string
+  note: string
+  created_by: string
+  created_at: number
+  updated_at: number
+}
+
+export type ProjectChangeStatus = 'pending' | 'confirmed' | 'implemented' | 'rejected'
+
+export interface ProjectChangeRow {
+  id: number
+  project_id: number
+  change_no: string
+  change_date: string
+  initiator: string
+  change_summary: string
+  requirement_diff: string
+  impact_schedule: string
+  impact_amount: number
+  status: ProjectChangeStatus
+  source_ref: string
+  note: string
+  created_by: string
+  created_at: number
+  updated_at: number
+}

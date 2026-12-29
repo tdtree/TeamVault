@@ -1337,6 +1337,7 @@ export interface FiveCategoryAlerts {
     employees: any[]
     overdueMilestones: any[]
     overdueInvoices: any[]
+    overdueDeposits: any[]
   }
   totalAlerts: number
   legacyExpirations: any[]
@@ -1492,6 +1493,31 @@ export function listAllExpirations(db: Db, today?: string): FiveCategoryAlerts {
     ar_aging_alert_days: alertDays,
   }))
 
+  // 6) 超期未退回保证金（上限 100）
+  let overdueDeposits: any[] = []
+  try {
+    overdueDeposits = db
+      .prepare(
+        `SELECT d.id, d.deposit_type, d.project_name, d.payee_name,
+                d.paid_amount, d.returned_amount,
+                ROUND(MAX(0, d.paid_amount - d.returned_amount), 2) AS unreturned_amount,
+                d.expected_return_date,
+                CAST(julianday(?) - julianday(d.expected_return_date) AS INTEGER) AS overdue_days,
+                d.contract_id, c.contract_no AS contract_no
+         FROM contract_deposits d
+         LEFT JOIN contracts c ON c.id = d.contract_id
+         WHERE d.status IN ('unreturned','partial')
+           AND (d.paid_amount - d.returned_amount) > 0
+           AND d.expected_return_date != ''
+           AND d.expected_return_date < ?
+         ORDER BY d.expected_return_date ASC, d.id ASC
+         LIMIT 100`,
+      )
+      .all(day, day) as any[]
+  } catch {
+    overdueDeposits = []
+  }
+
   // 兼容保留旧 expirations 表数据
   const legacyExpirations: any[] = []
   const legacyRows = db
@@ -1512,7 +1538,8 @@ export function listAllExpirations(db: Db, today?: string): FiveCategoryAlerts {
     companyCerts.length +
     employees.length +
     overdueMilestones.length +
-    overdueInvoices.length
+    overdueInvoices.length +
+    overdueDeposits.length
 
   return {
     categories: {
@@ -1521,6 +1548,7 @@ export function listAllExpirations(db: Db, today?: string): FiveCategoryAlerts {
       employees,
       overdueMilestones,
       overdueInvoices,
+      overdueDeposits,
     },
     totalAlerts,
     legacyExpirations,

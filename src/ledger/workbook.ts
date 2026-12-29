@@ -1,6 +1,7 @@
 // Phase 2：合同台账 4-Sheet 联动工作簿与委外分包成本 DAO（全参数化查询，0 裸 SQL）
 import type { Db } from './db.js'
 import { writeAuditLog } from './db.js'
+import { listDeposits } from './deposits.js'
 import { getContractDetails, listContractProgress, type ContractQueryOptions } from './queries.js'
 
 export interface ContractSubcontractRow {
@@ -282,8 +283,63 @@ export function getContractWorkbook(db: Db, opts: ContractQueryOptions = {}) {
     for (const r of subAggRows) subMap.set(Number(r.contract_id), r)
   }
 
+  const depAggMap = new Map<
+    number,
+    { contract_id: number; deposit_paid: number; deposit_returned: number; deposit_unreturned: number }
+  >()
+  const msAggMap = new Map<
+    number,
+    { contract_id: number; milestone_total_count: number; milestone_paid_count: number; next_milestone_stage: string }
+  >()
+  if (contractIds.length > 0) {
+    const ph = contractIds.map(() => '?').join(', ')
+    const depRows = db
+      .prepare(
+        `SELECT contract_id,
+                ROUND(COALESCE(SUM(paid_amount), 0), 2) AS deposit_paid,
+                ROUND(COALESCE(SUM(returned_amount), 0), 2) AS deposit_returned,
+                ROUND(COALESCE(SUM(CASE WHEN status = 'forfeited' THEN 0 ELSE MAX(0, paid_amount - returned_amount) END), 0), 2) AS deposit_unreturned
+         FROM contract_deposits
+         WHERE contract_id IN (${ph})
+         GROUP BY contract_id`,
+      )
+      .all(...contractIds) as Array<{
+      contract_id: number
+      deposit_paid: number
+      deposit_returned: number
+      deposit_unreturned: number
+    }>
+    for (const r of depRows) depAggMap.set(Number(r.contract_id), r)
+
+    const msRows = db
+      .prepare(
+        `SELECT contract_id, stage_name, status, due_date, id
+         FROM contract_milestones
+         WHERE contract_id IN (${ph})
+         ORDER BY (due_date = '') ASC, due_date ASC, id ASC`,
+      )
+      .all(...contractIds) as Array<{
+      contract_id: number
+      stage_name: string
+      status: string
+    }>
+    for (const r of msRows) {
+      const cid = Number(r.contract_id)
+      let agg = msAggMap.get(cid)
+      if (!agg) {
+        agg = { contract_id: cid, milestone_total_count: 0, milestone_paid_count: 0, next_milestone_stage: '' }
+        msAggMap.set(cid, agg)
+      }
+      agg.milestone_total_count++
+      if (r.status === 'paid') agg.milestone_paid_count++
+      else if (r.status === 'pending' && !agg.next_milestone_stage) agg.next_milestone_stage = String(r.stage_name ?? '')
+    }
+  }
+
   const summary = baseContracts.map((c) => {
     const agg = subMap.get(Number(c.id))
+    const dep = depAggMap.get(Number(c.id))
+    const ms = msAggMap.get(Number(c.id))
     const subTotal = Number(agg?.subcontract_amount ?? 0)
     const subPaid = Number(agg?.subcontract_paid ?? 0)
     const subInv = Number(agg?.subcontract_invoiced ?? 0)
@@ -293,6 +349,12 @@ export function getContractWorkbook(db: Db, opts: ContractQueryOptions = {}) {
       subcontract_paid: subPaid,
       subcontract_invoiced: subInv,
       missing_input_invoice: Math.max(0, Math.round((subTotal - subInv) * 100) / 100),
+      deposit_paid: Number(dep?.deposit_paid ?? 0),
+      deposit_returned: Number(dep?.deposit_returned ?? 0),
+      deposit_unreturned: Number(dep?.deposit_unreturned ?? 0),
+      milestone_total_count: Number(ms?.milestone_total_count ?? 0),
+      milestone_paid_count: Number(ms?.milestone_paid_count ?? 0),
+      next_milestone_stage: ms?.next_milestone_stage ?? '',
     }
   })
 
@@ -328,11 +390,14 @@ export function getContractWorkbook(db: Db, opts: ContractQueryOptions = {}) {
     )
     .all() as any[]
   const allSubcontracts = listSubcontracts(db, { limit: 500 })
+  const depositResult = listDeposits(db, { limit: 500 })
+  const allDeposits = depositResult.items
 
   const milestones = filterByContracts ? allMilestones.filter((r) => idSet.has(Number(r.contract_id))) : allMilestones
   const invoices = filterByContracts ? allInvoices.filter((r) => r.contract_id && idSet.has(Number(r.contract_id))) : allInvoices
   const payments = filterByContracts ? allPayments.filter((r) => r.contract_id && idSet.has(Number(r.contract_id))) : allPayments
   const subcontracts = filterByContracts ? allSubcontracts.filter((r) => idSet.has(Number(r.contract_id))) : allSubcontracts
+  const deposits = filterByContracts ? allDeposits.filter((r) => r.contract_id && idSet.has(Number(r.contract_id))) : allDeposits
 
   const kpiRow = db
     .prepare(
@@ -353,21 +418,31 @@ export function getContractWorkbook(db: Db, opts: ContractQueryOptions = {}) {
     )
     .get() as any
 
+  const subAmt = Number(subKpi?.subcontract_amount ?? 0)
+  const subInvAmt = Number(subKpi?.subcontract_invoiced ?? 0)
+
   return {
     summary,
     milestones,
     invoices,
     payments,
     subcontracts,
+    deposits,
     kpis: {
       contract_amount: Number(kpiRow?.contract_amount ?? 0),
       paid_amount: Number(kpiRow?.paid_amount ?? 0),
       unpaid_amount: Number(kpiRow?.unpaid_amount ?? 0),
       invoiced_amount: Number(kpiRow?.invoiced_amount ?? 0),
       invoiced_unpaid: Number(kpiRow?.invoiced_unpaid ?? 0),
-      subcontract_amount: Number(subKpi?.subcontract_amount ?? 0),
+      subcontract_amount: subAmt,
       subcontract_paid: Number(subKpi?.subcontract_paid ?? 0),
-      subcontract_invoiced: Number(subKpi?.subcontract_invoiced ?? 0),
+      subcontract_invoiced: subInvAmt,
+      missing_input_invoice: Math.max(0, Math.round((subAmt - subInvAmt) * 100) / 100),
+      deposit_paid: depositResult.kpis.total_paid,
+      deposit_returned: depositResult.kpis.total_returned,
+      deposit_unreturned: depositResult.kpis.total_unreturned,
+      deposit_overdue_amount: depositResult.kpis.overdue_unreturned_amount,
+      deposit_overdue_count: depositResult.kpis.overdue_count,
     },
   }
 }
@@ -376,6 +451,7 @@ export function getContractWorkbookDetail(db: Db, contractId: number) {
   const base = getContractDetails(db, contractId)
   if (!base) return null
   const subcontracts = listSubcontracts(db, { contractId, limit: 200 })
+  const deposits = listDeposits(db, { contractId, limit: 200 }).items
   const subTotal = Math.round(subcontracts.reduce((s, r) => s + Number(r.subcontract_amount || 0), 0) * 100) / 100
   const subPaid = Math.round(subcontracts.reduce((s, r) => s + Number(r.paid_amount || 0), 0) * 100) / 100
   const subInv = Math.round(subcontracts.reduce((s, r) => s + Number(r.invoiced_amount || 0), 0) * 100) / 100
@@ -388,5 +464,6 @@ export function getContractWorkbookDetail(db: Db, contractId: number) {
       subcontract_invoiced: subInv,
     },
     subcontracts,
+    deposits,
   }
 }

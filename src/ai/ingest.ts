@@ -117,9 +117,24 @@ const RECORD_LABEL: Record<string, string> = {
   expiration: '到期',
   kb_doc: '知识库文档',
   custom: '自定义业务记录',
+  deposit: '保证金',
+  subcontract: '委外分包',
+  project_track: '项目跟进',
+  project_change: '项目变更',
 }
 
-const VALID_EXTRACT_TYPES = new Set(['contract', 'invoice', 'payment', 'quote', 'expiration', 'custom'])
+const VALID_EXTRACT_TYPES = new Set([
+  'contract',
+  'invoice',
+  'payment',
+  'quote',
+  'expiration',
+  'custom',
+  'deposit',
+  'subcontract',
+  'project_track',
+  'project_change',
+])
 const DEFAULT_DATA_DIR = 'data'
 
 function resolveDataDir(explicit?: string): string {
@@ -150,16 +165,22 @@ function fallbackSummary(type: string, fields: Record<string, any>, missing: str
     textOf(fields.customer_name) ||
     textOf(fields.buyer_name) ||
     textOf(fields.payer_name) ||
+    textOf(fields.payee_name) ||
+    textOf(fields.vendor_name) ||
     textOf(fields.target_name) ||
     textOf(fields.counterparty) ||
     textOf(fields.title) ||
+    textOf(fields.project_name) ||
     ''
   const extra =
     textOf(fields.project_name) ||
     textOf(fields.project_or_product) ||
+    textOf(fields.change_summary) ||
     (textOf(fields.counterparty) && textOf(fields.title) ? textOf(fields.title) : '') ||
     (typeof fields.amount === 'number' ? `金额 ${fields.amount}` : '') ||
     (typeof fields.total_amount === 'number' ? `金额 ${fields.total_amount}` : '') ||
+    (typeof fields.paid_amount === 'number' ? `金额 ${fields.paid_amount}` : '') ||
+    (typeof fields.subcontract_amount === 'number' ? `金额 ${fields.subcontract_amount}` : '') ||
     textOf(fields.expire_date) ||
     ''
   const joined = [subject, extra].filter(Boolean).join(' / ')

@@ -22,6 +22,7 @@ import { issuesBatchModalJs } from './kit/issues-batch-modal.js'
 import { fileExplorerJs } from './kit/file-explorer.js'
 import { homeViewJs } from './views/home.js'
 import { alertsViewJs } from './views/alerts.js'
+import { reportsViewJs } from './views/reports.js'
 import { deptViewJs } from './views/dept.js'
 import { contractsViewJs } from './views/contracts.js'
 import { ledgerViewJs } from './views/ledger.js'
@@ -114,6 +115,7 @@ const STATIC_APP_HTML = (() => {
     searchModalJs,
     homeViewJs,
     alertsViewJs,
+    reportsViewJs,
     deptViewJs,
     contractsViewJs,
     ledgerViewJs,

@@ -490,10 +490,12 @@ describe('自定义部门板块、权限隔离与部门记忆', () => {
     const db = trackDb(openDatabase(join(dataDir, 'teamvault.sqlite')))
     ensureDefaultDepartmentMemories(db, dataDir)
 
-    // 插件目录覆盖全部预置插件
+    // 插件目录覆盖全部预置插件与新增板块报表插件
     const catalogCodes = new Set(PLUGIN_CATALOG.map((p) => p.code))
-    expect(catalogCodes.size).toBe(21)
+    expect(catalogCodes.size).toBe(23)
     expect(catalogCodes.has('private_ledger')).toBe(true)
+    expect(catalogCodes.has('deposits')).toBe(true)
+    expect(catalogCodes.has('project_tracking')).toBe(true)
     for (const c of ['design_standards', 'design_deliverables', 'design_vendors', 'design_issues', 'design_schedule']) {
       expect(catalogCodes.has(c)).toBe(true)
     }

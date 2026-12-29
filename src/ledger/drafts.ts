@@ -5,6 +5,9 @@ import { assertCanConfirm, computeBusinessFp, detectDuplicate, type DupResult } 
 import { learnAlias } from './matcher.js'
 import { validateCommit } from '../ai/draft-validator.js'
 import { createCustomRecord, normalizeExtraFields, normalizeLineItems } from './custom-records.js'
+import { createDeposit } from './deposits.js'
+import { createProjectChange, upsertProjectTrack } from './project-tracks.js'
+import { createSubcontract } from './workbook.js'
 
 export { validateCommit }
 import type {
@@ -25,6 +28,10 @@ export const DRAFT_RECORD_TYPES: DraftRecordType[] = [
   'expiration',
   'kb_doc',
   'custom',
+  'deposit',
+  'subcontract',
+  'project_track',
+  'project_change',
 ]
 export const DRAFT_SOURCE_ORIGINS: DraftSourceOrigin[] = ['chat', 'upload', 'nas_auto']
 export const UNDO_WINDOW_MS = 10_000
@@ -38,6 +45,10 @@ const DELETE_RECORD_SQL: Record<string, string> = {
   expiration: `DELETE FROM expirations WHERE id = ?`,
   kb_doc: `DELETE FROM kb_documents WHERE id = ?`,
   custom: `DELETE FROM custom_records WHERE id = ?`,
+  deposit: `DELETE FROM contract_deposits WHERE id = ?`,
+  subcontract: `DELETE FROM contract_subcontracts WHERE id = ?`,
+  project_track: `DELETE FROM project_tracks WHERE id = ?`,
+  project_change: `DELETE FROM project_changes WHERE id = ?`,
 }
 
 const RECORD_TYPE_LABEL: Record<string, string> = {
@@ -48,6 +59,10 @@ const RECORD_TYPE_LABEL: Record<string, string> = {
   expiration: '到期',
   kb_doc: '知识库文档',
   custom: '自定义业务记录',
+  deposit: '保证金',
+  subcontract: '委外分包',
+  project_track: '项目跟进',
+  project_change: '项目变更',
 }
 
 // ==================== 字段读取与校验 ====================
@@ -404,7 +419,38 @@ function insertContractRecord(
       username,
       now,
     )
-  return Number(info.lastInsertRowid)
+  const contractId = Number(info.lastInsertRowid)
+  if (Array.isArray(merged.milestones) && merged.milestones.length > 0) {
+    const insMs = db.prepare(
+      `INSERT INTO contract_milestones
+         (contract_id, stage_name, planned_amount, due_date, trigger_condition, status, last_reminded_date, note, ratio_pct, created_at)
+       VALUES (?, ?, ?, ?, ?, 'pending', '', ?, ?, ?)`,
+    )
+    for (const m of merged.milestones.slice(0, 20)) {
+      if (!m || typeof m !== 'object') continue
+      const stageName = asText(m.stage_name ?? m.stage ?? m.name)
+      if (!stageName) continue
+      const rawPlanned = m.planned_amount ?? m.amount
+      let planned = 0
+      if (rawPlanned !== undefined && rawPlanned !== null && asText(rawPlanned) !== '') {
+        try {
+          planned = Math.max(0, parseNumberValue(rawPlanned, '节点金额'))
+        } catch {
+          planned = 0
+        }
+      }
+      const ratioRaw = m.ratio_pct
+      const ratio =
+        ratioRaw !== undefined && ratioRaw !== null && Number.isFinite(Number(ratioRaw))
+          ? Math.max(0, Math.min(100, Math.round(Number(ratioRaw) * 100) / 100))
+          : null
+      const dueDate = optionalDate(m, 'due_date', '节点到期日')
+      const cond = asText(m.trigger_condition ?? m.condition)
+      const msNote = asText(m.note)
+      insMs.run(contractId, stageName, planned, dueDate, cond, msNote, ratio, now)
+    }
+  }
+  return contractId
 }
 
 function insertInvoiceRecord(
@@ -633,6 +679,78 @@ export function confirmDraft(
             created_by: username,
             auto_create_category: true,
           },
+          now,
+        )
+        recordId = created.id
+        break
+      }
+      case 'deposit': {
+        const created = createDeposit(
+          db,
+          {
+            ...merged,
+            contract_id: resolveContractId(db, merged, draft, opts.overrideContractId),
+            paid_source_ref: optionalText(merged, 'paid_source_ref', optionalText(merged, 'source_ref', draft.source_ref)),
+            file_hash: optionalText(merged, 'file_hash', draft.file_hash),
+          },
+          username,
+          now,
+        )
+        recordId = created.id
+        break
+      }
+      case 'subcontract': {
+        let contractId = resolveContractId(db, merged, draft, opts.overrideContractId)
+        if (!contractId) {
+          const pname = optionalText(merged, 'project_name')
+          if (pname) {
+            const hit = db
+              .prepare(`SELECT id FROM contracts WHERE project_name = ? ORDER BY id DESC LIMIT 1`)
+              .get(pname) as { id: number } | undefined
+            if (hit) contractId = Number(hit.id)
+          }
+        }
+        if (!contractId) throw new Error('未能匹配到关联合同，请先选择合同后再确认分包入库')
+        const created = createSubcontract(
+          db,
+          {
+            contract_id: contractId,
+            vendor_name: requireText(merged, 'vendor_name', '分包单位'),
+            specialty: optionalText(merged, 'specialty'),
+            subcontract_amount: merged.subcontract_amount ?? merged.amount ?? 0,
+            paid_amount: merged.paid_amount ?? 0,
+            invoiced_amount: merged.invoiced_amount ?? 0,
+            contract_source_ref: optionalText(merged, 'contract_source_ref', optionalText(merged, 'source_ref', draft.source_ref)),
+            note: optionalText(merged, 'note'),
+          },
+          username,
+          now,
+        )
+        recordId = created.id
+        break
+      }
+      case 'project_track': {
+        const created = upsertProjectTrack(
+          db,
+          {
+            ...merged,
+            source_ref: optionalText(merged, 'source_ref', draft.source_ref),
+          },
+          username,
+          now,
+          { fillEmptyOnly: true },
+        )
+        recordId = created.id
+        break
+      }
+      case 'project_change': {
+        const created = createProjectChange(
+          db,
+          {
+            ...merged,
+            source_ref: optionalText(merged, 'source_ref', draft.source_ref),
+          },
+          username,
           now,
         )
         recordId = created.id

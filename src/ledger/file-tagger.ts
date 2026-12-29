@@ -40,7 +40,7 @@ export const BUILTIN_FILE_TAGS: TagCatalogEntry[] = [
 ]
 
 const TAG_RULES: Array<{ code: string; re: RegExp; reason: string; conf: number }> = [
-  { code: 'contracts', re: /合同|协议|补充协议|收款节点|回款|尾款|定金|预付款|履约|\bcontract\b/i, reason: '命中合同/收款关键词', conf: 0.9 },
+  { code: 'contracts', re: /合同|协议|补充协议|收款节点|回款|尾款|定金|预付款|履约|保证金|履约保函|质保金|押金|退保|\bcontract\b/i, reason: '命中合同/收款关键词', conf: 0.9 },
   { code: 'invoices', re: /发票|普票|专票|数电票|红冲|开票|税率|账龄|销项|进项|\binvoice\b/i, reason: '命中发票/账龄关键词', conf: 0.92 },
   { code: 'bank_flows', re: /流水|回单|银行|转账|对账|账户明细|收支明细|网银/, reason: '命中银行流水/回单关键词', conf: 0.9 },
   { code: 'branch_fees', re: /管理费|分公司.*费|分支机构.*费|上缴|挂靠费/, reason: '命中分公司管理费关键词', conf: 0.9 },
@@ -55,10 +55,10 @@ const TAG_RULES: Array<{ code: string; re: RegExp; reason: string; conf: number 
   { code: 'outputs', re: /汇总表|成品|合并表|最终版|报送版|定稿/, reason: '命中部门成果关键词', conf: 0.78 },
   { code: 'private_ledger', re: /私账|zbjy|小金库|备用金|个人记账|现金账/i, reason: '命中私账关键词', conf: 0.9 },
   { code: 'design_standards', re: /规范|图集|标准|导则|规程|gb\s*\d|jgj\s*\d|db\s*\d|cjj\s*\d/i, reason: '命中设计规范/图集关键词', conf: 0.93 },
-  { code: 'design_deliverables', re: /施工图|方案设计|初设|初步设计|竣工图|盖章版|蓝图|cad|平面图|立面图|剖面图|\.dwg$|\.dxf$/i, reason: '命中项目成果/图纸关键词', conf: 0.9 },
+  { code: 'design_deliverables', re: /施工图|方案设计|初设|初步设计|竣工图|盖章版|蓝图|cad|平面图|立面图|剖面图|变更单|设计变更|工程签证|洽商|甲方要求|设计任务书|项目概况|\.dwg$|\.dxf$/i, reason: '命中项目成果/图纸关键词', conf: 0.9 },
   { code: 'design_vendors', re: /委外|分包|外包|合作单位|协作|供应商|作品集|名录/, reason: '命中委外/分包关键词', conf: 0.86 },
-  { code: 'design_issues', re: /审图|意见|问题清单|整改|回复|技术问题|节点详图|对比图|错漏碰缺|会审|答疑/, reason: '命中技术问题/审图意见关键词', conf: 0.88 },
-  { code: 'design_schedule', re: /排期|甘特|进度表|计划表|人员安排|分工|任务表|节点计划|工期/, reason: '命中人员排期/进度关键词', conf: 0.85 },
+  { code: 'design_issues', re: /审图|意见|问题清单|整改|回复|技术问题|节点详图|对比图|错漏碰缺|会审|答疑|变更单|设计变更|工程签证|洽商/, reason: '命中技术问题/审图意见关键词', conf: 0.88 },
+  { code: 'design_schedule', re: /排期|甘特|进度表|计划表|人员安排|分工|任务表|节点计划|工期|变更单|设计变更|工程签证|洽商|甲方要求|设计任务书|项目概况/, reason: '命中人员排期/进度关键词', conf: 0.85 },
   { code: 'kb_docs', re: /手册|制度|指引|指南|流程|培训|纪要|说明|通知|公告|办法/, reason: '命中知识库文档关键词', conf: 0.76 },
 ]
 

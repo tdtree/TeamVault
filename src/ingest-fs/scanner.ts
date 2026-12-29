@@ -42,6 +42,7 @@ import {
   shouldSkipPoisonFile,
 } from './job-queue.js'
 import { markFileOutOfScope, restoreFileInScope } from './rag-retention.js'
+import { autoSyncSectorReportsAfterScan } from '../ledger/sector-reports.js'
 import {
   parseBufferToMarkdown,
   parseFileToMarkdown,
@@ -1466,6 +1467,9 @@ async function runScanSpace(
     if (!onlyRelRaw && hasWorkerBinary()) {
       await scanSpaceWithWorker(db, space, rootReal, opts, nowMs, result, myOwner)
       markLastScanAt()
+      if (result.indexed > 0) {
+        await autoSyncSectorReportsAfterScan(db, { spaceId })
+      }
       return result
     }
 
@@ -2204,6 +2208,9 @@ async function runScanSpace(
         }
       }
       markLastScanAt()
+    }
+    if (result.indexed > 0) {
+      await autoSyncSectorReportsAfterScan(db, { spaceId })
     }
     return result
   } finally {

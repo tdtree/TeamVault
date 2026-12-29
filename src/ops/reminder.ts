@@ -49,6 +49,7 @@ export interface ReminderData {
   expirations: { overdue: any[]; within7: any[]; within30: any[] }
   milestones: any[]
   overdueInvoices: any[]
+  overdueDeposits?: any[]
   totalAlerts: number
   fiveCategories?: FiveCategoryAlerts
 }
@@ -70,6 +71,8 @@ export function buildReminderData(db: Db, today?: string): ReminderData {
   }
   const milestones = fiveCategories.categories.overdueMilestones ?? []
   const overdueInvoices = fiveCategories.categories.overdueInvoices ?? []
+  // 直接复用 listAllExpirations 返回的 overdueDeposits，避免重复查询与重复计数
+  const overdueDeposits = fiveCategories.categories.overdueDeposits ?? []
   const newTableAlerts =
     fiveCategories.categories.registeredStaff.length +
     fiveCategories.categories.companyCerts.length +
@@ -80,11 +83,13 @@ export function buildReminderData(db: Db, today?: string): ReminderData {
     within30.length +
     milestones.length +
     overdueInvoices.length +
+    overdueDeposits.length +
     newTableAlerts
   return {
     expirations: { overdue, within7, within30 },
     milestones,
     overdueInvoices,
+    overdueDeposits,
     totalAlerts,
     fiveCategories,
   }
@@ -170,6 +175,13 @@ export function buildReminderText(data: ReminderData): ReminderContent {
     appendCapped(lines, data.overdueInvoices, (r) => {
       const entity = r.signing_entity ? `，签约主体 ${r.signing_entity}` : ''
       return `- ${contractLabel(r)}：已开票未回款 ${money(r.invoiced_unpaid)}，最早开票已 ${r.oldest_invoice_days} 天${entity}`
+    })
+  }
+
+  if (Array.isArray(data.overdueDeposits) && data.overdueDeposits.length > 0) {
+    lines.push(`## 超期未退回保证金（${data.overdueDeposits.length}）`)
+    appendCapped(lines, data.overdueDeposits, (r) => {
+      return `- ${r.project_name}（${r.deposit_type}，收款方 ${r.payee_name}）：未退 ${money(r.unreturned_amount)}，应退日 ${r.expected_return_date}，已逾期 ${Math.max(0, Number(r.overdue_days ?? 0))} 天`
     })
   }
 

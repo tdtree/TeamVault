@@ -1,5 +1,5 @@
 /**
- * 首页附：对话流式请求（SSE + JSON 降级）、引用徽章、结构化卡片（复制表格 / 导出 CSV）、反馈按钮与历史消息渲染。
+ * 首页附：对话流式请求（SSE + JSON 降级）、引用徽章、结构化卡片（复制表格）、反馈按钮与历史消息渲染。
  * 本文件导出的 JS 片段被 home.ts 拼进同一个闭包。
  */
 export const homeSseJs = String.raw`
@@ -18,8 +18,7 @@ function hmCardHtml(card,idx){
   var cols=card.columns||[];var rows=card.rows||[];
   var html='<div class="tv-card tv-chat-card" data-card-idx="'+idx+'">';
   html+='<div class="tv-row" style="display:flex;gap:8px;align-items:center"><b>'+esc(card.title||'查询结果')+'</b><span style="flex:1"></span>';
-  html+='<button type="button" class="tv-btn tv-btn-ghost" data-card-copy="'+idx+'">复制表格</button>';
-  html+='<button type="button" class="tv-btn tv-btn-ghost" data-card-csv="'+idx+'">导出 CSV</button></div>';
+  html+='<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-card-copy="'+idx+'">复制表格</button></div>';
   html+='<div style="overflow-x:auto"><table class="tv-table"><thead><tr>';
   cols.forEach(function(c){html+='<th>'+esc(c&&(c.label||c.key)||'')+'</th>'});
   html+='</tr></thead><tbody>';

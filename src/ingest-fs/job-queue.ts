@@ -12,6 +12,7 @@ import {
 } from '../kb/vec-index.js'
 import { float32ToBlob, toFloat32Normalized } from '../kb/vector.js'
 import { getManualPublicSpace } from '../ledger/db.js'
+import { autoSyncSectorReportsAfterScan } from '../ledger/sector-reports.js'
 import type { IngestJobRow, IngestJobStatus, IngestJobType, MountSpaceRow } from '../ledger/types.js'
 import { resolveBlobPath, sha256Buffer } from '../perf/stream-blob.js'
 import { runExternalCli } from '../perf/worker-bridge.js'
@@ -1615,7 +1616,18 @@ export async function processNextIngestJob(
     } else {
       throw new Error(`不支持的入库任务类型：${String(runningJob.job_type)}`)
     }
-    return getIngestJobRow(db, jobId)
+    const finished = getIngestJobRow(db, jobId)
+    if (
+      finished &&
+      finished.status === 'done' &&
+      (runningJob.job_type === 'blob_import' || runningJob.job_type === 'file_reindex')
+    ) {
+      await autoSyncSectorReportsAfterScan(db, {
+        spaceId: finished.space_id ?? undefined,
+        dataDir: opts.dataDir,
+      })
+    }
+    return finished
   } catch (err: any) {
     const current = getIngestJobRow(db, jobId)
     if (current && current.status !== 'cancelled') {

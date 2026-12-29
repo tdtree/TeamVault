@@ -42,6 +42,7 @@ function renderSidebar(){
     + ico('panelLeft', 16) + '<span>收起侧栏</span></button>'
     + '<div class="tv-nav-group">核心入口</div>';
   html += navLinkHtml('#/home', 'home', 'home', '智能工作台');
+  html += navLinkHtml('#/reports', 'reports', 'layers', '业务板块报表');
   html += navLinkHtml('#/alerts', 'alerts', 'bell', '到期预警', TV.state.alertCount);
   html += '<div class="tv-nav-group">部门板块</div>';
   var depts = TV.state.departments || [];
@@ -150,6 +151,7 @@ function closeTransientOverlays(){
   try{ if(TV.fileExplorerClose) TV.fileExplorerClose(); }catch(e){}
   var pv = $('tv-preview-overlay'); if(pv && pv.parentNode) pv.parentNode.removeChild(pv);
   var wb = $('ctWbDrawer'); if(wb && wb.parentNode) wb.parentNode.removeChild(wb);
+  var rd = $('tv-rpt-drawer'); if(rd && rd.parentNode) rd.parentNode.removeChild(rd);
   var md = $('tv-dept-memory-drawer'); if(md){ md.classList.remove('open'); md.setAttribute('hidden','hidden'); }
   TV.closeModal();
 }
@@ -242,6 +244,8 @@ function wireGlobal(){
     if(modalRoot && modalRoot.classList.contains('open')){ TV.closeModal(); return; }
     var wb = $('ctWbDrawer');
     if(wb && wb.parentNode){ wb.parentNode.removeChild(wb); return; }
+    var rd = $('tv-rpt-drawer');
+    if(rd && rd.parentNode){ rd.parentNode.removeChild(rd); return; }
     var md = $('tv-dept-memory-drawer');
     if(md && md.classList.contains('open')){ md.classList.remove('open'); md.setAttribute('hidden','hidden'); return; }
     if(TV.search && typeof TV.search.close === 'function'){ try{ TV.search.close(); }catch(e){} }

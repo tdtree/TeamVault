@@ -4,8 +4,11 @@ import type { Db } from '../ledger/db.js'
 import {
   loadModelConfigV2,
   MAX_FALLBACK_MODELS,
+  resolveNodeBinding,
+  type NodeBindingKey,
   type RuntimeModelConfigV2,
   type RuntimeProviderEntry,
+  type ThinkingLevel,
 } from './model-config.js'
 import { fetchWithOptionalProxy, maskUrlSecrets, resolveEffectiveProxy } from './proxy-fetch.js'
 
@@ -53,11 +56,32 @@ export interface LlmConfig {
   embedProviders?: RuntimeProviderEntry[]
 }
 
+export interface LlmCallMeta {
+  model: string
+  providerId?: string
+  providerName?: string
+  nodeKey?: NodeBindingKey
+  thinkingLevel?: ThinkingLevel
+  promptTokens?: number
+  completionTokens?: number
+  totalTokens?: number
+  latencyMs: number
+  responseFormatFallback?: boolean
+}
+
 export interface LlmChatOptions {
   model?: string
   temperature?: number
   maxTokens?: number
   signal?: AbortSignal
+  /** 按业务节点路由到对应绑定通道与默认思考档位 */
+  nodeKey?: NodeBindingKey
+  /** 显式覆盖思考档位（仅在提供商 supportsThinking 时下发） */
+  thinkingLevel?: ThinkingLevel
+  /** 要求上游返回合法 JSON 对象（不支持时自动降级重试一次） */
+  responseFormat?: 'json_object'
+  /** 可观测用量回调（不影响 chat() 字符串返回契约） */
+  onUsage?: (meta: LlmCallMeta) => void
 }
 
 const MAX_NON_STREAM_BODY_BYTES = 512 * 1024
@@ -1022,19 +1046,36 @@ export function createLlmClient(config: LlmConfig, opts: CreateLlmClientOptions 
         ? Math.max(1, Math.floor(providerMax))
         : undefined)
     if (maxTokens !== undefined) extraFields.max_tokens = maxTokens
-    if (
-      provider.supportsThinking &&
-      provider.defaultThinkingLevel &&
-      provider.defaultThinkingLevel !== 'off'
-    ) {
-      extraFields.reasoning_effort = provider.defaultThinkingLevel
+    const effThinking: ThinkingLevel | undefined = options?.thinkingLevel ?? provider.defaultThinkingLevel
+    if (provider.supportsThinking && effThinking && effThinking !== 'off') {
+      extraFields.reasoning_effort = effThinking
     }
-    // vision 重试复用已序列化的 messages JSON，避免大图 base64 反复全量 stringify
-    const serializedBody = serializedMessagesJson
-      ? `${JSON.stringify(extraFields).slice(0, -1)},"messages":${serializedMessagesJson}}`
-      : JSON.stringify({ ...extraFields, messages })
-    const f = await v2Fetch(provider, url, undefined, kind, false, options?.signal, serializedBody)
+    const wantJsonObj = options?.responseFormat === 'json_object' && !stream
+    if (wantJsonObj) extraFields.response_format = { type: 'json_object' }
+    const callStarted = nowFn()
+    const buildBody = (withJsonFmt: boolean): string => {
+      const fields = withJsonFmt ? extraFields : (() => {
+        const clone = { ...extraFields }
+        delete clone.response_format
+        return clone
+      })()
+      return serializedMessagesJson
+        ? `${JSON.stringify(fields).slice(0, -1)},"messages":${serializedMessagesJson}}`
+        : JSON.stringify({ ...fields, messages })
+    }
+    let responseFormatFallback = false
+    let f = await v2Fetch(provider, url, undefined, kind, false, options?.signal, buildBody(wantJsonObj))
     if (!f.res) return v2NetworkFailure(f)
+    if (!f.ok && wantJsonObj && (f.status === 400 || f.status === 422)) {
+      const firstErr = await v2ReadBody(f.res)
+      if (/response_format|json_object|json schema|unsupported|unknown field|extra inputs/i.test(firstErr.text)) {
+        responseFormatFallback = true
+        f = await v2Fetch(provider, url, undefined, kind, false, options?.signal, buildBody(false))
+        if (!f.res) return v2NetworkFailure(f)
+      } else {
+        return v2HttpFailure(f, firstErr.text, provider)
+      }
+    }
     if (!f.ok) {
       const b = await v2ReadBody(f.res)
       return v2HttpFailure(f, b.text, provider)
@@ -1083,6 +1124,21 @@ export function createLlmClient(config: LlmConfig, opts: CreateLlmClientOptions 
         errorDetail: 'LLM 返回内容为空或格式异常',
         retryable: true,
       }
+    }
+    if (options?.onUsage) {
+      const u = parsed.payload?.usage
+      options.onUsage({
+        model,
+        providerId: provider.id,
+        providerName: provider.name || provider.id,
+        nodeKey: options.nodeKey,
+        thinkingLevel: effThinking,
+        promptTokens: Number.isFinite(Number(u?.prompt_tokens)) ? Number(u.prompt_tokens) : undefined,
+        completionTokens: Number.isFinite(Number(u?.completion_tokens)) ? Number(u.completion_tokens) : undefined,
+        totalTokens: Number.isFinite(Number(u?.total_tokens)) ? Number(u.total_tokens) : undefined,
+        latencyMs: Math.max(0, nowFn() - callStarted),
+        responseFormatFallback,
+      })
     }
     return { ok: true, value: text }
   }
@@ -1330,14 +1386,42 @@ export function createLlmClient(config: LlmConfig, opts: CreateLlmClientOptions 
     }
   }
 
+  function resolveChatProvidersAndOpts(options?: LlmChatOptions): {
+    providers: RuntimeProviderEntry[]
+    opts: LlmChatOptions | undefined
+    preferredModel?: string
+  } {
+    const enabled = v2EnabledProviders(v2Config?.chat)
+    if (!options?.nodeKey || !v2Config) return { providers: enabled, opts: options }
+    const { binding, provider } = resolveNodeBinding(v2Config, options.nodeKey)
+    const effectiveThinking = options.thinkingLevel ?? binding.thinkingLevel
+    const preferredModel = binding.modelId?.trim() || undefined
+    let ordered = enabled
+    if (provider) {
+      const match = enabled.find((p) => p.id === provider.id)
+      if (match) ordered = [match, ...enabled.filter((p) => p.id !== match.id)]
+    }
+    return {
+      providers: ordered,
+      preferredModel,
+      opts: { ...options, thinkingLevel: effectiveThinking },
+    }
+  }
+
   async function v2DoChat(
     messages: Array<{ role: string; content: string }>,
     options?: LlmChatOptions,
   ): Promise<string> {
-    const providers = v2EnabledProviders(v2Config?.chat)
-    return v2Run('LLM 对话', providers, (provider, model) =>
-      v2ChatOnce(provider, model, messages, options, false, 'chat'),
-    )
+    const resolved = resolveChatProvidersAndOpts(options)
+    return v2Run('LLM 对话', resolved.providers, (provider, model) => {
+      const useModel =
+        resolved.preferredModel &&
+        resolved.providers[0]?.id === provider.id &&
+        model === provider.model
+          ? resolved.preferredModel
+          : model
+      return v2ChatOnce(provider, useModel, messages, resolved.opts, false, 'chat')
+    })
   }
 
   async function v2DoChatStream(
@@ -1345,10 +1429,16 @@ export function createLlmClient(config: LlmConfig, opts: CreateLlmClientOptions 
     onDelta: (text: string) => void | Promise<void>,
     options?: LlmChatOptions,
   ): Promise<string> {
-    const providers = v2EnabledProviders(v2Config?.chat)
-    return v2Run('LLM 对话', providers, (provider, model) =>
-      v2ChatOnce(provider, model, messages, options, true, 'chat', onDelta),
-    )
+    const resolved = resolveChatProvidersAndOpts(options)
+    return v2Run('LLM 对话', resolved.providers, (provider, model) => {
+      const useModel =
+        resolved.preferredModel &&
+        resolved.providers[0]?.id === provider.id &&
+        model === provider.model
+          ? resolved.preferredModel
+          : model
+      return v2ChatOnce(provider, useModel, messages, resolved.opts, true, 'chat', onDelta)
+    })
   }
 
   async function v2DoVision(
@@ -1440,7 +1530,22 @@ export function createLlmClient(config: LlmConfig, opts: CreateLlmClientOptions 
     if (typeof options.maxTokens === 'number' && Number.isFinite(options.maxTokens)) {
       body.max_tokens = Math.max(1, Math.floor(options.maxTokens))
     }
-    const res = await doFetch(ep, body, undefined, options.signal)
+    if (options.responseFormat === 'json_object' && !stream) {
+      body.response_format = { type: 'json_object' }
+    }
+    let res = await doFetch(ep, body, undefined, options.signal)
+    if (options.responseFormat === 'json_object' && !stream && !isOkResponse(res)) {
+      const st = statusOf(res)
+      if (st === 400 || st === 422) {
+        const snippet = await readErrorSnippet(res)
+        if (/response_format|json_object|json schema|unsupported|unknown field|extra inputs/i.test(snippet)) {
+          delete body.response_format
+          res = await doFetch(ep, body, undefined, options.signal)
+        } else {
+          throw new Error(`LLM 对话失败（HTTP ${st}）${snippet ? `：${scrubKey(snippet, ep.apiKey)}` : ''}`)
+        }
+      }
+    }
     await assertOk(res, ep.label === '视觉模型' ? '视觉识别' : '对话', ep.apiKey)
     return res
   }
@@ -1452,6 +1557,7 @@ export function createLlmClient(config: LlmConfig, opts: CreateLlmClientOptions 
     if (v2Config && v2EnabledProviders(v2Config.chat).length > 0) {
       return v2DoChat(messages, options)
     }
+    const callStarted = nowFn()
     const res = await chatRequest(chatEndpoint, messages, options, false)
     let payload: any
     try {
@@ -1463,6 +1569,18 @@ export function createLlmClient(config: LlmConfig, opts: CreateLlmClientOptions 
     const text = contentFromMessagePayload(payload)
     if (typeof text !== 'string' || text.length === 0) {
       throw new Error('LLM 返回内容为空或格式异常')
+    }
+    if (options?.onUsage) {
+      const u = payload?.usage
+      options.onUsage({
+        model: options.model || chatEndpoint.model,
+        nodeKey: options.nodeKey,
+        thinkingLevel: options.thinkingLevel,
+        promptTokens: Number.isFinite(Number(u?.prompt_tokens)) ? Number(u.prompt_tokens) : undefined,
+        completionTokens: Number.isFinite(Number(u?.completion_tokens)) ? Number(u.completion_tokens) : undefined,
+        totalTokens: Number.isFinite(Number(u?.total_tokens)) ? Number(u.total_tokens) : undefined,
+        latencyMs: Math.max(0, nowFn() - callStarted),
+      })
     }
     return text
   }

@@ -15,6 +15,9 @@ export type NodeBindingKey =
   | 'vision_ocr'
   | 'batch_ingest'
   | 'memory_compile'
+  | 'report_planner'
+  | 'report_extract'
+  | 'report_summarize'
 
 export interface NodeBinding {
   nodeKey: NodeBindingKey
@@ -35,6 +38,9 @@ export const DEFAULT_NODE_THINKING_LEVELS: Record<NodeBindingKey, ThinkingLevel>
   vision_ocr: 'low',
   batch_ingest: 'minimal',
   memory_compile: 'high',
+  report_planner: 'high',
+  report_extract: 'low',
+  report_summarize: 'medium',
 }
 
 export const MAX_FALLBACK_MODELS = 8
@@ -48,6 +54,9 @@ const NODE_BINDING_KEYS: NodeBindingKey[] = [
   'vision_ocr',
   'batch_ingest',
   'memory_compile',
+  'report_planner',
+  'report_extract',
+  'report_summarize',
 ]
 
 export interface ProviderEntry {
@@ -1074,6 +1083,28 @@ export function resolveNodeBinding(
         .flat()
         .find((p) => p && p.enabled !== false && asText(p.endpointUrl))
     return { binding, provider }
+  }
+  const fallbackKeys: Partial<Record<NodeBindingKey, NodeBindingKey[]>> = {
+    report_planner: ['memory_compile'],
+    report_extract: ['batch_ingest', 'strict_qa'],
+    report_summarize: ['memory_compile'],
+  }
+  for (const fk of fallbackKeys[nodeKey] ?? []) {
+    const fb = cfg?.nodeBindings?.[fk]
+    if (!fb) continue
+    const fbProvider = all.find((p) => p && p.id === fb.providerId && p.enabled !== false && asText(p.endpointUrl))
+    if (fbProvider) {
+      return {
+        binding: {
+          nodeKey,
+          providerId: fbProvider.id,
+          ...(fb.modelId ? { modelId: fb.modelId } : {}),
+          thinkingLevel: DEFAULT_NODE_THINKING_LEVELS[nodeKey],
+          useVisionWhenImagesPresent: false,
+        },
+        provider: fbProvider,
+      }
+    }
   }
   const enabled = (list: Array<ProviderEntry | RuntimeProviderEntry>) =>
     list.find((p) => p && p.enabled !== false && asText(p.endpointUrl))

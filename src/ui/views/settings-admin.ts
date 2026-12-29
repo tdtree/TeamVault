@@ -120,7 +120,7 @@ function stRenderAiLedgerAcl(){
   box.innerHTML='<div style="background:var(--surface-2);border-radius:6px;padding:8px 10px">'
     +'<div class="tv-row" style="gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:6px">'
     +'<b style="font-size:12.5px">分表部门查看与下载权限</b>'
-    +'<span class="tv-muted" style="font-size:12px">勾选后，对应部门成员可在该部门「资料看板」顶部下载该表 Excel；总表（AI自动入账总表.xlsx）始终仅管理员可见。</span>'
+    +'<span class="tv-muted" style="font-size:12px">勾选后，授权对应部门在线查阅相关台账数据；总表始终仅管理员可管。</span>'
     +'<span style="flex:1"></span>'
     +'<button type="button" class="tv-btn tv-btn-primary tv-btn-sm" id="stSaveAiLedgerAcl">保存部门权限</button></div>'
     +'<div style="overflow-x:auto"><table class="tv-table tv-table-dense"><thead><tr><th style="width:180px">台账工作簿</th><th>允许查看与下载的部门</th></tr></thead><tbody>'+rows+'</tbody></table></div></div>';

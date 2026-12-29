@@ -18,6 +18,19 @@ TV.esc = function(value){
     .replace(/"/g,'&quot;').replace(/'/g,'&#39;');
 };
 
+TV.fitTextHtml = function(text, opts){
+  opts = opts || {};
+  var raw = String(text === undefined || text === null ? '' : text).trim();
+  if(!raw) return '<span class="tv-muted">' + TV.esc(opts.fallback || '-') + '</span>';
+  var len = raw.length;
+  var cls = 'tv-fit-cell' + (len >= 31 ? ' tv-fit-xs' : (len >= 17 ? ' tv-fit-sm' : ''));
+  var st = '';
+  if(opts.maxW) st += 'max-width:' + Number(opts.maxW) + 'px;';
+  if(opts.muted) st += 'color:var(--muted);';
+  if(opts.bold) st += 'font-weight:600;';
+  return '<div class="' + cls + '"' + (st ? (' style="' + st + '"') : '') + ' title="' + TV.esc(raw) + '">' + TV.esc(raw) + '</div>';
+};
+
 TV.can = function(key){
   var m = TV.state && TV.state.me;
   if(!m) return false;

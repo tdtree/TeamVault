@@ -5,10 +5,11 @@ export const ledgerAliasesJs = String.raw`
 function lgAliasRowHtml(a){
   if(Number(lgState.aliasEditId)===Number(a.id))return lgAliasEditRowHtml(a);
   var typeLabel=a.entity_type==='internal_entity'?'内部主体':'客户';
-  return '<tr><td>'+esc(a.alias_name||'')+'</td><td>'+esc(a.canonical_name||'')+'</td>'
+  return '<tr><td class="tv-sticky-col">'+(TV.fitTextHtml?TV.fitTextHtml(a.alias_name,{bold:true,maxW:190}):esc(a.alias_name||''))+'</td>'
+    +'<td>'+(TV.fitTextHtml?TV.fitTextHtml(a.canonical_name,{maxW:250}):esc(a.canonical_name||''))+'</td>'
     +'<td>'+esc(typeLabel)+'</td><td>'+esc(a.created_by||'-')+'</td>'
-    +'<td style="white-space:nowrap"><button type="button" class="tv-btn tv-btn-ghost" data-alias-edit="'+esc(a.id)+'">编辑</button> '
-    +'<button type="button" class="tv-btn tv-btn-ghost" data-alias-del="'+esc(a.id)+'">删除</button></td></tr>';
+    +'<td style="white-space:nowrap"><button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-alias-edit="'+esc(a.id)+'">编辑</button> '
+    +'<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-alias-del="'+esc(a.id)+'">删除</button></td></tr>';
 }
 function lgAliasEditRowHtml(a){
   var id=esc(a.id);

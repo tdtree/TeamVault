@@ -264,13 +264,15 @@ export function registerFinanceExtRoutes(router: Router, _ctx: AppContext): void
     if (!hasFeature(user, 'can_view_finance')) {
       cats.overdueMilestones = []
       cats.overdueInvoices = []
+      cats.overdueDeposits = []
     }
     data.totalAlerts =
       cats.registeredStaff.length +
       cats.companyCerts.length +
       cats.employees.length +
       cats.overdueMilestones.length +
-      cats.overdueInvoices.length
+      cats.overdueInvoices.length +
+      (cats.overdueDeposits ?? []).length
     ctx.ok(data)
   })
 }

@@ -28,7 +28,7 @@ function resolveToday(today?: string): string {
 export const EXTRACTION_SYSTEM = `你是企业台账信息抽取助手。严格按以下规则执行：
 1. 只输出一个 JSON 对象，禁止输出 Markdown 代码块、解释或任何其他文字。
 2. JSON 结构固定为：
-{"record_type":"contract|invoice|payment|quote|expiration|custom|none","custom_category_name":"仅custom时填短中文分类名","category":"业务子分类(可选)","confidence":0到1之间的小数,"summary":"一句话中文摘要","fields":{...},"line_items":[{"name":"项次名称","qty":null,"unit":"","unit_price":null,"amount":null,"spec":"说明"}],"extra_fields":{"任意项次名":"对应内容"},"note":"重要补充与无法归类的原文信息"}
+{"record_type":"contract|invoice|payment|quote|expiration|deposit|subcontract|project_track|project_change|custom|none","custom_category_name":"仅custom时填短中文分类名","category":"业务子分类(可选)","confidence":0到1之间的小数,"summary":"一句话中文摘要","fields":{...},"line_items":[{"name":"项次名称","qty":null,"unit":"","unit_price":null,"amount":null,"spec":"说明"}],"extra_fields":{"任意项次名":"对应内容"},"note":"重要补充与无法归类的原文信息"}
 3. 金额、日期、编号、公司/人名必须逐字来自原文，禁止编造；原文未出现的必填字段设为 null，不要因为个别字段缺失就丢弃整条记录或改写为 "none"。
 4. 金额规则：
    - 出现总金额（如 "18300"、"1.83万"、"18,300元"、"一万八千三"）时，换算为纯数字填入 amount / total_amount。
@@ -55,6 +55,10 @@ export const EXTRACTION_SYSTEM = `你是企业台账信息抽取助手。严格�
    - payment（收款/付款）: payer_name / amount / pay_date / receiver_entity? / contract_no? / category? / note?
    - quote（报价）: customer_name / project_or_product / amount / quoted_date（未写填 null，系统默认今日） / tax_note? / owner_name? / category? / note?
    - expiration（到期）: target_name / category? / expire_date / remind_days? / owner_name? / note?
+   - deposit（保证金/押金收退）: deposit_type?(投标保证金|履约保证金|质量保证金|农民工工资保证金|押金|其他保证金) / project_name / payee_name / payer_entity? / paid_amount / paid_date? / expected_return_date? / return_condition? / returned_amount? / returned_date? / note?
+   - subcontract（委外分包）: contract_id? / project_name? / vendor_name / specialty? / subcontract_amount / paid_amount? / invoiced_amount? / note?
+   - project_track（项目概况与跟进）: project_name / client_name? / lead_owner? / stage? / progress_pct? / overview? / client_requirements? / staffing_plan? / next_milestone? / note?
+   - project_change（项目设计/甲方变更）: project_name / change_no? / change_date? / initiator? / change_summary / requirement_diff? / impact_schedule? / impact_amount? / note?
    - custom（动态分类记录）: title / counterparty? / amount? / record_date? / category? / note?`
 
 export interface ExtractionPromptInput {
@@ -169,6 +173,8 @@ JSON 结构固定为：{"intent":"query|ingest|draft_update|agent_task|smalltalk
 14. list_custom_categories：查询全部自定义业务分类（含 AI 自动创建的新分类）。args: {}
 15. search_custom_records：查询任意自定义业务分类下的记录（含明细项次、扩展字段与备注）。args: {"category"?:分类名或代码,"search"?:关键词,"limit"?:数字}
 16. search_files：极速检索全局文件索引（找文件名/图纸/路径/最新版/扩展名清单，0 向量调用）。args: {"query":关键词,"ext"?:后缀如"dwg"或"pdf","dept"?:部门名,"spaceId"?:空间ID,"sortBy"?:"mtime"|"relevance","limit"?:数字}
+17. search_deposits：查询保证金/押金收退与超期未退台账（仅限财务权限）。args: {"search"?:关键词,"onlyUnreturned"?:true,"onlyOverdue"?:true,"depositType"?:保证金类型,"limit"?:数字}
+18. search_project_tracks：查询项目持续跟进进度、概况、甲方要求、变更次数与分包人员安排。args: {"search"?:项目或客户关键词,"status"?:状态,"limit"?:数字}
 
 分工规则：找文件/图纸/路径/最新版/按后缀列文件一律优先用 search_files；问条款/内容/规则细节用 search_kb；精确财务汇总与统计用台账工具。
 

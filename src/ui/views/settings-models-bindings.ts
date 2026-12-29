@@ -7,10 +7,13 @@ var ST_BIND_NODES=[
   {key:'strict_qa',label:'严审查库查账'},
   {key:'general_office',label:'常规办公助手'},
   {key:'vision_ocr',label:'扫描件与图片识字'},
-  {key:'batch_ingest',label:'批量导入解析'},
-  {key:'memory_compile',label:'部门记忆提炼'}
+  {key:'batch_ingest',label:'批量分类与导入路由'},
+  {key:'memory_compile',label:'记忆与技能纠偏迭代'},
+  {key:'report_planner',label:'智能报表自动规划'},
+  {key:'report_extract',label:'报表结构化精准抽取'},
+  {key:'report_summarize',label:'决策摘要与跨板块简报'}
 ];
-var ST_BIND_DEFAULT={strict_qa:'low',general_office:'low',vision_ocr:'low',batch_ingest:'minimal',memory_compile:'high'};
+var ST_BIND_DEFAULT={strict_qa:'low',general_office:'low',vision_ocr:'low',batch_ingest:'minimal',memory_compile:'high',report_planner:'high',report_extract:'low',report_summarize:'medium'};
 var stBindDraft=null;
 function stBindReset(){stBindDraft=null}
 function stBindEnsure(){

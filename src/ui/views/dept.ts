@@ -13,7 +13,6 @@ import { deptDesignNasJs } from './dept-design-nas.js'
 import { deptDesignKbJs } from './dept-design-kb.js'
 import { deptDesignGanttJs } from './dept-design-gantt.js'
 import { deptBoardTagsJs } from './dept-board-tags.js'
-import { deptBoardJs } from './dept-board.js'
 
 const deptCoreJs = String.raw`
 (function(){
@@ -24,13 +23,14 @@ function $$(s,r){return Array.prototype.slice.call((r||document).querySelectorAl
 function ic(name,fb){try{return (typeof TV.icon==='function'&&TV.icon(name))||fb||''}catch(e){return fb||''}}
 function fmtMoney(v){var n=Number(v||0);if(!isFinite(n))n=0;return n.toLocaleString('zh-CN',{minimumFractionDigits:2,maximumFractionDigits:2})}
 var PLUGIN_LABEL={
-  _board:'资料看板',
+  _report:'部门实时报表',
+  deposits:'保证金追踪',project_tracking:'项目持续跟进',
   contracts:'合同与收款',invoices:'发票与账龄',bank_flows:'银行流水',branch_fees:'分公司管理费',
   quotes:'历史报价',aliases:'客户主体别名',contract_drafter:'合同起草',kb_docs:'知识库文档',nas_spaces:'NAS 空间',
   doc_templates:'Word 模板库',company_certs:'企业证照',registered_staff:'注册人员',employees:'员工档案',cert_packager:'证照打包',outputs:'部门成果库',private_ledger:'私账记账',
   design_standards:'规范查询',design_deliverables:'项目成果查询',design_vendors:'委外名录',design_issues:'技术问题库',design_schedule:'人员排期'
 };
-var PLUGIN_ICON={contracts:'file',invoices:'receipt',bank_flows:'bank',branch_fees:'briefcase',doc_templates:'file',contract_drafter:'edit',company_certs:'award',registered_staff:'users',employees:'id',cert_packager:'package',kb_docs:'book',nas_spaces:'folder',outputs:'layers',private_ledger:'lock',
+var PLUGIN_ICON={deposits:'shield',project_tracking:'layers',contracts:'file',invoices:'receipt',bank_flows:'bank',branch_fees:'briefcase',doc_templates:'file',contract_drafter:'edit',company_certs:'award',registered_staff:'users',employees:'id',cert_packager:'package',kb_docs:'book',nas_spaces:'folder',outputs:'layers',private_ledger:'lock',
   design_standards:'book',design_deliverables:'folder',design_vendors:'users',design_issues:'alert',design_schedule:'calendar'};
 var dp={depts:[],dept:null,tab:'',loading:false};
 
@@ -93,7 +93,12 @@ function renderPanel(container){
   panel.onclick=null;
   var plugin=dp.tab;
   if(!plugin){panel.innerHTML='<div class="tv-card tv-muted">该部门尚未启用任何业务插件，请联系管理员在设置页勾选。</div>';return}
-  if(plugin==='_board'&&TV.deptBoard&&TV.deptBoard.panel){TV.deptBoard.panel(panel,dp.dept);return}
+  if(plugin==='_report'&&TV.sectorReports&&TV.sectorReports.renderDeptPanel){TV.sectorReports.renderDeptPanel(panel,dp.dept);return}
+  if(plugin==='contracts'&&TV.sectorReports&&TV.sectorReports.renderDeptPanel){TV.sectorReports.renderDeptPanel(panel,dp.dept,'fin_contracts');return}
+  if(plugin==='invoices'&&TV.sectorReports&&TV.sectorReports.renderDeptPanel){TV.sectorReports.renderDeptPanel(panel,dp.dept,'fin_details');return}
+  if(plugin==='quotes'&&TV.sectorReports&&TV.sectorReports.renderDeptPanel){TV.sectorReports.renderDeptPanel(panel,dp.dept,'biz_ops');return}
+  if(plugin==='deposits'&&TV.sectorReports&&TV.sectorReports.renderDeptPanel){TV.sectorReports.renderDeptPanel(panel,dp.dept,'fin_deposits');return}
+  if(plugin==='project_tracking'&&TV.sectorReports&&TV.sectorReports.renderDeptPanel){TV.sectorReports.renderDeptPanel(panel,dp.dept,'proj_tracks');return}
   if(plugin==='bank_flows'&&TV.deptFinance&&TV.deptFinance.bankPanel){TV.deptFinance.bankPanel(panel,dp.dept);return}
   if(plugin==='branch_fees'&&TV.deptFinance&&TV.deptFinance.branchPanel){TV.deptFinance.branchPanel(panel,dp.dept);return}
   if((plugin==='company_certs'||plugin==='registered_staff'||plugin==='employees'||plugin==='cert_packager')&&TV.deptCerts&&TV.deptCerts.panel){TV.deptCerts.panel(plugin,panel,dp.dept);return}
@@ -110,7 +115,7 @@ function renderPanel(container){
 }
 function deptTabList(dept){
   var plugins=(dept&&Array.isArray(dept.enabledPlugins))?dept.enabledPlugins.slice():[];
-  return ['_board'].concat(plugins);
+  return ['_report'].concat(plugins);
 }
 function renderTabs(container){
   var tabs=$('#dpTabs',container);if(!tabs)return;
@@ -123,22 +128,26 @@ function renderTabs(container){
 function renderHeader(root){
   var dept=dp.dept;
   var options=dp.depts.map(function(d){return '<option value="'+esc(d.id)+'"'+(dept&&Number(d.id)===Number(dept.id)?' selected':'')+'>'+esc(d.name||d.code)+'</option>'}).join('');
-  root.innerHTML='<div class="tv-card" style="margin-bottom:10px;background:var(--card)">'
-    +'<div class="tv-row" style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">'
-    +'<span style="display:inline-flex;align-items:center;justify-content:center;width:38px;height:38px;border-radius:10px;background:var(--surface-2);color:var(--primary)">'+ic((dept&&dept.icon)||'building','部')+'</span>'
-    +'<div style="min-width:180px"><div class="tv-row" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">'
-    +'<b style="font-size:17px">'+esc(dept.name||'部门板块')+'</b>'
-    +'<span class="tv-badge">'+esc(dept.code||'')+'</span></div>'
-    +'<div class="tv-muted">'+esc(dept.description||'按部门启用业务插件与部门记忆')+'</div></div>'
-    +'<span style="flex:1"></span>'
-    +'<label class="tv-row" style="display:flex;gap:6px;align-items:center"><span class="tv-muted">切换部门</span>'
-    +'<select class="tv-select" id="dpSwitch">'+options+'</select></label>'
-    +'<button type="button" class="tv-btn tv-btn-primary" id="dpMemoryBtn">'+ic('memory','记')+' 部门记忆</button>'
-    +'</div></div>'
-    +'<div class="tv-card" style="background:var(--card)">'
-    +'<div class="tv-tabs" id="dpTabs"></div>'
-    +'<div id="dpPanel" style="margin-top:10px"></div></div>';
+  root.innerHTML='<div class="tv-dept-topbar">'
+    +'<div class="tv-dept-brand" title="'+esc(dept.description||dept.code||'')+'">'
+    +'<span class="tv-dept-brand-ico">'+ic((dept&&dept.icon)||'building','部')+'</span>'
+    +'<b>'+esc(dept.name||'部门板块')+'</b></div>'
+    +'<div class="tv-dept-tabs-inline" id="dpTabs"></div>'
+    +'<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" id="dpSyncBtn" title="从知识库同步提取最新台账">同步提取</button>'
+    +'<select class="tv-select" id="dpSwitch" title="切换部门" style="height:26px;padding:1px 6px;max-width:130px">'+options+'</select>'
+    +'<button type="button" class="tv-btn tv-btn-primary tv-btn-sm" id="dpMemoryBtn">'+ic('memory','记')+' 记忆</button>'
+    +'</div>'
+    +'<div id="dpPanel"></div>';
   renderTabs(root);
+  var syncBtn=$('#dpSyncBtn',root);
+  if(syncBtn)syncBtn.onclick=function(){
+    if(TV.sectorReports&&TV.sectorReports.syncKb){
+      syncBtn.disabled=true;
+      TV.sectorReports.syncKb(dp.dept&&dp.dept.id).then(function(){
+        syncBtn.disabled=false;renderPanel(root);
+      }).catch(function(){syncBtn.disabled=false});
+    }else TV.toast('同步组件暂不可用','warn');
+  };
   var memBtn=$('#dpMemoryBtn',root);
   if(memBtn)memBtn.onclick=function(){
     if(TV.deptMemory&&typeof TV.deptMemory.open==='function')TV.deptMemory.open(dp.dept);
@@ -178,7 +187,7 @@ async function loadDept(root){
     var switched=!prev||Number(prev.id)!==Number(hit.id)||String(prev.code||'')!==String(hit.code||'');
     dp.dept=hit;
     var plugins=deptTabList(hit);
-    if(switched||plugins.indexOf(dp.tab)<0)dp.tab=plugins[0]||'_board';
+    if(switched||plugins.indexOf(dp.tab)<0)dp.tab=plugins[0]||'_report';
     dp.loading=false;
     renderHeader(root);
   }catch(e){
@@ -189,4 +198,4 @@ async function loadDept(root){
 TV.registerView('dept',{render:function(root){return loadDept(root)}});
 })();
 `
-export const deptViewJs = [deptMemoryJs, deptFinanceJs, deptCertsGuideJs, deptCertsJs, deptDrafterJs, deptOutputsJs, deptPrivateLedgerJs, deptDesignNasJs, deptDesignKbJs, deptDesignGanttJs, deptBoardTagsJs, deptBoardJs, deptCoreJs].join('\n')
+export const deptViewJs = [deptMemoryJs, deptFinanceJs, deptCertsGuideJs, deptCertsJs, deptDrafterJs, deptOutputsJs, deptPrivateLedgerJs, deptDesignNasJs, deptDesignKbJs, deptDesignGanttJs, deptBoardTagsJs, deptCoreJs].join('\n')

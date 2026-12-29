@@ -18,7 +18,7 @@ function me(){return (TV.state&&TV.state.me)||{}}
 function can(k){var m=me();var p=m.permissions||m;if(p&&p[k]!==undefined)return Boolean(p[k]);if(m[k]!==undefined)return Boolean(m[k]);if(m.user&&m.user[k]!==undefined)return Boolean(m.user[k]);return false}
 
 var KEY_INV_UNPAID='invoiced'+'_unpaid';
-var ctState={sheet:'summary',wb:{summary:[],milestones:[],invoices:[],payments:[],subcontracts:[],kpis:{}},details:{},expanded:{},overdue:{},msEdit:0,activeCid:0};
+var ctState={sheet:'summary',wb:{summary:[],milestones:[],invoices:[],payments:[],subcontracts:[],deposits:[],kpis:{}},details:{},expanded:{},overdue:{},msEdit:0,activeCid:0};
 
 var CT_HTML='<div class="tv-workbook" id="ctWb">'
  +'<div class="tv-wb-bar">'
@@ -30,8 +30,10 @@ var CT_HTML='<div class="tv-workbook" id="ctWb">'
  +'<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" id="ctPickBtn">导入发票</button>'
  +'<input type="file" id="ctFile" multiple hidden accept="image/*,.pdf,.txt,.csv,.xlsx,.xls">'
  +'<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" id="ctNewSubBtn">+ 新增分包</button>'
+ +'<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" id="ctNewDepBtn">+ 登记保证金</button>'
  +'<button type="button" class="tv-btn tv-btn-primary tv-btn-sm" id="ctNewBtn">+ 新增合同</button>'
- +'<a class="tv-btn tv-btn-ghost tv-btn-sm" href="/api/contracts/export.csv" download>导出 CSV</a>'
+ +'<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" id="ctRefreshBtn">刷新</button>'
+ +'<span class="tv-live-pill" id="ctLivePill"><span class="tv-live-dot"></span><span>实时</span></span>'
  +'</div>'
  +'<div class="tv-wb-kpis">'
  +'<span class="tv-wb-kpi"><span class="tv-muted">合同总额</span><b id="ctMTotal">¥0.00</b></span>'
@@ -47,6 +49,7 @@ var CT_HTML='<div class="tv-workbook" id="ctWb">'
  +'<button type="button" class="tv-wb-tab" data-ct-sheet="milestones">收款与付款节点</button>'
  +'<button type="button" class="tv-wb-tab" data-ct-sheet="invoices">销项发票台账</button>'
  +'<button type="button" class="tv-wb-tab" data-ct-sheet="subcontracts">委外分包与成本</button>'
+ +'<button type="button" class="tv-wb-tab" data-ct-sheet="deposits">保证金收退</button>'
  +'</div></div>';
 
 function ctCollect(box){
@@ -73,6 +76,7 @@ function ctRenderSheet(){
   else if(ctState.sheet==='milestones')grid.innerHTML=ctSheet2Html();
   else if(ctState.sheet==='invoices')grid.innerHTML=ctSheet3Html();
   else if(ctState.sheet==='subcontracts')grid.innerHTML=ctSheet4Html();
+  else if(ctState.sheet==='deposits')grid.innerHTML=ctSheetDepositsHtml();
   else grid.innerHTML=ctSheet1Html();
 }
 function ctRenderRows(){ctRenderSheet()}
@@ -87,7 +91,8 @@ async function ctLoadAll(){
   qs.push('limit=300');
   try{
     var wb=await TV.api('GET','/api/contracts/workbook?'+qs.join('&'));
-    ctState.wb=wb||{summary:[],milestones:[],invoices:[],payments:[],subcontracts:[],kpis:{}};
+    ctState.wb=wb||{summary:[],milestones:[],invoices:[],payments:[],subcontracts:[],deposits:[],kpis:{}};
+    var lv=$('#ctLivePill');if(lv){var nd=new Date();lv.innerHTML='<span class="tv-live-dot"></span><span>实时 · '+pad2(nd.getHours())+':'+pad2(nd.getMinutes())+':'+pad2(nd.getSeconds())+'</span>'}
   }catch(e){
     TV.toast((e&&e.message)||'加载合同工作簿失败','err');
   }
@@ -212,11 +217,25 @@ async function ctRenderView(root){
         TV.api('DELETE','/api/subcontracts/'+did).then(function(){TV.toast('已删除','ok');ctLoadAll()}).catch(function(e){TV.toast(e.message||'删除失败','err')});
       });return;
     }
+    var drb=t.closest('[data-wb-depret]');
+    if(drb){
+      var drid=Number(drb.getAttribute('data-wb-depret'));
+      var drow=(ctState.wb.deposits||[]).filter(function(x){return Number(x.id)===drid})[0];
+      if(drow&&TV.sectorReports&&TV.sectorReports.openDepositReturnModal)TV.sectorReports.openDepositReturnModal(drow,ctLoadAll);return;
+    }
+    var deb=t.closest('[data-wb-depedit]');
+    if(deb){
+      var deid=Number(deb.getAttribute('data-wb-depedit'));
+      var erow=(ctState.wb.deposits||[]).filter(function(x){return Number(x.id)===deid})[0];
+      if(erow&&TV.sectorReports&&TV.sectorReports.openDepositModal)TV.sectorReports.openDepositModal(erow,ctLoadAll);return;
+    }
     var rowEl=t.closest('[data-wb-cid]');
     if(rowEl)ctOpenDrawer(Number(rowEl.getAttribute('data-wb-cid')));
   };
   var newBtn=$('#ctNewBtn');if(newBtn)newBtn.onclick=ctOpenNew;
   var newSubBtn=$('#ctNewSubBtn');if(newSubBtn)newSubBtn.onclick=function(){ctSubModal(null)};
+  var newDepBtn=$('#ctNewDepBtn');if(newDepBtn)newDepBtn.onclick=function(){if(TV.sectorReports&&TV.sectorReports.openDepositModal)TV.sectorReports.openDepositModal(null,ctLoadAll);else TV.toast('请前往业务板块报表登记保证金','warn')};
+  var rfBtn=$('#ctRefreshBtn');if(rfBtn)rfBtn.onclick=ctLoadAll;
   var pickBtn=$('#ctPickBtn');if(pickBtn)pickBtn.onclick=function(){var inp=$('#ctFile');if(inp)inp.click()};
   var fileInp=$('#ctFile');if(fileInp)fileInp.onchange=function(){ctUploadFiles(fileInp.files);fileInp.value=''};
   var wb=$('#ctWb');

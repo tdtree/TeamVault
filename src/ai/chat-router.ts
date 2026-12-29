@@ -63,6 +63,8 @@ import {
   type PendingDraftState,
 } from './pending-draft-state.js'
 import { listCustomCategories, listCustomRecords } from '../ledger/custom-records.js'
+import { listDeposits } from '../ledger/deposits.js'
+import { listProjectTracksEnriched } from '../ledger/project-tracks.js'
 import { confirmDraft, discardDraft } from '../ledger/drafts.js'
 
 // ==================== 对外类型（跨 agent 契约） ====================
@@ -178,6 +180,8 @@ const TOOL_WHITELIST = new Set<string>([
   'list_custom_categories',
   'search_custom_records',
   'search_files',
+  'search_deposits',
+  'search_project_tracks',
 ])
 
 const FINANCE_TOOLS = new Set<string>([
@@ -187,6 +191,7 @@ const FINANCE_TOOLS = new Set<string>([
   'list_overdue_receivables',
   'search_bank_flows',
   'search_branch_fees',
+  'search_deposits',
 ])
 
 // 仅返回脱敏身份证号，永不查询或输出末四位以外的信息
@@ -1369,6 +1374,77 @@ export async function executeTool(
         }
       }
 
+      case 'search_deposits': {
+        const res = listDeposits(db, {
+          search: argString(safeArgs, ['search', 'keyword', 'query']),
+          onlyUnreturned: argBool(safeArgs, ['onlyUnreturned', 'only_unreturned']),
+          onlyOverdue: argBool(safeArgs, ['onlyOverdue', 'only_overdue']),
+          depositType: argString(safeArgs, ['depositType', 'deposit_type']),
+          limit: argInt(safeArgs, ['limit'], 1, 100) ?? 30,
+        })
+        const citations: Citation[] = res.items.map((d, i) => ({
+          index: i + 1,
+          type: 'deposit',
+          title: `${d.deposit_type}：${d.project_name}`,
+          content: `${d.deposit_type} #${d.id}｜项目：${d.project_name}｜收款方：${d.payee_name}｜缴纳：${fmtAmount(d.paid_amount)} 元｜已退：${fmtAmount(d.returned_amount)} 元｜未退：${fmtAmount(d.unreturned_amount)} 元｜应退日期：${d.expected_return_date || '未约定'}｜状态：${d.status}${d.is_overdue ? `（已逾期 ${d.overdue_days} 天）` : ''}`,
+          ref_id: d.id,
+          source_path: d.paid_source_ref || undefined,
+        }))
+        return {
+          ok: true,
+          data: { items: res.items, kpis: res.kpis, count: res.items.length },
+          citations,
+          cards: res.items.length > 0 ? [{
+            type: 'deposit_list',
+            title: '保证金与押金台账',
+            columns: [
+              { key: 'deposit_type', label: '类型' },
+              { key: 'project_name', label: '项目' },
+              { key: 'payee_name', label: '收款方' },
+              { key: 'paid_amount', label: '缴纳金额' },
+              { key: 'unreturned_amount', label: '未退金额' },
+              { key: 'expected_return_date', label: '应退日期' },
+              { key: 'status', label: '状态' },
+            ],
+            rows: res.items,
+          }] : [],
+        }
+      }
+
+      case 'search_project_tracks': {
+        const items = listProjectTracksEnriched(db, user, {
+          search: argString(safeArgs, ['search', 'keyword', 'query']),
+          status: argString(safeArgs, ['status']),
+          limit: argInt(safeArgs, ['limit'], 1, 100) ?? 30,
+        })
+        const citations: Citation[] = items.map((p, i) => ({
+          index: i + 1,
+          type: 'project_track',
+          title: `项目跟进：${p.project_name}`,
+          content: `项目：${p.project_name}｜阶段：${p.stage}｜进度：${p.progress_pct}%｜状态：${p.status}${p.client_name ? `｜甲方：${p.client_name}` : ''}${p.lead_owner ? `｜负责人：${p.lead_owner}` : ''}｜变更次数：${p.change_count}${p.latest_change_summary ? `｜最新变更：${p.latest_change_summary}` : ''}${p.staffing_summary ? `｜人员：${p.staffing_summary}` : ''}${p.contract_amount !== undefined ? `｜合同额：${fmtAmount(p.contract_amount)} 元` : ''}`,
+          ref_id: p.id || undefined,
+          source_path: p.source_ref || undefined,
+        }))
+        return {
+          ok: true,
+          data: { items, count: items.length },
+          citations,
+          cards: items.length > 0 ? [{
+            type: 'project_track_list',
+            title: '项目持续跟进',
+            columns: [
+              { key: 'project_name', label: '项目名称' },
+              { key: 'stage', label: '阶段' },
+              { key: 'progress_pct', label: '进度%' },
+              { key: 'change_count', label: '变更次数' },
+              { key: 'latest_change_summary', label: '最新变更' },
+              { key: 'staffing_summary', label: '人员/分包' },
+            ],
+            rows: items,
+          }] : [],
+        }
+      }
+
       default:
         return { ok: false, error: '不支持的查询工具；仅支持台账与知识库查询' }
     }
@@ -1459,6 +1535,10 @@ const RECORD_LABEL: Record<string, string> = {
   expiration: '到期',
   kb_doc: '知识库文档',
   custom: '自定义业务记录',
+  deposit: '保证金',
+  subcontract: '委外分包',
+  project_track: '项目跟进',
+  project_change: '项目变更',
 }
 
 // ==================== 离线启发式：录入意图识别与工具路由 ====================
@@ -1565,6 +1645,21 @@ function heuristicRoute(question: string): HeuristicRoute {
   }
   // 4) 报价
   if (/报价/.test(q)) return { tool: 'search_quotes', args: {} }
+  // 4.1) 保证金 / 押金
+  if (/(保证金|履约保函|质保金|押金|退保)/.test(q)) {
+    const args: Record<string, any> = {}
+    if (/(未退|没退|未收回|未返还)/.test(q)) args.onlyUnreturned = true
+    if (/(逾期|超期)/.test(q)) args.onlyOverdue = true
+    return { tool: 'search_deposits', args }
+  }
+  // 4.2) 项目跟进 / 项目变更 / 项目进度
+  if (/(项目变更|变更了几次|变更次数|项目跟进|项目进度|甲方要求|项目概况)/.test(q)) {
+    const cleaned = q
+      .replace(/(帮我|请|查一下|查询|看一下|有哪些|变更了几次|变更次数|项目变更|项目跟进|项目进度|进度如何|怎么样|情况)/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+    return { tool: 'search_project_tracks', args: cleaned ? { search: cleaned } : {} }
+  }
   // 5) 合同明细 / 合同台账
   const detailMatch = /(?:合同|#)\s*#?(\d+)/.exec(q)
   if (detailMatch && /(明细|详情|情况|节点|发票|回款)/.test(q)) {
@@ -1626,6 +1721,8 @@ const TOOL_INTRO: Record<string, string> = {
   search_employees: '已查询员工花名册，结果如下：',
   list_all_expirations: '已汇总全部到期与逾期事项，结果如下：',
   search_files: '已检索全局文件索引，匹配文件如下：',
+  search_deposits: '已查询保证金与押金台账，结果如下：',
+  search_project_tracks: '已查询项目持续跟进台账，结果如下：',
   search_kb: '已检索企业知识库，相关片段如下：',
 }
 

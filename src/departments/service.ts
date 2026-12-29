@@ -37,6 +37,8 @@ export const PLUGIN_CATALOG: PluginCatalogItem[] = [
   { code: 'design_vendors', name: '委外名录', description: '设计委外团队专业、报价参考、评分及作品集' },
   { code: 'design_issues', name: '技术问题库', description: '审图意见、技术问题现象与节点详图对比' },
   { code: 'design_schedule', name: '人员排期', description: '人员 × 时间轴轻量排期甘特表与负荷预警' },
+  { code: 'deposits', name: '保证金追踪', description: '投标/履约/质保金支付、应退日期与未退回跟踪' },
+  { code: 'project_tracking', name: '项目持续跟进', description: '项目概况、甲方要求、中间多次变更、分包人员安排与进度' },
 ]
 
 const PLUGIN_CODES = new Set(PLUGIN_CATALOG.map((p) => p.code))

@@ -291,7 +291,7 @@ CREATE TABLE IF NOT EXISTS pending_drafts (
   file_hash TEXT NOT NULL DEFAULT '',
   business_fp TEXT NOT NULL DEFAULT '',
   duplicate_warning TEXT NOT NULL DEFAULT '',
-  record_type TEXT NOT NULL CHECK(record_type IN ('contract','invoice','payment','quote','expiration','kb_doc','custom')),
+  record_type TEXT NOT NULL CHECK(record_type IN ('contract','invoice','payment','quote','expiration','kb_doc','custom','deposit','subcontract','project_track','project_change')),
   summary TEXT NOT NULL,
   fields_json TEXT NOT NULL,
   candidates_json TEXT NOT NULL DEFAULT '[]',
@@ -811,6 +811,266 @@ CREATE TABLE IF NOT EXISTS file_tags (
 CREATE INDEX IF NOT EXISTS idx_file_tags_ref ON file_tags(source_ref);
 CREATE INDEX IF NOT EXISTS idx_file_tags_tag ON file_tags(tag_code, needs_review);
 CREATE INDEX IF NOT EXISTS idx_file_tags_dept ON file_tags(department_id, tag_code);
+
+-- ==================== 12. 保证金收退追踪与项目持续跟进/变更 ====================
+CREATE TABLE IF NOT EXISTS contract_deposits (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  contract_id INTEGER REFERENCES contracts(id) ON DELETE SET NULL,
+  department_id INTEGER REFERENCES departments(id) ON DELETE SET NULL,
+  deposit_type TEXT NOT NULL DEFAULT '投标保证金'
+    CHECK(deposit_type IN ('投标保证金','履约保证金','质量保证金','农民工工资保证金','押金','其他保证金')),
+  project_name TEXT NOT NULL,
+  payee_name TEXT NOT NULL,
+  payer_entity TEXT NOT NULL DEFAULT '',
+  paid_amount REAL NOT NULL DEFAULT 0,
+  paid_date TEXT NOT NULL DEFAULT '',
+  expected_return_date TEXT NOT NULL DEFAULT '',
+  return_condition TEXT NOT NULL DEFAULT '',
+  returned_amount REAL NOT NULL DEFAULT 0,
+  returned_date TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'unreturned'
+    CHECK(status IN ('unreturned','partial','returned','forfeited')),
+  paid_source_ref TEXT NOT NULL DEFAULT '',
+  return_source_ref TEXT NOT NULL DEFAULT '',
+  file_hash TEXT NOT NULL DEFAULT '',
+  note TEXT NOT NULL DEFAULT '',
+  created_by TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_deposits_status_due ON contract_deposits(status, expected_return_date);
+CREATE INDEX IF NOT EXISTS idx_deposits_contract ON contract_deposits(contract_id);
+CREATE INDEX IF NOT EXISTS idx_deposits_project ON contract_deposits(project_name);
+
+CREATE TABLE IF NOT EXISTS project_tracks (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  department_id INTEGER REFERENCES departments(id) ON DELETE SET NULL,
+  contract_id INTEGER REFERENCES contracts(id) ON DELETE SET NULL,
+  project_code TEXT NOT NULL DEFAULT '',
+  project_name TEXT NOT NULL UNIQUE,
+  client_name TEXT NOT NULL DEFAULT '',
+  lead_owner TEXT NOT NULL DEFAULT '',
+  stage TEXT NOT NULL DEFAULT '方案设计',
+  progress_pct INTEGER NOT NULL DEFAULT 0,
+  status TEXT NOT NULL DEFAULT 'active'
+    CHECK(status IN ('active','paused','completed','archived')),
+  overview TEXT NOT NULL DEFAULT '',
+  client_requirements TEXT NOT NULL DEFAULT '',
+  staffing_plan TEXT NOT NULL DEFAULT '',
+  next_milestone TEXT NOT NULL DEFAULT '',
+  source_ref TEXT NOT NULL DEFAULT '',
+  note TEXT NOT NULL DEFAULT '',
+  created_by TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_project_tracks_dept ON project_tracks(department_id, status, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS project_changes (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  project_id INTEGER NOT NULL REFERENCES project_tracks(id) ON DELETE CASCADE,
+  change_no TEXT NOT NULL DEFAULT '',
+  change_date TEXT NOT NULL DEFAULT '',
+  initiator TEXT NOT NULL DEFAULT '甲方变更',
+  change_summary TEXT NOT NULL,
+  requirement_diff TEXT NOT NULL DEFAULT '',
+  impact_schedule TEXT NOT NULL DEFAULT '',
+  impact_amount REAL NOT NULL DEFAULT 0,
+  status TEXT NOT NULL DEFAULT 'confirmed'
+    CHECK(status IN ('pending','confirmed','implemented','rejected')),
+  source_ref TEXT NOT NULL DEFAULT '',
+  note TEXT NOT NULL DEFAULT '',
+  created_by TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_project_changes_proj ON project_changes(project_id, change_date DESC, id DESC);
+
+-- ==================== 13. AI 自适应规划报表、挂载技能、纠偏迭代与调用观测 ====================
+CREATE TABLE IF NOT EXISTS ai_report_boards (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  code TEXT NOT NULL UNIQUE,
+  name TEXT NOT NULL,
+  sector_group TEXT NOT NULL DEFAULT '综合业务',
+  department_id INTEGER REFERENCES departments(id) ON DELETE SET NULL,
+  description TEXT NOT NULL DEFAULT '',
+  doc_hints TEXT NOT NULL DEFAULT '',
+  columns_json TEXT NOT NULL DEFAULT '[]',
+  entity_key_field TEXT NOT NULL DEFAULT 'title',
+  extract_prompt TEXT NOT NULL DEFAULT '',
+  mounted_skill_codes_json TEXT NOT NULL DEFAULT '[]',
+  builtin_link TEXT NOT NULL DEFAULT '',
+  schema_version INTEGER NOT NULL DEFAULT 1,
+  schema_hash TEXT NOT NULL DEFAULT '',
+  summary_json TEXT NOT NULL DEFAULT '{}',
+  summary_input_hash TEXT NOT NULL DEFAULT '',
+  sort_order INTEGER NOT NULL DEFAULT 50,
+  origin TEXT NOT NULL DEFAULT 'ai_auto' CHECK(origin IN ('ai_auto','ai_prompt','manual')),
+  pinned INTEGER NOT NULL DEFAULT 0,
+  status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','archived')),
+  created_by TEXT NOT NULL DEFAULT 'system',
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_ai_boards_status ON ai_report_boards(status, pinned DESC, sort_order ASC, id ASC);
+
+CREATE TABLE IF NOT EXISTS ai_doc_classifications (
+  doc_id INTEGER PRIMARY KEY REFERENCES kb_documents(id) ON DELETE CASCADE,
+  content_hash TEXT NOT NULL DEFAULT '',
+  catalog_hash TEXT NOT NULL DEFAULT '',
+  space_id INTEGER NOT NULL,
+  department_id INTEGER,
+  matched_board_codes_json TEXT NOT NULL DEFAULT '[]',
+  matched_skill_codes_json TEXT NOT NULL DEFAULT '[]',
+  suggested_dept_name TEXT NOT NULL DEFAULT '',
+  doc_type TEXT NOT NULL DEFAULT '',
+  importance TEXT NOT NULL DEFAULT 'normal' CHECK(importance IN ('high','normal','low')),
+  needs_deep_extract INTEGER NOT NULL DEFAULT 1,
+  digest_md TEXT NOT NULL DEFAULT '',
+  reason TEXT NOT NULL DEFAULT '',
+  source TEXT NOT NULL DEFAULT 'ai' CHECK(source IN ('ai','manual')),
+  classified_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_ai_doc_cls_space ON ai_doc_classifications(space_id, importance, classified_at DESC);
+
+CREATE TABLE IF NOT EXISTS ai_report_rows (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  board_id INTEGER NOT NULL REFERENCES ai_report_boards(id) ON DELETE CASCADE,
+  entity_key TEXT NOT NULL,
+  row_data_json TEXT NOT NULL DEFAULT '{}',
+  timeline_json TEXT NOT NULL DEFAULT '[]',
+  source_doc_id INTEGER,
+  source_doc_ids_json TEXT NOT NULL DEFAULT '[]',
+  source_refs_json TEXT NOT NULL DEFAULT '[]',
+  space_ids_json TEXT NOT NULL DEFAULT '[]',
+  department_id INTEGER,
+  evidence_json TEXT NOT NULL DEFAULT '[]',
+  verification_status TEXT NOT NULL DEFAULT 'partial' CHECK(verification_status IN ('verified','partial','unverified')),
+  unverified_fields_json TEXT NOT NULL DEFAULT '[]',
+  confidence REAL NOT NULL DEFAULT 0.7,
+  schema_hash TEXT NOT NULL DEFAULT '',
+  source_hash TEXT NOT NULL DEFAULT '',
+  human_locked_fields_json TEXT NOT NULL DEFAULT '[]',
+  status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','needs_review','archived')),
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  UNIQUE(board_id, entity_key)
+);
+CREATE INDEX IF NOT EXISTS idx_ai_rows_board ON ai_report_rows(board_id, status, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS ai_doc_extract_state (
+  doc_id INTEGER NOT NULL REFERENCES kb_documents(id) ON DELETE CASCADE,
+  board_id INTEGER NOT NULL REFERENCES ai_report_boards(id) ON DELETE CASCADE,
+  content_hash TEXT NOT NULL DEFAULT '',
+  schema_hash TEXT NOT NULL DEFAULT '',
+  skill_hash TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'extracted' CHECK(status IN ('extracted','skipped','failed')),
+  row_count INTEGER NOT NULL DEFAULT 0,
+  error_msg TEXT NOT NULL DEFAULT '',
+  extracted_at INTEGER NOT NULL,
+  PRIMARY KEY (doc_id, board_id)
+);
+
+CREATE TABLE IF NOT EXISTS ai_report_briefings (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  scope_key TEXT NOT NULL UNIQUE,
+  title TEXT NOT NULL DEFAULT '决策简报',
+  briefing_md TEXT NOT NULL DEFAULT '',
+  priorities_json TEXT NOT NULL DEFAULT '[]',
+  risks_json TEXT NOT NULL DEFAULT '[]',
+  input_hash TEXT NOT NULL DEFAULT '',
+  generated_by TEXT NOT NULL DEFAULT 'system',
+  model_used TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS ai_report_runs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  mode TEXT NOT NULL CHECK(mode IN ('plan','classify','extract','summarize','full','evolve','ask_board')),
+  instruction TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'running' CHECK(status IN ('running','done','partial','failed','skipped_no_llm')),
+  stage TEXT NOT NULL DEFAULT 'profiling',
+  stats_json TEXT NOT NULL DEFAULT '{}',
+  plan_notes TEXT NOT NULL DEFAULT '',
+  error_msg TEXT NOT NULL DEFAULT '',
+  started_by TEXT NOT NULL DEFAULT 'system',
+  started_at INTEGER NOT NULL,
+  finished_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_ai_runs_started ON ai_report_runs(started_at DESC);
+
+CREATE TABLE IF NOT EXISTS ai_call_logs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  run_id INTEGER,
+  node_key TEXT NOT NULL DEFAULT '',
+  purpose TEXT NOT NULL DEFAULT '',
+  model TEXT NOT NULL DEFAULT '',
+  prompt_chars INTEGER NOT NULL DEFAULT 0,
+  completion_chars INTEGER NOT NULL DEFAULT 0,
+  prompt_tokens INTEGER NOT NULL DEFAULT 0,
+  completion_tokens INTEGER NOT NULL DEFAULT 0,
+  latency_ms INTEGER NOT NULL DEFAULT 0,
+  repair_used INTEGER NOT NULL DEFAULT 0,
+  cache_hit INTEGER NOT NULL DEFAULT 0,
+  status TEXT NOT NULL DEFAULT 'ok' CHECK(status IN ('ok','error','fallback')),
+  error_msg TEXT NOT NULL DEFAULT '',
+  board_id INTEGER,
+  doc_id INTEGER,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_ai_calls_created ON ai_call_logs(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_ai_calls_run ON ai_call_logs(run_id);
+
+CREATE TABLE IF NOT EXISTS ai_report_skills (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  code TEXT NOT NULL UNIQUE,
+  name TEXT NOT NULL,
+  scope TEXT NOT NULL DEFAULT 'global',
+  description TEXT NOT NULL DEFAULT '',
+  trigger_hints TEXT NOT NULL DEFAULT '',
+  skill_md TEXT NOT NULL DEFAULT '',
+  target_schema_json TEXT NOT NULL DEFAULT '[]',
+  version INTEGER NOT NULL DEFAULT 1,
+  origin TEXT NOT NULL DEFAULT 'builtin' CHECK(origin IN ('builtin','manual','ai_evolved')),
+  enabled INTEGER NOT NULL DEFAULT 1,
+  hit_count INTEGER NOT NULL DEFAULT 0,
+  correction_count INTEGER NOT NULL DEFAULT 0,
+  updated_by TEXT NOT NULL DEFAULT 'system',
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS ai_report_skill_versions (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  skill_id INTEGER NOT NULL REFERENCES ai_report_skills(id) ON DELETE CASCADE,
+  version INTEGER NOT NULL,
+  skill_md TEXT NOT NULL,
+  target_schema_json TEXT NOT NULL DEFAULT '[]',
+  change_summary TEXT NOT NULL DEFAULT '',
+  source TEXT NOT NULL DEFAULT 'manual' CHECK(source IN ('seed','manual','ai_feedback_iteration','rollback')),
+  edited_by TEXT NOT NULL DEFAULT 'system',
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_ai_skill_ver_skill ON ai_report_skill_versions(skill_id, version DESC);
+
+CREATE TABLE IF NOT EXISTS ai_report_feedback (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  target_type TEXT NOT NULL CHECK(target_type IN ('row','doc_class','board','skill')),
+  board_id INTEGER,
+  row_id INTEGER,
+  doc_id INTEGER,
+  skill_id INTEGER,
+  before_json TEXT NOT NULL DEFAULT '{}',
+  after_json TEXT NOT NULL DEFAULT '{}',
+  note TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'open' CHECK(status IN ('open','distilled','dismissed')),
+  distilled_skill_id INTEGER,
+  created_by TEXT NOT NULL DEFAULT 'system',
+  created_at INTEGER NOT NULL,
+  resolved_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_ai_fb_status ON ai_report_feedback(status, created_at DESC);
 `
 
 // 旧库缺列清单（幂等 ALTER TABLE 迁移；chat_base_url 用空默认值以便从旧列复制）
@@ -920,11 +1180,21 @@ function ensurePendingDraftsAllowsCustom(db: Db): void {
   const row = db
     .prepare(`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'pending_drafts'`)
     .get() as { sql?: string } | undefined
-  if (!row?.sql || row.sql.includes("'custom'")) return
+  if (
+    !row?.sql ||
+    (row.sql.includes("'custom'") &&
+      row.sql.includes("'deposit'") &&
+      row.sql.includes("'subcontract'") &&
+      row.sql.includes("'project_track'") &&
+      row.sql.includes("'project_change'"))
+  ) {
+    return
+  }
   db.pragma('foreign_keys = OFF')
   try {
     db.transaction(() => {
       db.exec(`
+        DROP TABLE IF EXISTS pending_drafts_v2;
         CREATE TABLE pending_drafts_v2 (
           id INTEGER PRIMARY KEY AUTOINCREMENT,
           source_origin TEXT NOT NULL CHECK(source_origin IN ('chat','upload','nas_auto')),
@@ -933,7 +1203,7 @@ function ensurePendingDraftsAllowsCustom(db: Db): void {
           file_hash TEXT NOT NULL DEFAULT '',
           business_fp TEXT NOT NULL DEFAULT '',
           duplicate_warning TEXT NOT NULL DEFAULT '',
-          record_type TEXT NOT NULL CHECK(record_type IN ('contract','invoice','payment','quote','expiration','kb_doc','custom')),
+          record_type TEXT NOT NULL CHECK(record_type IN ('contract','invoice','payment','quote','expiration','kb_doc','custom','deposit','subcontract','project_track','project_change')),
           summary TEXT NOT NULL,
           fields_json TEXT NOT NULL,
           candidates_json TEXT NOT NULL DEFAULT '[]',

@@ -177,7 +177,6 @@ function openPanel(container,dept){
     +'<input class="tv-input" type="date" id="plTo" title="截止日期">'
     +'<span style="flex:1"></span>'
     +(writable?'<button type="button" class="tv-btn tv-btn-primary tv-btn-sm" id="plAddBtn">+ 记一笔</button>':'')
-    +'<a class="tv-btn tv-btn-ghost tv-btn-sm" href="/api/departments/'+esc(dept.id)+'/private-ledger/export.csv" download>导出 CSV</a>'
     +'</div>'
     +'<div class="tv-wb-kpis">'
     +'<span class="tv-wb-kpi"><span class="tv-muted">总收入</span><b id="plSumIn" style="color:var(--green)">¥0.00</b></span>'

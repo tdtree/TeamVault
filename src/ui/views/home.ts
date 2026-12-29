@@ -27,7 +27,7 @@ var HM_MODES=[
 ];
 var HM_MODE_HINT={auto:'直接说事或粘贴票据信息，也可以直接提问',entry:'用一句话记录一笔台账，例如：记一笔 给上海云帆贸易开票 3500 元 今天',query:'直接提问，例如：哪些合同还有尾款没收？'};
 var HM_MODE_PLACEHOLDER={auto:'输入一句话记账、票据信息或提问，可附上文件…',entry:'例如：记一笔 给上海云帆贸易报价官网改版 3500 元',query:'例如：上个月开了多少发票？'};
-var HM_PROMPTS=['上个月开了多少发票？','哪些合同还有尾款没收？','查一下报价记录','30 天内有哪些证书到期？'];
+var HM_PROMPTS=['有哪些保证金还没退回？','汇总在跟进项目的最新进度与变更','哪些合同还有尾款或分包缺票？','30 天内有哪些证书到期？'];
 
 function hmHtml(){
   var seg=HM_MODES.map(function(m){return '<button type="button" class="tv-seg-btn" data-chatmode="'+m.key+'">'+ico(m.icon,15)+'<span>'+esc(m.label)+'</span></button>'}).join('');

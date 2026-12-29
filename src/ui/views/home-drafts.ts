@@ -4,13 +4,17 @@
  * 本文件导出的 JS 片段被 home.ts 拼进同一个闭包，直接复用 home.ts 里的辅助函数。
  */
 export const homeDraftsJs = String.raw`
-var DRAFT_TYPE_LABEL={contract:'合同',invoice:'发票',payment:'实收款',quote:'报价',expiration:'到期提醒',kb_doc:'知识文档',custom:'自定义业务'};
+var DRAFT_TYPE_LABEL={contract:'合同',invoice:'发票',payment:'实收款',quote:'报价',expiration:'到期提醒',deposit:'保证金',subcontract:'委外分包',project_track:'项目跟进',project_change:'项目变更',kb_doc:'知识文档',custom:'自定义业务'};
 var DRAFT_FIELD_META={
   contract:[['customer_name','客户名称'],['project_name','项目名称'],['contract_no','合同编号'],['total_amount','合同总额'],['sign_date','签约日期'],['signing_entity','签约主体']],
   invoice:[['buyer_name','购买方'],['invoice_no','发票号'],['amount','开票金额'],['issue_date','开票日期'],['issuer_entity','开票方']],
   payment:[['payer_name','付款方'],['amount','收款金额'],['pay_date','收款日期'],['receiver_entity','收款主体']],
   quote:[['customer_name','客户名称'],['project_or_product','项目/产品'],['amount','报价金额'],['quoted_date','报价日期'],['tax_note','税率说明'],['owner_name','负责人']],
   expiration:[['target_name','人员/资质名称'],['category','类别'],['expire_date','到期日期'],['remind_days','提醒天数'],['owner_name','负责人']],
+  deposit:[['project_name','项目名称'],['deposit_type','保证金类型'],['payee_name','收款单位'],['paid_amount','缴纳金额'],['paid_date','缴纳日期'],['expected_return_date','预计退回日期']],
+  subcontract:[['project_name','所属项目'],['vendor_name','分包单位'],['specialty','专业内容'],['subcontract_amount','分包金额'],['paid_amount','已付金额'],['invoiced_amount','已收进项票']],
+  project_track:[['project_name','项目名称'],['client_name','甲方名称'],['lead_owner','负责人'],['stage','当前阶段'],['progress_pct','进度%'],['overview','项目概况']],
+  project_change:[['project_name','所属项目'],['change_no','变更批次'],['change_date','变更日期'],['initiator','提出方'],['change_summary','变更内容'],['impact_amount','造价增减']],
   kb_doc:[['title','文档标题'],['category','分类']],
   custom:[['custom_category_name','分类名称（可新创）'],['title','记录标题'],['counterparty','对方单位/联系人'],['amount','金额'],['record_date','日期']]
 };

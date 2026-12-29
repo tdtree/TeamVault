@@ -6,7 +6,7 @@ export const draftBatchModalJs = String.raw`
 (function(){
 var TV = window.TV = window.TV || {};
 var esc = TV.esc;
-var TYPE_LABEL = { contract:'合同', invoice:'发票', payment:'实收款', quote:'报价', expiration:'到期提醒', kb_doc:'知识文档', custom:'自定义' };
+var TYPE_LABEL = { contract:'合同', invoice:'发票', payment:'实收款', quote:'报价', expiration:'到期提醒', deposit:'保证金', subcontract:'委外分包', project_track:'项目跟进', project_change:'项目变更', kb_doc:'知识文档', custom:'自定义' };
 var ORIGIN_LABEL = { nas_auto:'NAS识别', upload:'上传', chat:'对话' };
 var TABS = [
   ['', '全部'],
@@ -14,6 +14,9 @@ var TABS = [
   ['contract', '合同'],
   ['quote', '报价'],
   ['payment', '收款'],
+  ['deposit', '保证金'],
+  ['project_track', '跟进'],
+  ['project_change', '变更'],
   ['expiration', '到期']
 ];
 function briefFields(d){
