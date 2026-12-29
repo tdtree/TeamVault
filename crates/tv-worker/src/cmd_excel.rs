@@ -128,8 +128,15 @@ fn pick_sheet(summaries: &[SheetSummary], requested: &str) -> AppResult<usize> {
 fn xlsx_summaries(wb: &mut Xlsx<BufReader<File>>) -> AppResult<Vec<SheetSummary>> {
     let mut out = Vec::new();
     for name in wb.sheet_names() {
-        let reader = wb.worksheet_cells_reader(&name).map_err(map_err)?;
-        let (rows, cols) = dims_to_size(reader.dimensions());
+        let mut reader = wb.worksheet_cells_reader(&name).map_err(map_err)?;
+        let (mut rows, mut cols) = dims_to_size(reader.dimensions());
+        if rows == 0 && cols == 0 {
+            if let Ok(Some(cell)) = reader.next_cell() {
+                let (r, c) = cell.get_position();
+                rows = r as usize + 1;
+                cols = c as usize + 1;
+            }
+        }
         out.push(SheetSummary { name, rows, cols });
     }
     Ok(out)

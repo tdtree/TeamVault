@@ -95,14 +95,54 @@ export function applyChunkContextPrefix<T extends { heading_path: string; conten
 const MAX_SUMMARY_SCAN_CHARS = 200_000
 const MAX_COMPACT_SEP_COLS = 40
 
-// 压缩电子表格 Markdown：逐行扫描（不 split 整文），剥离尾部空列与全空数据行，防止空列把数 MB 表格放大成千万字符
+function countMdRowNonEmpty(slim: string): number {
+  const body = slim.endsWith('|') ? slim.slice(1, -1) : slim.slice(1)
+  let count = 0
+  let hasChar = false
+  for (let i = 0; i < body.length; i++) {
+    const ch = body[i]
+    if (ch === '\\' && body[i + 1] === '|') {
+      hasChar = true
+      i++
+    } else if (ch === '|') {
+      if (hasChar) count++
+      hasChar = false
+    } else if (ch !== ' ' && ch !== '\t') {
+      hasChar = true
+    }
+  }
+  if (hasChar) count++
+  return count
+}
+
+function liftSingleCellText(slim: string): string {
+  const body = slim.endsWith('|') ? slim.slice(1, -1) : slim.slice(1)
+  return body.replace(/\\\|/g, '|').trim()
+}
+
+// 压缩电子表格 Markdown：逐行扫描（不 split 整文），剥离尾部空列与全空数据行，
+// 并修复因空表头被剥离导致的孤立 | --- | 行（提升单单元格标题横幅并补齐真实表头分隔行）
 export function compactSpreadsheetMarkdown(contentMd: string): string {
   const raw = normalizeContent(contentMd ?? '')
   if (!raw) return ''
   const out: string[] = []
   let pos = 0
   let prevHeaderCols = 0
+  let inTable = false
+  let pendingOrphanSep = false
+  let bannerBuf: string[] = []
   let blankRun = 0
+
+  const flushBannerAsTable = (): void => {
+    if (bannerBuf.length === 0) return
+    out.push(bannerBuf[0])
+    out.push('| --- |')
+    for (let i = 1; i < bannerBuf.length; i++) out.push(bannerBuf[i])
+    bannerBuf = []
+    pendingOrphanSep = false
+    inTable = true
+  }
+
   while (pos <= raw.length) {
     const nl = raw.indexOf('\n', pos)
     const line = nl >= 0 ? raw.slice(pos, nl) : raw.slice(pos)
@@ -146,22 +186,54 @@ export function compactSpreadsheetMarkdown(contentMd: string): string {
       const cellCols = Math.max(0, cols - 1)
       if (isSepOrEmpty) {
         if (hasDash) {
-          const targetCols = Math.min(
-            MAX_COMPACT_SEP_COLS,
-            Math.max(1, prevHeaderCols > 0 ? prevHeaderCols : cellCols),
-          )
+          if (prevHeaderCols > 0) {
+            const targetCols = Math.min(MAX_COMPACT_SEP_COLS, Math.max(1, prevHeaderCols))
+            out.push(`| ${Array(targetCols).fill('---').join(' | ')} |`)
+            prevHeaderCols = 0
+            inTable = true
+          } else if (!inTable) {
+            pendingOrphanSep = true
+          }
+        }
+      } else if (pendingOrphanSep) {
+        const nonEmpty = countMdRowNonEmpty(slim)
+        if (nonEmpty === 1 && bannerBuf.length < 3) {
+          bannerBuf.push(slim)
+        } else if (nonEmpty >= 2) {
+          if (bannerBuf.length > 0) {
+            for (const b of bannerBuf) {
+              const t = liftSingleCellText(b)
+              if (t) out.push(t)
+            }
+            out.push('')
+            bannerBuf = []
+          }
+          out.push(slim)
+          const targetCols = Math.min(MAX_COMPACT_SEP_COLS, Math.max(1, cellCols))
           out.push(`| ${Array(targetCols).fill('---').join(' | ')} |`)
+          pendingOrphanSep = false
+          inTable = true
           prevHeaderCols = 0
+        } else {
+          flushBannerAsTable()
+          out.push(slim)
+          prevHeaderCols = Math.max(1, cellCols)
         }
       } else {
         out.push(slim)
         prevHeaderCols = Math.max(1, cellCols)
       }
     } else if (trimmed === '') {
+      flushBannerAsTable()
+      pendingOrphanSep = false
+      inTable = false
       prevHeaderCols = 0
       blankRun++
       if (blankRun <= 1) out.push('')
     } else {
+      flushBannerAsTable()
+      pendingOrphanSep = false
+      inTable = false
       prevHeaderCols = 0
       blankRun = 0
       out.push(line)
@@ -169,6 +241,7 @@ export function compactSpreadsheetMarkdown(contentMd: string): string {
     if (nl < 0) break
     pos = nl + 1
   }
+  flushBannerAsTable()
   return out.join('\n').trim()
 }
 

@@ -33,6 +33,7 @@ import {
   isOcrDeferredError,
   type OcrProvider,
 } from './ocr-provider.js'
+import { fillXlsxMergedCellsInMarkdown } from './xlsx-merges.js'
 
 const execFileAsync = promisify(execFile)
 
@@ -577,6 +578,7 @@ interface UsageCounter {
 
 async function parseOfficeSource(source: ParseSource, ext: string): Promise<ParsedContent> {
   const isSpreadsheet = SPREADSHEET_EXTS.has(ext)
+  const isXlsx = ext === 'xlsx' || ext === 'xlsm'
   const run = async (): Promise<ParsedContent> => {
     try {
       let md: string
@@ -586,13 +588,14 @@ async function parseOfficeSource(source: ParseSource, ext: string): Promise<Pars
         const format = ext ? formatFromExtension(ext) : null
         md = await toMarkdownBytes(source.buffer, format ?? null)
       }
-      const cleaned = isSpreadsheet ? compactSpreadsheetMarkdown(md ?? '') : (md ?? '')
+      const normalized = isXlsx ? await fillXlsxMergedCellsInMarkdown(source, md ?? '') : (md ?? '')
+      const cleaned = isSpreadsheet || isXlsx ? compactSpreadsheetMarkdown(normalized) : normalized
       return { markdown: cleaned, ocrPagesUsed: 0, pagesNeedingOcr: [], status: 'indexed' }
     } catch (err: any) {
       throw new Error(`文档解析失败（${ext || '未知格式'}）：${String(err?.message ?? err)}`)
     }
   }
-  return isSpreadsheet ? spreadsheetParseSlots.run(run) : run()
+  return isSpreadsheet || isXlsx ? spreadsheetParseSlots.run(run) : run()
 }
 
 async function parseImageSource(

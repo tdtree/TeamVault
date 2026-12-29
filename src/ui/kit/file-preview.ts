@@ -129,19 +129,47 @@ function loadPdfPages(){
     S.pdfTotal=Math.max(1,Number((res&&res.pageCount)||1));renderPdfPage();
   }).catch(function(){if(!S)return;S.pdfMode='iframe';paint()});
 }
-function renderSheet(){
+function renderSheet(loading,errMsg){
   var v=vw();if(!v||!S)return;var sheets=S.sheets||[];
   var idx=Math.min(S.sheetIdx||0,Math.max(0,sheets.length-1));S.sheetIdx=idx;
-  v.innerHTML=(sheets.length>1?X.sheetTabsHtml(sheets,idx):'')+X.tableHtml(sheets[idx]||{});
+  var head=sheets.length>1?X.sheetTabsHtml(sheets,idx):'';
+  var body=loading?'<p class="tv-muted" style="padding:12px">正在加载工作表…</p>'
+    :(errMsg?'<p class="tv-muted" style="padding:12px">'+esc(errMsg)+'</p>':X.tableHtml(sheets[idx]||{}));
+  v.innerHTML=head+body;
   var tabs=v.querySelectorAll('[data-fp-sheet]');
-  for(var i=0;i<tabs.length;i++)tabs[i].onclick=function(){S.sheetIdx=Number(this.getAttribute('data-fp-sheet'))||0;renderSheet()};
+  for(var i=0;i<tabs.length;i++)tabs[i].onclick=function(){selectSheet(Number(this.getAttribute('data-fp-sheet'))||0)};
+}
+function selectSheet(idx){
+  if(!S)return;var sheets=S.sheets||[];
+  if(idx<0||idx>=sheets.length)return;
+  S.sheetIdx=idx;var sh=sheets[idx]||{};
+  if(sh._loaded!==false){renderSheet();return}
+  var reqId=(S.sheetReqId||0)+1;S.sheetReqId=reqId;
+  renderSheet(true);
+  TV.api('GET','/api/files/structured-preview?source_ref='+encodeURIComponent(S.ref)+'&sheet='+encodeURIComponent(sh.name||'')).then(function(res){
+    if(!S||S.sheetReqId!==reqId)return;var d=res||{};
+    if(d.kind!=='table'){renderSheet(false,'该工作表暂不支持表格预览');return}
+    var fetched=X.sheetsOf(d),match=null;
+    for(var j=0;j<fetched.length;j++){if(fetched[j].name===sh.name){match=fetched[j];break}}
+    sheets[idx]={name:sh.name,columns:match?match.columns:(d.columns||[]),rows:match?match.rows:(d.rows||[]),
+      totalRows:match?match.totalRows:(d.totalRows||0),_loaded:true};
+    renderSheet();
+  }).catch(function(e){
+    if(!S||S.sheetReqId!==reqId)return;
+    renderSheet(false,'加载工作表失败：'+((e&&e.message)||'请稍后重试或下载源文件查看'));
+  });
 }
 function loadSheet(){
   TV.api('GET','/api/files/structured-preview?source_ref='+encodeURIComponent(S.ref)).then(function(res){
     if(!S)return;var d=res||{};
     if(d.kind==='text'){S.kind='doc';S.view='raw';S.text=String(d.text||'');paint();return}
     if(d.kind!=='table'){S.kind='binary';paint();return}
-    S.sheets=X.sheetsOf(d);S.sheetIdx=0;renderSheet();
+    var list=X.sheetsOf(d),hasActive=Boolean(d.activeSheet),activeIdx=0;
+    for(var i=0;i<list.length;i++){
+      if(hasActive&&list[i].name===d.activeSheet)activeIdx=i;
+      list[i]._loaded=!hasActive||(list[i].name===d.activeSheet);
+    }
+    S.sheets=list;S.sheetIdx=activeIdx;S.sheetReqId=0;renderSheet();
   }).catch(function(e){fail(e,'表格预览不可用')});
 }
 function renderText(){
