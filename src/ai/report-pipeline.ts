@@ -288,7 +288,7 @@ async function runStagePlan(
   opts: AiPipelineOptions,
 ): Promise<{ boards: AiReportBoardRow[]; planNotes: string }> {
   updateRun(db, runId, { stage: 'planning' })
-  const profile = buildCorpusProfile(docs, 60)
+  const profile = buildCorpusProfile(docs, 40)
   const existingBoards = listAiReportBoards(db)
   const depts = listDepartmentsForUser(db, user)
   const singleFocus = opts.mode === 'ask_board' && Boolean(opts.instruction?.trim())
@@ -309,10 +309,10 @@ async function runStagePlan(
 严格规则：
 1. 只输出一个合法 JSON 对象，禁止 Markdown 代码块与多余解释。
 2. 禁止硬套固定行业模板！如果文档里主要是招投标、质检整改、采购供应链、会议纪要、研发需求、法务合规、人事行政等，就按真实主题建表；只有确实出现合同资金/项目跟进类文档时才建相关表。
-3. ${singleFocus ? '本次为用户定向需求：请重点规划 1–2 张最契合用户指令的新表（或增量升级已有表），保留原有无关报表。' : '请规划 2–6 张高价值、彼此正交的决策报表。'}
+3. ${singleFocus ? '本次为用户定向需求：请重点规划 1–2 张最契合用户指令的新表（或增量升级已有表），保留原有无关报表。' : '请规划 3–5 张最核心、彼此正交的高价值决策报表。'}
 4. 若某张已有报表的主题相同，请直接复用其 code 进行增量优化，避免重复建表导致数据分裂。
-5. 每张表 6–10 个核心列，column.type 仅限：text|long_text|money|date|percent|status|badge|count|list|link_ref；column.agg 仅限：sum|avg|count|max|none；务必指定一个适合多文档归并时间线的 entity_key_field（如项目名/事项名/供应商/单号）。
-6. 每张表挂载最相关的 mounted_skill_codes（只能选现有技能 code 或本次 new_skills 里定义的 code）。如果语料明显需要某类专用分析规则而现有技能未覆盖，可在 new_skills 提出 1–2 个新技能。
+5. 每张表 5–8 个核心列，column.type 仅限：text|long_text|money|date|percent|status|badge|count|list|link_ref；column.agg 仅限：sum|avg|count|max|none；务必指定一个适合多文档归并时间线的 entity_key_field。extract_prompt 保持精炼（≤80字）。
+6. 每张表挂载最相关的 mounted_skill_codes（只能选现有技能 code 或本次 new_skills 里的 code）。new_skills 非必要不输出（最多 1 个且 skill_md ≤300 字）。
 JSON 格式：
 {"plan_notes":"规划思路简述","boards":[{"code":"english_slug","name":"简洁中文表名","sector_group":"板块/部门分组名","department_code":"可选匹配部门code","description":"该表解决什么决策问题","doc_hints":"适用文档特征","entity_key_field":"归并列key","extract_prompt":"精准抽取指令","mounted_skill_codes":["skill_code"],"builtin_link":"","columns":[{"key":"col_key","label":"中文列名","type":"text","agg":"none","primary":true,"filterable":false}]}],"new_skills":[{"code":"optional_slug","name":"新技能名","description":"用途","trigger_hints":"触发关键词","skill_md":"# 技能名称\\n\\n## 抽取要点\\n- ..."}]}`
 
@@ -333,7 +333,7 @@ JSON 格式：
     nodeKey: 'report_planner',
     purpose: singleFocus ? 'ask_board_plan' : 'auto_plan_boards',
     runId,
-    maxTokens: 3200,
+    maxTokens: 8192,
     messages: [
       { role: 'system', content: sysPrompt },
       { role: 'user', content: userPrompt },
@@ -498,7 +498,7 @@ async function runStageClassify(
       nodeKey: 'batch_ingest',
       purpose: 'classify_docs_batch',
       runId,
-      maxTokens: 2000,
+      maxTokens: 4096,
       messages: [
         { role: 'system', content: sys },
         { role: 'user', content: usr },
@@ -708,7 +708,7 @@ JSON 格式：
         runId,
         boardId: board.id,
         docId: doc.id,
-        maxTokens: 2800,
+        maxTokens: 4096,
         messages: [
           { role: 'system', content: sys },
           { role: 'user', content: usr },
@@ -900,7 +900,7 @@ JSON 格式：{"headline":"一句话核心结论(<=36字)","summary_md":"2-4句�
         purpose: 'summarize_board',
         runId,
         boardId: board.id,
-        maxTokens: 1600,
+        maxTokens: 3072,
         messages: [
           { role: 'system', content: sys },
           { role: 'user', content: usr },
@@ -1172,7 +1172,7 @@ JSON 格式：{"skill_name":"技能名称","trigger_hints":"更新后的触发�
     thinkingLevel: 'high',
     purpose: 'evolve_report_skill',
     runId,
-    maxTokens: 2800,
+    maxTokens: 6144,
     messages: [
       { role: 'system', content: sys },
       { role: 'user', content: usr },
