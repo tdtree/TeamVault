@@ -24,6 +24,7 @@ import {
   compactSpreadsheetMarkdown,
   extractMarkdownToc,
 } from '../kb/chunker.js'
+import { applySpreadsheetSheetBudget } from '../kb/spreadsheet-budget.js'
 import { segmentText } from '../kb/tokenizer.js'
 import { hydrateChunkEmbeddingsFromDb } from '../kb/vec-prewarm.js'
 import { float32ToBase64, toFloat32Normalized } from '../kb/vector.js'
@@ -589,7 +590,15 @@ async function parseOfficeSource(source: ParseSource, ext: string): Promise<Pars
         md = await toMarkdownBytes(source.buffer, format ?? null)
       }
       const normalized = isXlsx ? await fillXlsxMergedCellsInMarkdown(source, md ?? '') : (md ?? '')
-      const cleaned = isSpreadsheet || isXlsx ? compactSpreadsheetMarkdown(normalized) : normalized
+      const compacted = isSpreadsheet || isXlsx ? compactSpreadsheetMarkdown(normalized) : normalized
+      const cleaned =
+        isSpreadsheet || isXlsx
+          ? applySpreadsheetSheetBudget(compacted, {
+              totalMaxChars: MAX_PARSED_MD_CHARS,
+              totalMaxChunks: MAX_CHUNKS_PER_DOC,
+              chunkMaxChars: 500,
+            })
+          : compacted
       return { markdown: cleaned, ocrPagesUsed: 0, pagesNeedingOcr: [], status: 'indexed' }
     } catch (err: any) {
       throw new Error(`文档解析失败（${ext || '未知格式'}）：${String(err?.message ?? err)}`)

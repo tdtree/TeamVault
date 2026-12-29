@@ -1,5 +1,6 @@
 // Markdown 切片：标题栈 + 时效注入 + 长表格自动续表头 + chunk_index 编排
 import { basename } from 'node:path'
+import { splitSummaryText } from './spreadsheet-budget.js'
 import { segmentText } from './tokenizer.js'
 
 export interface ChunkDraft {
@@ -92,8 +93,11 @@ export function applyChunkContextPrefix<T extends { heading_path: string; conten
   })
 }
 
-const MAX_SUMMARY_SCAN_CHARS = 200_000
+const MAX_SUMMARY_SCAN_CHARS = 500_000
+const MAX_SUMMARY_SHEETS = 100
 const MAX_COMPACT_SEP_COLS = 40
+const SHEET_TRUNC_NOTE_RE = /^>\s*\[工作表较长，共约\s*(\d+)\s*行，已按配额保留前\s*(\d+)\s*行与末\s*(\d+)\s*行/
+const SHEET_HDR_ONLY_RE = /^>\s*\[工作表较长，共约\s*(\d+)\s*行，本表仅保留表头概览/
 
 function countMdRowNonEmpty(slim: string): number {
   const body = slim.endsWith('|') ? slim.slice(1, -1) : slim.slice(1)
@@ -264,11 +268,18 @@ export function buildExcelSheetSummary(input: {
     return { line: raw.slice(start, nl), next: nl + 1 }
   }
 
-  const sheets: Array<{ name: string; columns: string[]; rows: number; amountCols: string[] }> = []
+  const sheets: Array<{
+    name: string
+    columns: string[]
+    rows: number
+    amountCols: string[]
+    statusNote: string
+  }> = []
+  const seenNames = new Set<string>()
   let currentName = input.title || basename(rel) || '默认工作表'
   let inFence = false
   let pos = 0
-  while (pos < scanEnd && sheets.length < 12) {
+  while (pos < scanEnd && sheets.length < MAX_SUMMARY_SHEETS) {
     const cur = readLineAt(pos)
     if (!cur) break
     pos = cur.next
@@ -283,7 +294,7 @@ export function buildExcelSheetSummary(input: {
         currentName = hm[2].trim() || currentName
         continue
       }
-      if (isTableLine(line)) {
+      if (isTableLine(line) && !seenNames.has(currentName)) {
         const sep = readLineAt(pos)
         if (sep && isTableLine(sep.line) && sep.line.includes('---')) {
           const cols = line
@@ -292,14 +303,37 @@ export function buildExcelSheetSummary(input: {
             .filter(Boolean)
           let dataRows = 0
           pos = sep.next
+          let statusNote = ''
           while (pos < scanEnd) {
             const row = readLineAt(pos)
-            if (!row || !isTableLine(row.line)) break
+            if (!row) break
+            if (!isTableLine(row.line)) {
+              const peek = row.line.trim() === '' ? readLineAt(row.next) : row
+              const ptxt = peek?.line.trim() ?? ''
+              const tm = SHEET_TRUNC_NOTE_RE.exec(ptxt)
+              const hm2 = SHEET_HDR_ONLY_RE.exec(ptxt)
+              if (tm) statusNote = `共约 ${tm[1]} 行（已按配额保留前 ${tm[2]} 行 + 末 ${tm[3]} 行）`
+              else if (hm2) statusNote = `共约 ${hm2[1]} 行（仅保留表头概览）`
+              break
+            }
             dataRows++
             pos = row.next
           }
           const amountCols = cols.filter((c) => AMOUNT_HEADER_RE.test(c))
-          sheets.push({ name: currentName, columns: cols.slice(0, 20), rows: dataRows, amountCols })
+          const compactCols = cols
+            .slice(0, 12)
+            .map((c) => (c.length > 22 ? `${c.slice(0, 20)}…` : c))
+          const compactAmountCols = amountCols
+            .slice(0, 8)
+            .map((c) => (c.length > 22 ? `${c.slice(0, 20)}…` : c))
+          seenNames.add(currentName)
+          sheets.push({
+            name: currentName,
+            columns: compactCols,
+            rows: dataRows,
+            amountCols: compactAmountCols,
+            statusNote: statusNote || `约 ${dataRows} 行`,
+          })
           continue
         }
       }
@@ -307,8 +341,11 @@ export function buildExcelSheetSummary(input: {
   }
   if (sheets.length === 0) return null
   const out = [`表格工作簿摘要：${input.title || basename(rel)}`, `工作表数量：${sheets.length}`]
-  for (const sh of sheets.slice(0, 12)) {
-    const parts = [`- 工作表「${sh.name}」：约 ${sh.rows} 行`]
+  if (sheets.length >= 2) {
+    out.push(`工作表目录：${sheets.map((s) => s.name).join('、')}`)
+  }
+  for (const sh of sheets) {
+    const parts = [`- 工作表「${sh.name}」：${sh.statusNote}`]
     if (sh.columns.length > 0) parts.push(`列名：${sh.columns.join('、')}`)
     if (sh.amountCols.length > 0) parts.push(`关键金额列：${sh.amountCols.join('、')}`)
     out.push(parts.join('；'))
@@ -577,7 +614,12 @@ export function* chunkMarkdownStream(input: ChunkMarkdownInput): Generator<Chunk
 
   const excelSummary = buildExcelSheetSummary({ title: rootTitle, relPath, contentMd: raw })
   if (excelSummary && chunkIndex < maxChunks) {
-    yield buildSummaryDraft(excelSummary)
+    const summaryCap = Math.max(maxChars, 700)
+    const parts = splitSummaryText(excelSummary, summaryCap)
+    for (const part of parts) {
+      if (chunkIndex >= maxChunks) break
+      yield buildSummaryDraft(part)
+    }
   }
   if (chunkIndex >= maxChunks) return
 
