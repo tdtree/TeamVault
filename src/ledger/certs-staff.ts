@@ -233,7 +233,7 @@ export function listCompanyCerts(db: Db, opts: ListCompanyCertsOptions = {}): Co
   return db
     .prepare(
       `SELECT * FROM company_certs ${where}
-       ORDER BY (expire_date = '') ASC, expire_date ASC, id DESC LIMIT ?`,
+       ORDER BY (expire_date = '') ASC, expire_date DESC, id DESC LIMIT ?`,
     )
     .all(...params) as CompanyCertRow[]
 }
@@ -535,7 +535,7 @@ export function listRegisteredStaff(
   return db
     .prepare(
       `SELECT * FROM registered_staff ${where}
-       ORDER BY (contract_end = '') ASC, contract_end ASC, id DESC LIMIT ?`,
+       ORDER BY (contract_end = '') ASC, contract_end DESC, id DESC LIMIT ?`,
     )
     .all(...params) as RegisteredStaffRow[]
 }
@@ -1147,7 +1147,7 @@ export function listEmployees(db: Db, opts: ListEmployeesOptions = {}): Employee
   return db
     .prepare(
       `SELECT * FROM employees ${where}
-       ORDER BY (contract_end = '') ASC, contract_end ASC, id DESC LIMIT ?`,
+       ORDER BY (contract_end = '') ASC, contract_end DESC, id DESC LIMIT ?`,
     )
     .all(...params) as EmployeeRow[]
 }

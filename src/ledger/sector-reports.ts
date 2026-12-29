@@ -393,7 +393,7 @@ export function getSectorReportsHub(
           .prepare(
             `SELECT id, cert_name, cert_category, cert_no, holder_entity, issue_date, expire_date, remind_days, status
              FROM company_certs WHERE COALESCE(is_latest, 1) = 1
-             ORDER BY (expire_date = '') ASC, expire_date ASC, id DESC LIMIT 200`,
+             ORDER BY (expire_date = '') ASC, expire_date DESC, id DESC LIMIT 200`,
           )
           .all() as any[]).map((r) => ({
           ...r,
@@ -406,7 +406,7 @@ export function getSectorReportsHub(
           .prepare(
             `SELECT id, person_name, id_card_masked, specialty, cert_no, reg_unit, contract_end, continuing_edu_due, status
              FROM registered_staff WHERE COALESCE(is_latest, 1) = 1
-             ORDER BY (contract_end = '') ASC, contract_end ASC, id DESC LIMIT 200`,
+             ORDER BY (contract_end = '') ASC, contract_end DESC, id DESC LIMIT 200`,
           )
           .all() as any[]).map((r) => ({
           ...r,
@@ -418,7 +418,7 @@ export function getSectorReportsHub(
       ? (db
           .prepare(
             `SELECT id, emp_name, department_code, job_title, hire_date, probation_end, contract_end, status
-             FROM employees ORDER BY (contract_end = '') ASC, contract_end ASC, id DESC LIMIT 200`,
+             FROM employees ORDER BY (contract_end = '') ASC, contract_end DESC, id DESC LIMIT 200`,
           )
           .all() as any[]).map((r) => ({
           ...r,

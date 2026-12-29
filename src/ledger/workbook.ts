@@ -367,7 +367,9 @@ export function getContractWorkbook(db: Db, opts: ContractQueryOptions = {}) {
               c.project_name AS project_name, c.total_amount AS total_amount
        FROM contract_milestones m
        JOIN contracts c ON c.id = m.contract_id
-       ORDER BY m.due_date ASC, m.id ASC
+       ORDER BY (CASE WHEN COALESCE(m.paid_date,'') != '' THEN m.paid_date WHEN COALESCE(m.due_date,'') != '' THEN m.due_date ELSE '' END) = '' ASC,
+                (CASE WHEN COALESCE(m.paid_date,'') != '' THEN m.paid_date ELSE m.due_date END) DESC,
+                m.id DESC
        LIMIT 500`,
     )
     .all() as any[]

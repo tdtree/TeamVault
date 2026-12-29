@@ -126,6 +126,11 @@ button,input,select,textarea{font-family:inherit}
 .tv-table-dense thead th.tv-sticky-col{z-index:4;background:var(--surface-2)}
 .tv-table-dense tbody tr:hover td.tv-sticky-col{background:var(--surface-2)}
 .tv-table-dense td.num,.tv-table-dense th.num{text-align:right;font-family:var(--font-mono);font-variant-numeric:tabular-nums}
+.tv-th-sort{cursor:pointer;user-select:none;transition:background 120ms ease,color 120ms ease}
+.tv-th-sort:hover{background:var(--primary-soft)!important;color:var(--primary)}
+.tv-th-sort.active{color:var(--primary)}
+.tv-sort-ind{display:inline-block;margin-left:3px;font-size:9.5px;line-height:1;opacity:.42;vertical-align:middle}
+.tv-th-sort:hover .tv-sort-ind,.tv-th-sort.active .tv-sort-ind{opacity:1;color:var(--primary)}
 .tv-col-sep{border-left:1px solid var(--border-strong)!important}
 .tv-fit-cell{max-width:250px;min-width:130px;white-space:normal;word-break:break-word;line-height:1.25}
 .tv-fit-sm{font-size:11px;line-height:1.2;letter-spacing:-0.01em}

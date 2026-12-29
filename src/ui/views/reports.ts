@@ -240,6 +240,7 @@ function rpMount(root, opts){
   if(sy) sy.onclick = function(){ sy.disabled = true; rpSyncKb(rpState.deptId).finally(function(){ sy.disabled = false; rpLoadData(root); }); };
   root.onclick = function(ev){
     var t = ev.target; if(!t || !t.closest || t.closest('[data-preview-open]')) return;
+    if(TV.tableSort && TV.tableSort.handleClick(ev, function(){ rpRenderBody(root); })) return;
     var rRun = t.closest('[data-rp-ai-run]'); if(rRun){ rpRunAiPipeline(rRun.getAttribute('data-rp-ai-run'), {}, root); return; }
     var rSk = t.closest('[data-rp-open-skills]'); if(rSk){ rpOpenSkillsCenter(rSk.getAttribute('data-rp-open-skills'), function(){ rpLoadData(root, true); }); return; }
     var bRun = t.closest('[data-rp-aiboard-run]'); if(bRun){ rpRunAiPipeline('extract', { boardId:Number(bRun.getAttribute('data-rp-aiboard-run')), forceExtract:true }, root); return; }

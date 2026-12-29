@@ -32,7 +32,7 @@ var LG_HTML='<div class="tv-workbook">'
  +'<div class="tv-wb-bar">'
  +'<input class="tv-input" id="lgQuoteSearch" placeholder="搜索客户或项目，报价前先查历史" style="flex:1;min-width:180px;max-width:320px">'
  +'<span style="flex:1"></span><button type="button" class="tv-btn tv-btn-primary tv-btn-sm" id="lgQuoteAdd">+ 新增报价</button></div>'
- +'<div style="overflow-x:auto"><table class="tv-table tv-table-dense"><thead><tr>'
+ +'<div style="overflow-x:auto"><table class="tv-table tv-table-dense"><thead id="lgQuoteHead"><tr>'
  +'<th class="tv-sticky-col">客户</th><th>项目 / 产品</th><th class="num">金额</th><th class="num">日期</th><th>明细 / 分类</th><th>备注</th><th>操作</th></tr></thead>'
  +'<tbody id="lgQuoteBody"></tbody></table></div></div>'
  +'<div data-lpanel="custom" hidden style="padding:8px">'+lgCustomHtml()+'</div>'
@@ -89,8 +89,11 @@ function lgQuoteRowHtml(q){
 }
 function lgRenderQuotes(){
   lgRefreshKpis();
-  var body=$('#lgQuoteBody');if(!body)return;
-  var rows=lgState.quotes||[];
+  var hd=$('#lgQuoteHead'),body=$('#lgQuoteBody');if(!body)return;
+  var tk='lg_q',spec={cust:{type:'text',get:function(q){return q.customer_name||''}},proj:{type:'text',get:function(q){return q.project_or_product||''}},amt:{type:'num',get:function(q){return Number(q.amount||0)}},date:{type:'date',get:function(q){return q.quoted_date||''}}};
+  var rows=TV.tableSort?TV.tableSort.sort(lgState.quotes||[],tk,spec,'date','desc'):(lgState.quotes||[]);
+  var th=function(ck,lb,cls,dd){return TV.tableSort?TV.tableSort.th(tk,ck,lb,cls,dd):'<th class="'+(cls||'')+'">'+esc(lb)+'</th>'};
+  if(hd)hd.innerHTML='<tr>'+th('cust','客户','tv-sticky-col')+th('proj','项目 / 产品')+th('amt','金额','num')+th('date','日期','num','desc')+'<th>明细 / 分类</th><th>备注</th><th>操作</th></tr>';
   if(!rows.length){body.innerHTML='<tr><td colspan="7" class="tv-muted">还没有报价记录。点「+ 新增报价」或在首页用一句话记录报价。</td></tr>';return}
   body.innerHTML=rows.map(lgQuoteRowHtml).join('');
 }
@@ -160,10 +163,11 @@ function lgExpItemHtml(x){
     +'<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-exp-edit="'+esc(x.id)+'">编辑</button></td></tr>';
 }
 function lgRenderExps(){
-  lgRefreshKpis();
-  var box=$('#lgExpList');if(!box)return;
-  var rows=lgState.exps||[];
-  var h='<table class="tv-table tv-table-dense"><thead><tr><th class="tv-sticky-col">人员 / 资质名称</th><th>类别</th><th class="num">到期日期</th><th>状态 / 天数</th><th>负责人</th><th class="num">上次提醒</th><th>操作</th></tr></thead><tbody>';
+  lgRefreshKpis();var box=$('#lgExpList');if(!box)return;
+  var tk='lg_e',spec={name:{type:'text',get:function(x){return x.target_name||''}},cat:{type:'text',get:function(x){return x.category||''}},date:{type:'date',get:function(x){return x.expire_date||''}},days:{type:'num',get:function(x){return x.days_left!=null?Number(x.days_left):null}}};
+  var rows=TV.tableSort?TV.tableSort.sort(lgState.exps||[],tk,spec,'date','desc'):(lgState.exps||[]);
+  var th=function(ck,lb,cls,dd){return TV.tableSort?TV.tableSort.th(tk,ck,lb,cls,dd):'<th class="'+(cls||'')+'">'+esc(lb)+'</th>'};
+  var h='<table class="tv-table tv-table-dense"><thead><tr>'+th('name','人员 / 资质名称','tv-sticky-col')+th('cat','类别')+th('date','到期日期','num','desc')+th('days','状态 / 天数')+'<th>负责人</th><th class="num">上次提醒</th><th>操作</th></tr></thead><tbody>';
   if(!rows.length){box.innerHTML=h+'<tr><td colspan="7" class="tv-muted" style="text-align:center;padding:18px">还没有到期提醒。点「+ 新增到期提醒」登记。</td></tr></tbody></table>';return}
   box.innerHTML=h+rows.map(lgExpItemHtml).join('')+'</tbody></table>';
 }
@@ -233,8 +237,8 @@ function lgRender(ro, presetTab){
   };
   var qs=$('#lgQuoteSearch');
   if(qs){var t=null;qs.addEventListener('input',function(){clearTimeout(t);t=setTimeout(lgLoadQuotes,300)})}
-  var qa=$('#lgQuoteAdd');
-  if(qa)qa.onclick=function(){lgQuoteModal()};
+  var qa=$('#lgQuoteAdd');if(qa)qa.onclick=function(){lgQuoteModal()};
+  var qh=$('#lgQuoteHead');if(qh)qh.onclick=function(ev){if(TV.tableSort)TV.tableSort.handleClick(ev,lgRenderQuotes)};
   var qb=$('#lgQuoteBody');
   if(qb)qb.onclick=function(ev){
     var t=ev.target;
@@ -258,7 +262,7 @@ function lgRender(ro, presetTab){
   if(ea)ea.onclick=function(){lgExpModal()};
   var el=$('#lgExpList');
   if(el)el.onclick=function(ev){
-    var t=ev.target;
+    var t=ev.target;if(TV.tableSort&&TV.tableSort.handleClick(ev,lgRenderExps))return;
     var expSave=t&&t.closest?t.closest('[data-exp-save]'):null;
     if(expSave){lgExpSaveRow(expSave);return}
     var expCancel=t&&t.closest?t.closest('[data-exp-cancel]'):null;

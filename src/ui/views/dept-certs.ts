@@ -51,13 +51,16 @@ function kpiHtml(){
     +'<span class="tv-wb-kpi"><span class="tv-muted">注册人员</span><b>'+(wb.staff||[]).length+'</b></span>'
     +'<span class="tv-wb-kpi"><span class="tv-muted">证照总数</span><b>'+total+'</b></span>';
 }
-function certTableHtml(rows){
-  var pending=rows.filter(function(r){return Number(r.needs_review)===1||r.entity_relation==='unknown'}).length;
+function certTableHtml(){
+  var rawRows=certRowsForSheet();
+  var pending=rawRows.filter(function(r){return Number(r.needs_review)===1||r.entity_relation==='unknown'}).length;
   var banner=(wb.sheet==='certs_pending'&&pending&&canEdit())
     ?'<div class="tv-row" style="gap:8px;padding:7px 10px;background:var(--red-soft);border-bottom:1px solid var(--border-strong);flex-wrap:wrap">'
       +'<b style="color:var(--red)">有 '+pending+' 条证照暂未判断归属关系</b><span class="tv-muted">直接用一句话告诉系统哪些是本公司、分包商或合作单位。</span>'
       +'<button type="button" class="tv-btn tv-btn-primary tv-btn-sm" data-ct-guide="1">白话引导归类</button></div>':'';
-  var h=banner+'<table class="tv-table tv-table-dense"><thead><tr><th class="tv-sticky-col">证照名称</th><th>持有主体</th><th>归属关系</th><th>证照编号</th><th class="num">到期日</th><th>判断依据</th><th>状态</th><th>操作</th></tr></thead><tbody>';
+  var rows=TV.tableSort?TV.tableSort.sort(certRowsForSheet(),'dc_c',{name:{type:'text',get:function(r){return r.cert_name||''}},holder:{type:'text',get:function(r){return r.holder_entity||''}},rel:{type:'text',get:function(r){return r.entity_relation||''}},expire:{type:'date',get:function(r){return r.expire_date||''}},st:{type:'text',get:function(r){return ST_LABEL[r.status]||r.status||''}}},'expire','desc'):certRowsForSheet();
+  var th=function(ck,lb,cls,dd){return TV.tableSort?TV.tableSort.th('dc_c',ck,lb,cls,dd):'<th class="'+(cls||'')+'">'+esc(lb)+'</th>'};
+  var h=banner+'<table class="tv-table tv-table-dense"><thead><tr>'+th('name','证照名称','tv-sticky-col')+th('holder','持有主体')+th('rel','归属关系')+'<th>证照编号</th>'+th('expire','到期日','num','desc')+'<th>判断依据</th>'+th('st','状态')+'<th>操作</th></tr></thead><tbody>';
   if(!rows.length)return h+'<tr><td colspan="8" class="tv-muted" style="text-align:center;padding:18px">当前工作表暂无匹配记录。</td></tr></tbody></table>';
   rows.forEach(function(r){
     var acts=(canEdit()?'<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-ct-renew="'+esc(r.id)+'">换版</button> ':'')
@@ -74,7 +77,9 @@ function certTableHtml(rows){
 function staffTableHtml(){
   var kw=wb.q.toLowerCase();
   var rows=(wb.staff||[]).filter(function(r){return !kw||((r.person_name||'')+' '+(r.specialty||'')+' '+(r.cert_no||'')+' '+(r.reg_unit||'')).toLowerCase().indexOf(kw)>=0});
-  var h='<table class="tv-table tv-table-dense"><thead><tr><th class="tv-sticky-col">姓名</th><th>专业</th><th>注册证书号</th><th>注册单位</th><th class="num">合同到期</th><th class="num">继续教育到期</th><th>状态</th><th>操作</th></tr></thead><tbody>';
+  if(TV.tableSort)rows=TV.tableSort.sort(rows,'dc_s',{name:{type:'text',get:function(r){return r.person_name||''}},spec:{type:'text',get:function(r){return r.specialty||''}},unit:{type:'text',get:function(r){return r.reg_unit||''}},end:{type:'date',get:function(r){return r.contract_end||''}},edu:{type:'date',get:function(r){return r.continuing_edu_due||''}},st:{type:'text',get:function(r){return ST_LABEL[r.status]||r.status||''}}},'end','desc');
+  var th=function(ck,lb,cls,dd){return TV.tableSort?TV.tableSort.th('dc_s',ck,lb,cls,dd):'<th class="'+(cls||'')+'">'+esc(lb)+'</th>'};
+  var h='<table class="tv-table tv-table-dense"><thead><tr>'+th('name','姓名','tv-sticky-col')+th('spec','专业')+'<th>注册证书号</th>'+th('unit','注册单位')+th('end','合同到期','num','desc')+th('edu','继续教育到期','num')+th('st','状态')+'<th>操作</th></tr></thead><tbody>';
   if(!rows.length)return h+'<tr><td colspan="8" class="tv-muted" style="text-align:center;padding:18px">暂无注册人员记录。</td></tr></tbody></table>';
   rows.forEach(function(r){
     var acts=(canEdit()?'<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-ct-renew="'+esc(r.id)+'">换版</button> ':'')
@@ -90,7 +95,9 @@ function empTableHtml(){
   if(!canOps())return '<p class="tv-muted" style="padding:16px">权限不足，仅人事或财务授权成员可查看员工档案。</p>';
   var kw=wb.q.toLowerCase();
   var rows=(wb.emps||[]).filter(function(r){return !kw||((r.emp_name||'')+' '+(r.department_code||'')+' '+(r.job_title||'')).toLowerCase().indexOf(kw)>=0});
-  var h='<table class="tv-table tv-table-dense"><thead><tr><th class="tv-sticky-col">姓名</th><th>部门</th><th>岗位</th><th class="num">电话</th><th class="num">合同到期</th><th class="num">试用期结束</th><th>状态</th><th>操作</th></tr></thead><tbody>';
+  if(TV.tableSort)rows=TV.tableSort.sort(rows,'dc_e',{name:{type:'text',get:function(r){return r.emp_name||''}},dept:{type:'text',get:function(r){return r.department_code||''}},end:{type:'date',get:function(r){return r.contract_end||''}},prob:{type:'date',get:function(r){return r.probation_end||''}},st:{type:'text',get:function(r){return ST_LABEL[r.status]||r.status||''}}},'end','desc');
+  var th=function(ck,lb,cls,dd){return TV.tableSort?TV.tableSort.th('dc_e',ck,lb,cls,dd):'<th class="'+(cls||'')+'">'+esc(lb)+'</th>'};
+  var h='<table class="tv-table tv-table-dense"><thead><tr>'+th('name','姓名','tv-sticky-col')+th('dept','部门')+'<th>岗位</th><th class="num">电话</th>'+th('end','合同到期','num','desc')+th('prob','试用期结束','num')+th('st','状态')+'<th>操作</th></tr></thead><tbody>';
   if(!rows.length)return h+'<tr><td colspan="8" class="tv-muted" style="text-align:center;padding:18px">暂无员工档案记录。</td></tr></tbody></table>';
   rows.forEach(function(r){
     var acts=canEdit()?'<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-ct-edit="'+esc(r.id)+'">编辑</button> <button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-ct-del="'+esc(r.id)+'">删除</button>':'';
@@ -165,7 +172,7 @@ function renderWorkbook(container){
   var kpis=$('#cwKpis',container);if(kpis)kpis.innerHTML=kpiHtml();
   var grid=$('#cwGrid',container);
   if(grid){
-    if(isCertSheet(wb.sheet))grid.innerHTML=certTableHtml(certRowsForSheet());
+    if(isCertSheet(wb.sheet))grid.innerHTML=certTableHtml();
     else if(wb.sheet==='profiles')grid.innerHTML=G().profilesTableHtml(wb.profiles,canEdit());
     else if(wb.sheet==='registered_staff')grid.innerHTML=staffTableHtml();
     else if(wb.sheet==='employees')grid.innerHTML=empTableHtml();
@@ -229,6 +236,7 @@ function openPanel(kind,container){
   };
   container.onclick=function(ev){
     var tg=ev.target;if(!tg||!tg.closest)return;
+    if(TV.tableSort&&TV.tableSort.handleClick(ev,function(){renderWorkbook(container)}))return;
     var sh=tg.closest('[data-cw-sh]');if(sh){wb.sheet=sh.getAttribute('data-cw-sh');renderWorkbook(container);return}
     if(tg.closest('[data-ct-guide]')){G().openGuideModal({certs:wb.certs,onDone:function(){loadAll(container)}});return}
     var epd=tg.closest('[data-ep-del]');

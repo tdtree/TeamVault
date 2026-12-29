@@ -64,10 +64,19 @@ function alertRows(d){
   return out;
 }
 function sortRows(rows){
+  var spec={
+    title:{type:'text',get:function(r){return r.title||''}},
+    cat:{type:'text',get:function(r){return (catOf(r.cat)||{}).label||r.cat||''}},
+    dept:{type:'text',get:function(r){return deptNameOf(r)}},
+    due:{type:'date',get:function(r){return r.due||''}},
+    days:{type:'num',get:function(r){return r.days===null?null:Number(r.days)}}
+  };
+  if(TV.tableSort)return TV.tableSort.sort(rows,'al_list',spec,'due','desc');
   rows.sort(function(a,b){
-    var x=a.days===null?1e9:a.days,y=b.days===null?1e9:b.days;
-    if(x!==y)return x-y;
-    return String(a.due||'').localeCompare(String(b.due||''));
+    var ad=String(a.due||''),bd=String(b.due||'');
+    if(!ad&&bd)return 1;if(ad&&!bd)return -1;
+    if(ad!==bd)return bd.localeCompare(ad);
+    return Number(b.id||0)-Number(a.id||0);
   });
   return rows;
 }
@@ -156,9 +165,10 @@ function calendarHtml(rows){
   return html+'</div></div>';
 }
 function listHtml(rows){
+  var th=function(ck,lb,cls,dd){return TV.tableSort?TV.tableSort.th('al_list',ck,lb,cls,dd):'<th class="'+(cls||'')+'">'+esc(lb)+'</th>'};
   var h='<table class="tv-table tv-table-dense"><thead><tr>'
-    +'<th class="tv-sticky-col">事项名称</th><th>说明</th><th>分类</th><th>部门</th>'
-    +'<th class="num tv-col-sep">到期日期</th><th>状态 / 天数</th><th>补充信息</th><th class="tv-col-sep">操作</th></tr></thead><tbody>';
+    +th('title','事项名称','tv-sticky-col')+'<th>说明</th>'+th('cat','分类')+th('dept','部门')
+    +th('due','到期日期','num tv-col-sep','desc')+th('days','状态 / 天数')+'<th>补充信息</th><th class="tv-col-sep">操作</th></tr></thead><tbody>';
   if(!rows.length)return h+'<tr><td colspan="8" class="tv-muted" style="text-align:center;padding:18px">当前筛选条件下暂无到期或逾期预警。</td></tr></tbody></table>';
   rows.forEach(function(r){
     var cat=catOf(r.cat)||{},link=alertLink(r),handle=handleLink(r);
@@ -216,6 +226,7 @@ function alertsRender(root){
     +'</div>';
   root.onclick=function(ev){
     var t=ev.target;if(!t||!t.closest)return;
+    if(TV.tableSort&&TV.tableSort.handleClick(ev,renderBody))return;
     var vb=t.closest('[data-al-view]');if(vb){alState.view=vb.getAttribute('data-al-view')==='cal'?'cal':'list';renderBody();return}
     var cb=t.closest('[data-al-cat]');if(cb){var k=cb.getAttribute('data-al-cat')||'all';alState.cat=(alState.cat===k&&k!=='all'?'all':k);renderBody();return}
     var rb=t.closest('[data-al-range]');if(rb){alState.range=rb.getAttribute('data-al-range')||'all';renderBody();return}

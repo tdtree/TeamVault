@@ -75,16 +75,12 @@ function standardsPanel(container,dept){
     +'<span style="flex:1"></span>'
     +(writable?'<button type="button" class="tv-btn tv-btn-primary tv-btn-sm" id="dsAdd">+ 新增规范</button>':'')
     +'</div><div id="dsBox" style="overflow-x:auto"></div>';
-  async function load(){
-    var qs=[];
-    var q=$('#dsQ',container)?$('#dsQ',container).value.trim():'';if(q)qs.push('search='+encodeURIComponent(q));
-    var d=$('#dsDisc',container)?$('#dsDisc',container).value:'';if(d)qs.push('discipline='+encodeURIComponent(d));
-    var s=$('#dsSt',container)?$('#dsSt',container).value:'';if(s)qs.push('status='+encodeURIComponent(s));
-    try{rows=(await TV.api('GET','/api/departments/'+dept.id+'/design-standards'+(qs.length?'?'+qs.join('&'):'')))||[]}
-    catch(e){$('#dsBox',container).innerHTML='<p class="tv-error">'+esc(e.message||'加载失败')+'</p>';return}
-    var h='<table class="tv-table tv-table-dense"><thead><tr><th class="tv-sticky-col">规范编号</th><th>名称</th><th>专业分类</th><th>状态</th><th class="num">实施日期</th><th>在线阅览</th>'+(writable?'<th>操作</th>':'')+'</tr></thead><tbody>';
-    if(!rows.length)h+='<tr><td colspan="'+(writable?7:6)+'" class="tv-muted" style="text-align:center;padding:16px">暂无规范记录。</td></tr>';
-    rows.forEach(function(r){
+  function renderTable(){
+    var sRows=TV.tableSort?TV.tableSort.sort(rows,'dn_std',{code:{type:'text',get:function(r){return r.code||''}},name:{type:'text',get:function(r){return r.name||''}},disc:{type:'text',get:function(r){return r.discipline||''}},st:{type:'text',get:function(r){return r.status||''}},date:{type:'date',get:function(r){return r.effective_date||''}}},'date','desc'):rows;
+    var th=function(ck,lb,cls,dd){return TV.tableSort?TV.tableSort.th('dn_std',ck,lb,cls,dd):'<th class="'+(cls||'')+'">'+esc(lb)+'</th>'};
+    var h='<table class="tv-table tv-table-dense"><thead><tr>'+th('code','规范编号','tv-sticky-col')+th('name','名称')+th('disc','专业分类')+th('st','状态')+th('date','实施日期','num','desc')+'<th>在线阅览</th>'+(writable?'<th>操作</th>':'')+'</tr></thead><tbody>';
+    if(!sRows.length)h+='<tr><td colspan="'+(writable?7:6)+'" class="tv-muted" style="text-align:center;padding:16px">暂无规范记录。</td></tr>';
+    sRows.forEach(function(r){
       var attr=r.source_ref?(' data-preview-ref="'+esc(r.source_ref)+'" data-preview-title="'+esc(r.code+' '+r.name)+'"'):'';
       h+='<tr'+attr+'><td class="tv-sticky-col tv-num"><b>'+esc(r.code)+'</b></td><td>'+esc(r.name)+'</td><td><span class="tv-badge">'+esc(r.discipline)+'</span></td>'
         +'<td><span class="tv-badge '+(r.status==='active'?'green':'red')+'">'+(r.status==='active'?'现行':'作废')+'</span></td>'
@@ -93,11 +89,21 @@ function standardsPanel(container,dept){
     });
     $('#dsBox',container).innerHTML=h+'</tbody></table>';
   }
+  async function load(){
+    var qs=[];
+    var q=$('#dsQ',container)?$('#dsQ',container).value.trim():'';if(q)qs.push('search='+encodeURIComponent(q));
+    var d=$('#dsDisc',container)?$('#dsDisc',container).value:'';if(d)qs.push('discipline='+encodeURIComponent(d));
+    var s=$('#dsSt',container)?$('#dsSt',container).value:'';if(s)qs.push('status='+encodeURIComponent(s));
+    try{rows=(await TV.api('GET','/api/departments/'+dept.id+'/design-standards'+(qs.length?'?'+qs.join('&'):'')))||[]}
+    catch(e){$('#dsBox',container).innerHTML='<p class="tv-error">'+esc(e.message||'加载失败')+'</p>';return}
+    renderTable();
+  }
   var t=null;
   var qi=$('#dsQ',container);if(qi)qi.oninput=function(){clearTimeout(t);t=setTimeout(load,220)};
   ['#dsDisc','#dsSt'].forEach(function(sel){var el=$(sel,container);if(el)el.onchange=load});
   var add=$('#dsAdd',container);if(add)add.onclick=function(){stdModal(dept,null,load)};
   container.onclick=function(ev){
+    if(TV.tableSort&&TV.tableSort.handleClick(ev,renderTable))return;
     var ed=ev.target&&ev.target.closest?ev.target.closest('[data-ds-ed]'):null;
     if(ed){var r=rows.filter(function(x){return Number(x.id)===Number(ed.getAttribute('data-ds-ed'))})[0];if(r)stdModal(dept,r,load);return}
     var dl=ev.target&&ev.target.closest?ev.target.closest('[data-ds-del]'):null;
@@ -150,6 +156,19 @@ function deliverablesPanel(container,dept){
     });
     $('#ddTree',container).innerHTML=h;
   }
+  function renderTable(){
+    var sRows=TV.tableSort?TV.tableSort.sort(state.items,'dn_del',{name:{type:'text',get:function(r){return r.file_name||''}},proj:{type:'text',get:function(r){return r.project_name||''}},stage:{type:'text',get:function(r){return r.stage||''}},disc:{type:'text',get:function(r){return r.discipline||''}},ver:{type:'text',get:function(r){return r.version_label||''}},_latest:{type:'date',get:function(r){return r.updated_at||r.created_at||''}}},'_latest','desc'):state.items;
+    var th=function(ck,lb,cls){return TV.tableSort?TV.tableSort.th('dn_del',ck,lb,cls):'<th class="'+(cls||'')+'">'+esc(lb)+'</th>'};
+    var h='<table class="tv-table tv-table-dense"><thead><tr>'+th('name','成果名称','tv-sticky-col')+th('proj','项目')+th('stage','阶段')+th('disc','专业')+th('ver','版本')+'<th>在线阅览</th>'+(writable?'<th>操作</th>':'')+'</tr></thead><tbody>';
+    if(!sRows.length)h+='<tr><td colspan="'+(writable?7:6)+'" class="tv-muted" style="text-align:center;padding:16px">暂无匹配的项目成果。</td></tr>';
+    sRows.forEach(function(r){
+      var attr=r.source_ref?(' data-preview-ref="'+esc(r.source_ref)+'" data-preview-title="'+esc(r.file_name)+'"'):'';
+      h+='<tr'+attr+'><td class="tv-sticky-col"><b>'+esc(r.file_name)+'</b></td><td>'+esc(r.project_name)+'</td><td><span class="tv-badge blue">'+esc(r.stage)+'</span></td>'
+        +'<td><span class="tv-badge">'+esc(r.discipline)+'</span></td><td class="tv-muted">'+esc(r.version_label||'-')+'</td><td>'+pvBtn(r.source_ref,r.file_name)+'</td>'
+        +(writable?'<td style="white-space:nowrap"><button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-dd-ed="'+esc(r.id)+'">编辑</button> <button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-dd-del="'+esc(r.id)+'">删除</button></td>':'')+'</tr>';
+    });
+    $('#ddBox',container).innerHTML=h+'</tbody></table>';
+  }
   async function load(){
     var qs=[];
     var q=$('#ddQ',container)?$('#ddQ',container).value.trim():'';if(q)qs.push('search='+encodeURIComponent(q));
@@ -158,16 +177,7 @@ function deliverablesPanel(container,dept){
     var d=$('#ddDisc',container)?$('#ddDisc',container).value:'';if(d)qs.push('discipline='+encodeURIComponent(d));
     try{var res=await TV.api('GET','/api/departments/'+dept.id+'/design-deliverables'+(qs.length?'?'+qs.join('&'):''));state.items=(res&&res.items)||[];state.tree=(res&&res.tree)||[]}
     catch(e){$('#ddBox',container).innerHTML='<p class="tv-error">'+esc(e.message||'加载失败')+'</p>';return}
-    renderTree();
-    var h='<table class="tv-table tv-table-dense"><thead><tr><th class="tv-sticky-col">成果名称</th><th>项目</th><th>阶段</th><th>专业</th><th>版本</th><th>在线阅览</th>'+(writable?'<th>操作</th>':'')+'</tr></thead><tbody>';
-    if(!state.items.length)h+='<tr><td colspan="'+(writable?7:6)+'" class="tv-muted" style="text-align:center;padding:16px">暂无匹配的项目成果。</td></tr>';
-    state.items.forEach(function(r){
-      var attr=r.source_ref?(' data-preview-ref="'+esc(r.source_ref)+'" data-preview-title="'+esc(r.file_name)+'"'):'';
-      h+='<tr'+attr+'><td class="tv-sticky-col"><b>'+esc(r.file_name)+'</b></td><td>'+esc(r.project_name)+'</td><td><span class="tv-badge blue">'+esc(r.stage)+'</span></td>'
-        +'<td><span class="tv-badge">'+esc(r.discipline)+'</span></td><td class="tv-muted">'+esc(r.version_label||'-')+'</td><td>'+pvBtn(r.source_ref,r.file_name)+'</td>'
-        +(writable?'<td style="white-space:nowrap"><button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-dd-ed="'+esc(r.id)+'">编辑</button> <button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-dd-del="'+esc(r.id)+'">删除</button></td>':'')+'</tr>';
-    });
-    $('#ddBox',container).innerHTML=h+'</tbody></table>';
+    renderTree();renderTable();
   }
   var t=null;
   var qi=$('#ddQ',container);if(qi)qi.oninput=function(){clearTimeout(t);t=setTimeout(load,220)};
@@ -175,6 +185,7 @@ function deliverablesPanel(container,dept){
   var dd=$('#ddDisc',container);if(dd)dd.onchange=load;
   var add=$('#ddAdd',container);if(add)add.onclick=function(){delivModal(dept,null,load)};
   container.onclick=function(ev){
+    if(TV.tableSort&&TV.tableSort.handleClick(ev,renderTable))return;
     var nd=ev.target&&ev.target.closest?ev.target.closest('[data-dt-p]'):null;
     if(nd){state.proj=nd.getAttribute('data-dt-p')||'';state.stage=nd.getAttribute('data-dt-s')||'';if(ds)ds.value=state.stage;load();return}
     var ed=ev.target&&ev.target.closest?ev.target.closest('[data-dd-ed]'):null;

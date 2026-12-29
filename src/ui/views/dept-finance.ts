@@ -50,11 +50,14 @@ function renderBank(container){
   renderBankKpis(container);
   var box=$('#dfBankList',container);if(!box)return;
   if(bkState.loading){box.innerHTML='<p class="tv-muted" style="padding:14px">正在加载银行流水…</p>';return}
+  var tk='df_bank',spec={date:{type:'date',get:function(r){return r.tx_date||''}},party:{type:'text',get:function(r){return r.counterparty_name||''}},dir:{type:'text',get:function(r){return r.direction==='in'?'收入':'支出'}},amount:{type:'num',get:function(r){return Number(r.amount||0)}},st:{type:'text',get:function(r){return (BANK_STATUS[r.reconcile_status]&&BANK_STATUS[r.reconcile_status][1])||''}}};
+  var rows=TV.tableSort?TV.tableSort.sort(bkState.rows||[],tk,spec,'date','desc'):(bkState.rows||[]);
+  var th=function(ck,lb,cls,dd){return TV.tableSort?TV.tableSort.th(tk,ck,lb,cls,dd):'<th class="'+(cls||'')+'">'+esc(lb)+'</th>'};
   var h='<table class="tv-table tv-table-dense"><thead><tr>'
-    +'<th class="tv-sticky-col">交易日期</th><th>对方户名</th><th>摘要</th><th>方向</th><th class="num">金额</th>'
-    +'<th class="tv-col-sep">核销状态</th><th>操作</th></tr></thead><tbody>';
-  if(!bkState.rows.length){box.innerHTML=h+'<tr><td colspan="7" class="tv-muted" style="text-align:center;padding:18px">还没有银行流水记录，可在上方选择 CSV 或 XLSX 文件导入。</td></tr></tbody></table>';return}
-  box.innerHTML=h+bkState.rows.map(bankRowHtml).join('')+'</tbody></table>';
+    +th('date','交易日期','tv-sticky-col','desc')+th('party','对方户名')+'<th>摘要</th>'+th('dir','方向')+th('amount','金额','num')
+    +th('st','核销状态','tv-col-sep')+'<th>操作</th></tr></thead><tbody>';
+  if(!rows.length){box.innerHTML=h+'<tr><td colspan="7" class="tv-muted" style="text-align:center;padding:18px">还没有银行流水记录，可在上方选择 CSV 或 XLSX 文件导入。</td></tr></tbody></table>';return}
+  box.innerHTML=h+rows.map(bankRowHtml).join('')+'</tbody></table>';
 }
 async function loadBank(container){
   if(!canView())return;
@@ -130,6 +133,7 @@ function openBankPanel(container){
   var rf=$('#dfBankRefresh',container);if(rf)rf.onclick=function(){loadBank(container)};
   container.onclick=function(ev){
     var t=ev.target;if(!t||!t.closest)return;
+    if(TV.tableSort&&TV.tableSort.handleClick(ev,function(){renderBank(container)}))return;
     var candBtn=t.closest('[data-bk-cand]');if(candBtn){showCandidates(container,Number(candBtn.getAttribute('data-bk-cand')));return}
     if(t.closest('[data-bk-cand-close]')){var c=$('#dfBankCand',container);if(c)c.innerHTML='';return}
     var recBtn=t.closest('[data-bk-reconcile]');
@@ -184,11 +188,14 @@ function renderFees(container){
       +sum.map(function(s){return '<tr><td class="tv-sticky-col">'+fit(s.branch_name,{bold:true,maxW:200})+'</td><td class="num">'+esc(s.count||0)+'</td><td class="num">'+fmtMoney(s.receivable)+'</td><td class="num">'+fmtMoney(s.received)+'</td><td class="num" style="color:'+(Number(s.unpaid)>0?'var(--red)':'var(--green)')+'">'+fmtMoney(s.unpaid)+'</td></tr>'}).join('')
       +'</tbody></table></div>';
   }
+  var tk='df_fee',spec={branch:{type:'text',get:function(r){return r.branch_name||''}},period:{type:'text',get:function(r){return r.period_label||''}},recv:{type:'num',get:function(r){return Number(r.receivable_amount||0)}},got:{type:'num',get:function(r){return Number(r.received_amount||0)}},unpaid:{type:'num',get:function(r){return Number(r.receivable_amount||0)-Number(r.received_amount||0)}},due:{type:'date',get:function(r){return r.due_date||''}},st:{type:'text',get:function(r){return (FEE_STATUS[r.status]&&FEE_STATUS[r.status][1])||''}}};
+  var sRows=TV.tableSort?TV.tableSort.sort(rows,tk,spec,'due','desc'):rows;
+  var th=function(ck,lb,cls,dd){return TV.tableSort?TV.tableSort.th(tk,ck,lb,cls,dd):'<th class="'+(cls||'')+'">'+esc(lb)+'</th>'};
   h+='<table class="tv-table tv-table-dense"><thead><tr>'
-    +'<th class="tv-sticky-col">分公司</th><th>期次</th><th class="num tv-col-sep">应收</th><th class="num">实收</th>'
-    +'<th class="num">欠缴</th><th class="num">到期日</th><th>状态</th><th>操作</th></tr></thead><tbody>';
-  if(!rows.length)h+='<tr><td colspan="8" class="tv-muted" style="text-align:center;padding:18px">还没有分公司管理费记录，可点上方新增。</td></tr>';
-  else h+=rows.map(feeRowHtml).join('');
+    +th('branch','分公司','tv-sticky-col')+th('period','期次')+th('recv','应收','num tv-col-sep')+th('got','实收','num')
+    +th('unpaid','欠缴','num')+th('due','到期日','num','desc')+th('st','状态')+'<th>操作</th></tr></thead><tbody>';
+  if(!sRows.length)h+='<tr><td colspan="8" class="tv-muted" style="text-align:center;padding:18px">还没有分公司管理费记录，可点上方新增。</td></tr>';
+  else h+=sRows.map(feeRowHtml).join('');
   grid.innerHTML=h+'</tbody></table>';
 }
 async function loadFees(container){
@@ -242,6 +249,7 @@ function openBranchPanel(container){
   var rf=$('#dfFeeRefresh',container);if(rf)rf.onclick=function(){loadFees(container)};
   container.onclick=function(ev){
     var t=ev.target;if(!t||!t.closest)return;
+    if(TV.tableSort&&TV.tableSort.handleClick(ev,function(){renderFees(container)}))return;
     var eb=t.closest('[data-fee-edit]');if(eb){var row=feeState.rows.filter(function(x){return Number(x.id)===Number(eb.getAttribute('data-fee-edit'))})[0];if(row)feeModal(container,row);return}
     var db=t.closest('[data-fee-del]');
     if(db){

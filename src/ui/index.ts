@@ -5,6 +5,7 @@
 import { tokensCss } from './styles/tokens.js'
 import { componentsCss } from './styles/components.js'
 import { coreJs } from './kit/core.js'
+import { tableSortJs } from './kit/table-sort.js'
 import { registerAuthJs } from './kit/register-auth.js'
 import { iconsJs } from './kit/icons.js'
 import { themeNoFoucScript, themeToggleJs } from './kit/theme-toggle.js'
@@ -98,6 +99,7 @@ const BODY_HTML = String.raw`<body>
 const STATIC_APP_HTML = (() => {
   const rawJs = [
     coreJs,
+    tableSortJs,
     registerAuthJs,
     iconsJs,
     themeToggleJs,

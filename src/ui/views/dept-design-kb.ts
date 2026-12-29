@@ -47,13 +47,12 @@ function vendorsPanel(container,dept){
     +'<span style="flex:1"></span>'
     +(writable?'<button type="button" class="tv-btn tv-btn-primary tv-btn-sm" id="dvAdd">+ 新增委外</button>':'')
     +'</div><div id="dvBox" style="overflow-x:auto"></div>';
-  async function load(){
-    var q=$('#dvQ',container)?$('#dvQ',container).value.trim():'';
-    try{rows=(await TV.api('GET','/api/departments/'+dept.id+'/design-vendors'+(q?('?search='+encodeURIComponent(q)):'')))||[]}
-    catch(e){$('#dvBox',container).innerHTML='<p class="tv-error">'+esc(e.message||'加载失败')+'</p>';return}
-    var h='<table class="tv-table tv-table-dense"><thead><tr><th class="tv-sticky-col">姓名 / 团队</th><th>擅长专业</th><th>报价参考</th><th class="num">评分</th><th>联系方式</th><th>附件</th>'+(writable?'<th>操作</th>':'')+'</tr></thead><tbody>';
-    if(!rows.length)h+='<tr><td colspan="'+(writable?7:6)+'" class="tv-muted" style="text-align:center;padding:16px">暂无委外人员名录。</td></tr>';
-    rows.forEach(function(r){
+  function renderTable(){
+    var sRows=TV.tableSort?TV.tableSort.sort(rows,'dk_v',{name:{type:'text',get:function(r){return r.name||''}},spec:{type:'text',get:function(r){return r.specialties||''}},rating:{type:'num',get:function(r){return Number(r.rating||0)}},_latest:{type:'date',get:function(r){return r.updated_at||r.created_at||''}}},'_latest','desc'):rows;
+    var th=function(ck,lb,cls){return TV.tableSort?TV.tableSort.th('dk_v',ck,lb,cls):'<th class="'+(cls||'')+'">'+esc(lb)+'</th>'};
+    var h='<table class="tv-table tv-table-dense"><thead><tr>'+th('name','姓名 / 团队','tv-sticky-col')+th('spec','擅长专业')+'<th>报价参考</th>'+th('rating','评分','num')+'<th>联系方式</th><th>附件</th>'+(writable?'<th>操作</th>':'')+'</tr></thead><tbody>';
+    if(!sRows.length)h+='<tr><td colspan="'+(writable?7:6)+'" class="tv-muted" style="text-align:center;padding:16px">暂无委外人员名录。</td></tr>';
+    sRows.forEach(function(r){
       h+='<tr><td class="tv-sticky-col"><b>'+esc(r.name)+'</b></td><td>'+esc(r.specialties||'-')+'</td><td>'+esc(r.quote_ref||'-')+'</td>'
         +'<td class="num"><span class="tv-badge '+(Number(r.rating)>=4?'green':'blue')+'">'+Number(r.rating||0).toFixed(1)+' 分</span></td>'
         +'<td>'+esc(r.contact||'-')+'</td>'
@@ -62,9 +61,16 @@ function vendorsPanel(container,dept){
     });
     $('#dvBox',container).innerHTML=h+'</tbody></table>';
   }
+  async function load(){
+    var q=$('#dvQ',container)?$('#dvQ',container).value.trim():'';
+    try{rows=(await TV.api('GET','/api/departments/'+dept.id+'/design-vendors'+(q?('?search='+encodeURIComponent(q)):'')))||[]}
+    catch(e){$('#dvBox',container).innerHTML='<p class="tv-error">'+esc(e.message||'加载失败')+'</p>';return}
+    renderTable();
+  }
   var t=null;var qi=$('#dvQ',container);if(qi)qi.oninput=function(){clearTimeout(t);t=setTimeout(load,220)};
   var add=$('#dvAdd',container);if(add)add.onclick=function(){vendorModal(dept,null,load)};
   container.onclick=function(ev){
+    if(TV.tableSort&&TV.tableSort.handleClick(ev,renderTable))return;
     var ed=ev.target&&ev.target.closest?ev.target.closest('[data-dv-ed]'):null;
     if(ed){var r=rows.filter(function(x){return Number(x.id)===Number(ed.getAttribute('data-dv-ed'))})[0];if(r)vendorModal(dept,r,load);return}
     var dl=ev.target&&ev.target.closest?ev.target.closest('[data-dv-del]'):null;

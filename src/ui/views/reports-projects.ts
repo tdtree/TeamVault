@@ -63,12 +63,23 @@ function rpFilterTracks(rows, filter){
 }
 function rpProjTracksHtml(rows, filter, activePid){
   var list = rpFilterTracks(rows, filter);
+  var tk = 'rp_proj_t';
+  var spec = {
+    name: { type:'text', get:function(p){ return p.project_name || ''; } },
+    party: { type:'text', get:function(p){ return p.client_name || p.lead_owner || ''; } },
+    progress: { type:'num', get:function(p){ return Number(p.progress_pct || 0); } },
+    changes: { type:'num', get:function(p){ return Number(p.change_count || 0); } },
+    docs: { type:'num', get:function(p){ return Number(p.kb_doc_count || 0); } },
+    _latest: { type:'date', get:function(p){ return p.latest_change_date || p.updated_at || ''; } }
+  };
+  if(TV.tableSort) list = TV.tableSort.sort(list, tk, spec, '_latest', 'desc');
+  var th = function(ck, lb, cls){ return TV.tableSort ? TV.tableSort.th(tk, ck, lb, cls) : '<th class="' + (cls||'') + '">' + esc(lb) + '</th>'; };
   var h = '<table class="tv-table tv-table-dense"><thead><tr>'
-    + '<th class="tv-sticky-col">项目名称 / 编号</th><th>甲方与负责人</th><th>阶段与进度</th>'
+    + th('name', '项目名称 / 编号', 'tv-sticky-col') + th('party', '甲方与负责人') + th('progress', '阶段与进度')
     + '<th class="tv-col-sep">项目概况</th><th>甲方要求</th>'
-    + '<th class="tv-col-sep">中间变更</th>'
+    + th('changes', '中间变更', 'tv-col-sep')
     + '<th class="tv-col-sep">分包与人员安排</th>'
-    + '<th class="num tv-col-sep">关联文档</th><th>操作</th></tr></thead><tbody>';
+    + th('docs', '关联文档', 'num tv-col-sep') + '<th>操作</th></tr></thead><tbody>';
   if(!list.length){
     return h + '<tr><td colspan="9" class="tv-muted" style="text-align:center;padding:18px">暂无项目跟进档案，点击上方「+ 新建项目跟进」或「同步知识库提取」。</td></tr></tbody></table>';
   }
@@ -101,11 +112,21 @@ function rpProjTracksHtml(rows, filter, activePid){
 }
 function rpProjChangesHtml(rows){
   var list = Array.isArray(rows) ? rows : [];
+  var tk = 'rp_proj_chg';
+  var spec = {
+    project: { type:'text', get:function(c){ return c.project_name || ''; } },
+    batch: { type:'text', get:function(c){ return c.change_no || ''; } },
+    date: { type:'date', get:function(c){ return c.change_date || ''; } },
+    cost: { type:'num', get:function(c){ return Number(c.impact_amount || 0); } },
+    status: { type:'text', get:function(c){ return (RP_CHG_ST[c.status] && RP_CHG_ST[c.status][1]) || c.status || ''; } }
+  };
+  if(TV.tableSort) list = TV.tableSort.sort(list, tk, spec, 'date', 'desc');
+  var th = function(ck, lb, cls, dd){ return TV.tableSort ? TV.tableSort.th(tk, ck, lb, cls, dd) : '<th class="' + (cls||'') + '">' + esc(lb) + '</th>'; };
   var h = '<table class="tv-table tv-table-dense"><thead><tr>'
-    + '<th class="tv-sticky-col">所属项目</th><th>变更批次</th><th class="num">日期</th><th>提出方</th>'
+    + th('project', '所属项目', 'tv-sticky-col') + th('batch', '变更批次') + th('date', '日期', 'num', 'desc') + '<th>提出方</th>'
     + '<th class="tv-col-sep">变更内容摘要</th><th>甲方要求变化</th>'
-    + '<th class="tv-col-sep">工期影响</th><th class="num">造价增减</th>'
-    + '<th class="tv-col-sep">状态 / 原件</th></tr></thead><tbody>';
+    + '<th class="tv-col-sep">工期影响</th>' + th('cost', '造价增减', 'num')
+    + th('status', '状态 / 原件', 'tv-col-sep') + '</tr></thead><tbody>';
   if(!list.length){
     return h + '<tr><td colspan="9" class="tv-muted" style="text-align:center;padding:18px">暂无项目变更记录，点击上方「+ 记录变更」添加。</td></tr></tbody></table>';
   }
@@ -132,11 +153,22 @@ function rpProjStaffingHtml(rows, filter){
   var list = Array.isArray(rows) ? rows : [];
   if(filter === 'has_sub') list = list.filter(function(s){ return s.kind === 'subcontract'; });
   var showMoney = rpCanFinance();
+  var tk = 'rp_proj_stf';
+  var spec = {
+    project: { type:'text', get:function(s){ return s.project_name || ''; } },
+    person: { type:'text', get:function(s){ return s.person_or_vendor || ''; } },
+    kind: { type:'text', get:function(s){ return s.kind === 'subcontract' ? '委外分包' : '内部排期'; } },
+    schedule: { type:'date', get:function(s){ return s.schedule || ''; } },
+    amount: { type:'num', get:function(s){ return s.subcontract_amount != null ? Number(s.subcontract_amount) : null; } },
+    status: { type:'text', get:function(s){ return s.status || ''; } }
+  };
+  if(TV.tableSort) list = TV.tableSort.sort(list, tk, spec, 'schedule', 'desc');
+  var th = function(ck, lb, cls, dd){ return TV.tableSort ? TV.tableSort.th(tk, ck, lb, cls, dd) : '<th class="' + (cls||'') + '">' + esc(lb) + '</th>'; };
   var h = '<table class="tv-table tv-table-dense"><thead><tr>'
-    + '<th class="tv-sticky-col">所属项目</th><th>人员 / 分包单位</th><th>类型</th>'
-    + '<th class="tv-col-sep">专业与分工内容</th><th>周期</th>'
-    + (showMoney ? '<th class="num tv-col-sep">分包金额 / 受票</th>' : '')
-    + '<th class="tv-col-sep">状态</th></tr></thead><tbody>';
+    + th('project', '所属项目', 'tv-sticky-col') + th('person', '人员 / 分包单位') + th('kind', '类型')
+    + '<th class="tv-col-sep">专业与分工内容</th>' + th('schedule', '周期', '', 'desc')
+    + (showMoney ? th('amount', '分包金额 / 受票', 'num tv-col-sep') : '')
+    + th('status', '状态', 'tv-col-sep') + '</tr></thead><tbody>';
   if(!list.length){
     return h + '<tr><td colspan="' + (showMoney ? 7 : 6) + '" class="tv-muted" style="text-align:center;padding:18px">暂无人员排期与委外分包记录。</td></tr></tbody></table>';
   }
@@ -165,11 +197,21 @@ function rpBizOpsHtml(hub, filter){
   }
   var h = '<div style="display:grid;gap:8px;padding:6px">';
   if(filter !== 'exp_warn'){
+    var qtk = 'rp_biz_q';
+    var qspec = {
+      customer: { type:'text', get:function(q){ return q.customer_name || ''; } },
+      project: { type:'text', get:function(q){ return q.project_or_product || ''; } },
+      amount: { type:'num', get:function(q){ return Number(q.amount || 0); } },
+      date: { type:'date', get:function(q){ return q.quoted_date || ''; } },
+      owner: { type:'text', get:function(q){ return q.owner_name || ''; } }
+    };
+    var qList = TV.tableSort ? TV.tableSort.sort(quotes, qtk, qspec, 'date', 'desc') : quotes;
+    var qth = function(ck, lb, cls, dd){ return TV.tableSort ? TV.tableSort.th(qtk, ck, lb, cls, dd) : '<th class="' + (cls||'') + '">' + esc(lb) + '</th>'; };
     h += '<div style="border:1px solid var(--border);border-radius:var(--radius-sm);overflow:hidden">'
-      + '<div style="padding:4px 8px;background:var(--surface-2);font-weight:600;font-size:12px;border-bottom:1px solid var(--border)">商务报价动态（' + quotes.length + '）</div>'
-      + '<table class="tv-table tv-table-dense"><thead><tr><th class="tv-sticky-col">客户名称</th><th>项目 / 产品</th><th class="num">报价金额</th><th class="num">报价日期</th><th>负责人</th><th>说明</th></tr></thead><tbody>';
-    if(!quotes.length) h += '<tr><td colspan="6" class="tv-muted" style="text-align:center;padding:12px">暂无报价记录。</td></tr>';
-    else quotes.slice(0, 60).forEach(function(q){
+      + '<div style="padding:4px 8px;background:var(--surface-2);font-weight:600;font-size:12px;border-bottom:1px solid var(--border)">商务报价动态（' + qList.length + '）</div>'
+      + '<table class="tv-table tv-table-dense"><thead><tr>' + qth('customer', '客户名称', 'tv-sticky-col') + qth('project', '项目 / 产品') + qth('amount', '报价金额', 'num') + qth('date', '报价日期', 'num', 'desc') + qth('owner', '负责人') + '<th>说明</th></tr></thead><tbody>';
+    if(!qList.length) h += '<tr><td colspan="6" class="tv-muted" style="text-align:center;padding:12px">暂无报价记录。</td></tr>';
+    else qList.slice(0, 60).forEach(function(q){
       h += '<tr><td class="tv-sticky-col">' + TV.fitTextHtml(q.customer_name, { bold:true, maxW:200 }) + '</td>'
         + '<td>' + TV.fitTextHtml(q.project_or_product, { maxW:240 }) + '</td>'
         + '<td class="num">' + rpMoney(q.amount) + '</td>'
@@ -182,9 +224,19 @@ function rpBizOpsHtml(hub, filter){
   if(filter !== 'biz_quotes'){
     var merged = certs.map(function(c){ return { name:c.cert_name, cat:c.cert_category || '企业证照', expire:c.expire_date, days:c.days_left, owner:c.holder_entity || '', status:c.status }; })
       .concat(staff.map(function(s){ return { name:s.person_name + (s.specialty ? (' · ' + s.specialty) : ''), cat:'注册人员', expire:s.contract_end || s.continuing_edu_due, days:s.days_left, owner:s.reg_unit || '', status:s.status }; }));
+    var etk = 'rp_biz_e';
+    var espec = {
+      name: { type:'text', get:function(x){ return x.name || ''; } },
+      cat: { type:'text', get:function(x){ return x.cat || ''; } },
+      expire: { type:'date', get:function(x){ return x.expire || ''; } },
+      days: { type:'num', get:function(x){ return x.days != null ? Number(x.days) : null; } },
+      status: { type:'text', get:function(x){ return x.status || ''; } }
+    };
+    if(TV.tableSort) merged = TV.tableSort.sort(merged, etk, espec, 'expire', 'desc');
+    var eth = function(ck, lb, cls, dd){ return TV.tableSort ? TV.tableSort.th(etk, ck, lb, cls, dd) : '<th class="' + (cls||'') + '">' + esc(lb) + '</th>'; };
     h += '<div style="border:1px solid var(--border);border-radius:var(--radius-sm);overflow:hidden">'
       + '<div style="padding:4px 8px;background:var(--surface-2);font-weight:600;font-size:12px;border-bottom:1px solid var(--border)">企业资质与注册人员到期速览（' + merged.length + '）</div>'
-      + '<table class="tv-table tv-table-dense"><thead><tr><th class="tv-sticky-col">证照 / 注册人员</th><th>类别</th><th class="num">到期日期</th><th class="num">剩余天数</th><th>主体 / 单位</th><th>状态</th></tr></thead><tbody>';
+      + '<table class="tv-table tv-table-dense"><thead><tr>' + eth('name', '证照 / 注册人员', 'tv-sticky-col') + eth('cat', '类别') + eth('expire', '到期日期', 'num', 'desc') + eth('days', '剩余天数', 'num') + '<th>主体 / 单位</th>' + eth('status', '状态') + '</tr></thead><tbody>';
     if(!merged.length) h += '<tr><td colspan="6" class="tv-muted" style="text-align:center;padding:12px">暂无到期记录或当前账号未授权证照板块。</td></tr>';
     else merged.slice(0, 80).forEach(function(x){
       var d = x.days != null ? Number(x.days) : NaN;

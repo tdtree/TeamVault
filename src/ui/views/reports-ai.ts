@@ -147,6 +147,26 @@ function rpAiBoardKpisHtml(board, filter){
     + '<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-rp-aiboard-edit="' + esc(board.id) + '">调结构与技能</button>';
   return h;
 }
+function rpAiRowLatestDate(row, dateCols){
+  var best = '';
+  var rd = (row && row.row_data) || {};
+  (dateCols || []).forEach(function(ck){
+    var v = String(rd[ck] || '').trim().slice(0, 19);
+    if(/^\d{4}[-/.]\d{1,2}[-/.]\d{1,2}/.test(v) && v > best) best = v;
+  });
+  var tl = (row && Array.isArray(row.timeline) && row.timeline[0]) || null;
+  if(tl && tl.date){
+    var tv = String(tl.date).trim().slice(0, 19);
+    if(/^\d{4}[-/.]\d{1,2}[-/.]\d{1,2}/.test(tv) && tv > best) best = tv;
+  }
+  return best || (row && row.updated_at ? Number(row.updated_at) : '');
+}
+function rpAiIsSortable(c){
+  var t = (c && c.type) || 'text';
+  if(t === 'long_text' || t === 'link_ref' || t === 'list') return false;
+  if(t === 'text' && !c.primary) return false;
+  return true;
+}
 function rpAiBoardHtml(board, filter, activeRowId){
   var cols = Array.isArray(board.columns) ? board.columns : [];
   var allRows = Array.isArray(board.rows) ? board.rows : [];
@@ -156,6 +176,25 @@ function rpAiBoardHtml(board, filter, activeRowId){
     if(filter === 'ai_locked') return Array.isArray(r.human_locked_fields) && r.human_locked_fields.length > 0;
     return true;
   });
+  var tk = 'rp_ai_' + board.id;
+  var dateCols = cols.filter(function(c){ return c.type === 'date'; }).map(function(c){ return c.key; });
+  var defCol = '_latest';
+  if(dateCols.length && rows.length){
+    var hitCnt = rows.filter(function(r){ return String(((r.row_data||{})[dateCols[0]]) || '').trim() !== ''; }).length;
+    if(hitCnt * 2 >= rows.length) defCol = dateCols[0];
+  }
+  var spec = {
+    _latest: { type:'date', get:function(r){ return rpAiRowLatestDate(r, dateCols); } },
+    _tl: { type:'num', get:function(r){ return Array.isArray(r.timeline) ? r.timeline.length : 0; } },
+    _ver: { type:'text', get:function(r){ return r.verification_status || ''; } }
+  };
+  cols.forEach(function(c){
+    if(!rpAiIsSortable(c)) return;
+    var t = c.type || 'text';
+    var st = (t === 'money' || t === 'count' || t === 'percent') ? 'num' : (t === 'date' ? 'date' : 'text');
+    spec[c.key] = { type: st, get: function(r){ return (r.row_data || {})[c.key]; } };
+  });
+  if(TV.tableSort) rows = TV.tableSort.sort(rows, tk, spec, defCol, 'desc');
   var sm = board.summary || {};
   var sumBar = '';
   if(sm.headline || sm.summary_md){
@@ -169,9 +208,12 @@ function rpAiBoardHtml(board, filter, activeRowId){
   var h = sumBar + '<table class="tv-table tv-table-dense"><thead><tr>'
     + cols.map(function(c, idx){
       var cls = (idx === 0 ? 'tv-sticky-col' : '') + (c.type === 'money' || c.type === 'count' ? ' num' : '');
+      if(TV.tableSort && rpAiIsSortable(c)) return TV.tableSort.th(tk, c.key, c.label, cls, c.key === defCol ? 'desc' : '');
       return '<th class="' + cls.trim() + '">' + esc(c.label) + '</th>';
     }).join('')
-    + '<th class="num tv-col-sep">时间线</th><th>核验</th><th class="tv-col-sep">原件 / 纠偏</th></tr></thead><tbody>';
+    + (TV.tableSort ? TV.tableSort.th(tk, '_tl', '时间线', 'num tv-col-sep', defCol === '_latest' ? '' : '') : '<th class="num tv-col-sep">时间线</th>')
+    + (TV.tableSort ? TV.tableSort.th(tk, '_ver', '核验', '', '') : '<th>核验</th>')
+    + '<th class="tv-col-sep">原件 / 纠偏</th></tr></thead><tbody>';
   if(!rows.length){
     return h + '<tr><td colspan="' + (cols.length + 3) + '" class="tv-muted" style="text-align:center;padding:18px">当前报表暂无匹配记录，可点击上方「重抽本表」或检查知识库分类纠偏。</td></tr></tbody></table>';
   }

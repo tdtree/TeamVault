@@ -816,7 +816,11 @@ JSON 格式：
 
       stateUpsert.run(doc.id, board.id, doc.content_hash, board.schema_hash, skillHash, rowCount > 0 ? 'extracted' : 'skipped', rowCount, res.value.skip_reason || '', Date.now())
     } catch (err: any) {
-      stateUpsert.run(doc.id, board.id, doc.content_hash, board.schema_hash, skillHash, 'failed', 0, String(err?.message ?? err).slice(0, 200), Date.now())
+      const em = String(err?.message ?? err)
+      stateUpsert.run(doc.id, board.id, doc.content_hash, board.schema_hash, skillHash, 'failed', 0, em.slice(0, 200), Date.now())
+      if (/routing_cooldown/i.test(em)) {
+        throw new Error(`上游模型限流冷却中，已中止本轮剩余抽取：${em.slice(0, 140)}`)
+      }
     }
   }
   return affectedBoardIds
@@ -933,7 +937,11 @@ JSON 格式：{"headline":"一句话核心结论(<=36字)","summary_md":"2-4句�
       )
       stats.summarizedBoards++
       boardDigests.push(`- 《${board.name}》(${rows.length}条)：${summary.headline}${summary.key_risks.length ? `；风险${summary.key_risks.length}项` : ''}`)
-    } catch {
+    } catch (err: any) {
+      const em = String(err?.message ?? err)
+      if (/routing_cooldown/i.test(em)) {
+        throw new Error(`上游模型限流冷却中，已中止本轮剩余摘要：${em.slice(0, 140)}`)
+      }
       /* 单表摘要失败不阻断全局 */
     }
   }

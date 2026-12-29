@@ -170,6 +170,7 @@ async function ctRenderView(root){
   if(grid)grid.onclick=function(ev){
     var t=ev.target;if(!t||!t.closest)return;
     if(t.closest('[data-preview-open]'))return;
+    if(TV.tableSort&&TV.tableSort.handleClick(ev,ctRenderSheet))return;
     var msp=t.closest('[data-wb-mspaid]');
     if(msp){
       var mid=Number(msp.getAttribute('data-wb-mspaid'));

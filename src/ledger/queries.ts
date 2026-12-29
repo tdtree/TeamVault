@@ -531,7 +531,7 @@ export function listExpirations(db: Db, opts: ExpirationQueryOptions = {}): Expi
     .prepare(
       `SELECT *, CAST(julianday(expire_date) - julianday(?) AS INTEGER) AS days_left
        FROM expirations ${where}
-       ORDER BY expire_date ASC, id ASC LIMIT ? OFFSET ?`,
+       ORDER BY (expire_date = '') ASC, expire_date DESC, id DESC LIMIT ? OFFSET ?`,
     )
     .all(today, ...params, limit, offset) as ExpirationWithDays[]
 }

@@ -42,12 +42,15 @@ function ctFit(txt,opts){
   if(TV.fitTextHtml)return TV.fitTextHtml(txt,opts||{});
   return esc(txt||'-');
 }
+function ctTh(tk,ck,lb,cls,dd){return TV.tableSort?TV.tableSort.th(tk,ck,lb,cls,dd):'<th class="'+(cls||'')+'">'+esc(lb)+'</th>';}
+function ctSort(rows,tk,spec,dc){return TV.tableSort?TV.tableSort.sort(rows,tk,spec,dc,'desc'):(Array.isArray(rows)?rows:[]);}
 function ctSheet1Html(){
-  var rows=ctState.wb.summary||[];
+  var tk='ct_s1',spec={name:{type:'text',get:function(c){return c.project_name||c.contract_no||''}},customer:{type:'text',get:function(c){return c.customer_name||''}},date:{type:'date',get:function(c){return c.sign_date||''}},total:{type:'num',get:function(c){return Number(c.total_amount||0)}},pct:{type:'num',get:function(c){return Number(c.paid_percent||0)}},paid:{type:'num',get:function(c){return Number(c.paid_amount||0)}},unpaid:{type:'num',get:function(c){return Number(c.unpaid_amount||0)}},inv:{type:'num',get:function(c){return Number(c.invoiced_amount||0)}},sub:{type:'num',get:function(c){return Number(c.subcontract_amount||0)}},st:{type:'text',get:function(c){return CT_STATUS_LABEL[c.status]||c.status||''}}};
+  var rows=ctSort(ctState.wb.summary||[],tk,spec,'date');
   var h='<table class="tv-table tv-table-dense"><thead><tr>'
-    +'<th class="tv-sticky-col">项目名称</th><th>合同编号</th><th>客户</th><th>签署时间</th>'
-    +'<th class="num tv-col-sep">合同金额</th><th>付款进度</th><th class="num">累计已收款</th>'
-    +'<th class="num">未收余额</th><th class="num tv-col-sep">累计已开票</th><th class="num">委外分包总额</th><th>状态</th></tr></thead><tbody>';
+    +ctTh(tk,'name','项目名称','tv-sticky-col')+'<th>合同编号</th>'+ctTh(tk,'customer','客户')+ctTh(tk,'date','签署时间','','desc')
+    +ctTh(tk,'total','合同金额','num tv-col-sep')+ctTh(tk,'pct','付款进度')+ctTh(tk,'paid','累计已收款','num')
+    +ctTh(tk,'unpaid','未收余额','num')+ctTh(tk,'inv','累计已开票','num tv-col-sep')+ctTh(tk,'sub','委外分包总额','num')+ctTh(tk,'st','状态')+'</tr></thead><tbody>';
   if(!rows.length)return h+'<tr><td colspan="11" class="tv-muted" style="text-align:center;padding:18px">暂无符合条件的合同，点右上角「+ 新增合同」。</td></tr></tbody></table>';
   rows.forEach(function(c){
     var sel=Number(ctState.activeCid)===Number(c.id);
@@ -74,16 +77,18 @@ function ctSheetProjectsHtml(){
   var map={},order=[];
   (ctState.wb.summary||[]).forEach(function(c){
     var key=String(c.project_name||c.contract_no||('合同#'+c.id)).trim();
-    if(!map[key]){map[key]={name:key,customer:c.customer_name||'-',cnt:0,total:0,paid:0,unpaid:0,invoiced:0,sub:0,cid:c.id};order.push(key)}
-    var g=map[key];g.cnt++;g.total+=Number(c.total_amount||0);g.paid+=Number(c.paid_amount||0);g.unpaid+=Number(c.unpaid_amount||0);g.invoiced+=Number(c.invoiced_amount||0);g.sub+=Number(c.subcontract_amount||0);
+    if(!map[key]){map[key]={name:key,customer:c.customer_name||'-',cnt:0,total:0,paid:0,unpaid:0,invoiced:0,sub:0,cid:c.id,latest:c.sign_date||'',id:c.id};order.push(key)}
+    var g=map[key];g.cnt++;g.total+=Number(c.total_amount||0);g.paid+=Number(c.paid_amount||0);g.unpaid+=Number(c.unpaid_amount||0);g.invoiced+=Number(c.invoiced_amount||0);g.sub+=Number(c.subcontract_amount||0);if((c.sign_date||'')>g.latest)g.latest=c.sign_date||'';if(Number(c.id)>Number(g.id))g.id=c.id;
   });
+  var tk='ct_sp',spec={name:{type:'text',get:function(g){return g.name}},customer:{type:'text',get:function(g){return g.customer}},cnt:{type:'num',get:function(g){return g.cnt}},total:{type:'num',get:function(g){return g.total}},pct:{type:'num',get:function(g){return g.total>0?g.paid/g.total*100:0}},paid:{type:'num',get:function(g){return g.paid}},unpaid:{type:'num',get:function(g){return g.unpaid}},inv:{type:'num',get:function(g){return g.invoiced}},sub:{type:'num',get:function(g){return g.sub}},margin:{type:'num',get:function(g){return g.total-g.sub}},_latest:{type:'date',get:function(g){return g.latest}}};
+  var list=ctSort(order.map(function(k){return map[k]}),tk,spec,'_latest');
   var h='<table class="tv-table tv-table-dense"><thead><tr>'
-    +'<th class="tv-sticky-col">项目名称</th><th>客户</th><th class="num">合同数</th>'
-    +'<th class="num">合同总额</th><th>回款率</th><th class="num">累计已收款</th>'
-    +'<th class="num">未收余额</th><th class="num">累计开票</th><th class="num">分包成本</th><th class="num">合同毛利参考</th></tr></thead><tbody>';
-  if(!order.length)return h+'<tr><td colspan="10" class="tv-muted" style="text-align:center;padding:18px">暂无项目汇总数据。</td></tr></tbody></table>';
-  order.forEach(function(k){
-    var g=map[k],pct=g.total>0?Math.max(0,Math.min(100,Math.round(g.paid/g.total*100))):0,margin=g.total-g.sub;
+    +ctTh(tk,'name','项目名称','tv-sticky-col')+ctTh(tk,'customer','客户')+ctTh(tk,'cnt','合同数','num')
+    +ctTh(tk,'total','合同总额','num')+ctTh(tk,'pct','回款率')+ctTh(tk,'paid','累计已收款','num')
+    +ctTh(tk,'unpaid','未收余额','num')+ctTh(tk,'inv','累计开票','num')+ctTh(tk,'sub','分包成本','num')+ctTh(tk,'margin','合同毛利参考','num')+'</tr></thead><tbody>';
+  if(!list.length)return h+'<tr><td colspan="10" class="tv-muted" style="text-align:center;padding:18px">暂无项目汇总数据。</td></tr></tbody></table>';
+  list.forEach(function(g){
+    var pct=g.total>0?Math.max(0,Math.min(100,Math.round(g.paid/g.total*100))):0,margin=g.total-g.sub;
     h+='<tr class="tv-wb-row-click" data-wb-cid="'+esc(g.cid)+'">'
       +'<td class="tv-sticky-col">'+ctFit(g.name,{bold:true,maxW:240})+'</td><td>'+ctFit(g.customer,{maxW:190})+'</td><td class="num">'+g.cnt+'</td>'
       +'<td class="num">'+money(g.total)+'</td>'
@@ -95,10 +100,11 @@ function ctSheetProjectsHtml(){
   return h+'</tbody></table>';
 }
 function ctSheet2Html(){
-  var rows=ctState.wb.milestones||[];
+  var tk='ct_s2',spec={project:{type:'text',get:function(m){return m.project_name||m.contract_no||''}},stage:{type:'text',get:function(m){return m.stage_name||''}},planned:{type:'num',get:function(m){return Number(m.planned_amount||0)}},actual:{type:'num',get:function(m){return Number(m.actual_amount!=null?m.actual_amount:(m.status==='paid'?m.planned_amount:0))}},date:{type:'date',get:function(m){return m.paid_date||m.due_date||''}},st:{type:'text',get:function(m){return ctMsLabel(m.status||'pending')}}};
+  var rows=ctSort(ctState.wb.milestones||[],tk,spec,'date');
   var h='<table class="tv-table tv-table-dense"><thead><tr>'
-    +'<th class="tv-sticky-col">关联项目</th><th>节点名称</th><th class="num">约定比例 / 金额</th>'
-    +'<th class="num">实际收款</th><th class="num">收款日期</th><th>节点状态</th><th>回单附件</th><th>操作</th></tr></thead><tbody>';
+    +ctTh(tk,'project','关联项目','tv-sticky-col')+ctTh(tk,'stage','节点名称')+ctTh(tk,'planned','约定比例 / 金额','num')
+    +ctTh(tk,'actual','实际收款','num')+ctTh(tk,'date','收款日期','num','desc')+ctTh(tk,'st','节点状态')+'<th>回单附件</th><th>操作</th></tr></thead><tbody>';
   if(!rows.length)return h+'<tr><td colspan="8" class="tv-muted" style="text-align:center;padding:18px">暂无收款与付款节点。</td></tr></tbody></table>';
   rows.forEach(function(m){
     var st=m.status||'pending';
@@ -116,10 +122,11 @@ function ctSheet2Html(){
   return h+'</tbody></table>';
 }
 function ctSheet3Html(){
-  var rows=ctState.wb.invoices||[];
+  var tk='ct_s3',spec={project:{type:'text',get:function(x){return x.project_name||x.contract_no||''}},date:{type:'date',get:function(x){return x.issue_date||''}},no:{type:'text',get:function(x){return x.invoice_no||''}},amount:{type:'num',get:function(x){return Number(x.amount||0)}},buyer:{type:'text',get:function(x){return x.buyer_name||''}},st:{type:'text',get:function(x){return ctInvLabel(x.status||'valid')}}};
+  var rows=ctSort(ctState.wb.invoices||[],tk,spec,'date');
   var h='<table class="tv-table tv-table-dense"><thead><tr>'
-    +'<th class="tv-sticky-col">关联项目</th><th class="num">开票日期</th><th>发票号码</th>'
-    +'<th class="num">开票金额</th><th>票种 / 税率</th><th>购方名称</th><th>状态</th><th>发票附件</th><th>操作</th></tr></thead><tbody>';
+    +ctTh(tk,'project','关联项目','tv-sticky-col')+ctTh(tk,'date','开票日期','num','desc')+ctTh(tk,'no','发票号码')
+    +ctTh(tk,'amount','开票金额','num')+'<th>票种 / 税率</th>'+ctTh(tk,'buyer','购方名称')+ctTh(tk,'st','状态')+'<th>发票附件</th><th>操作</th></tr></thead><tbody>';
   if(!rows.length)return h+'<tr><td colspan="9" class="tv-muted" style="text-align:center;padding:18px">暂无销项发票记录。</td></tr></tbody></table>';
   rows.forEach(function(inv){
     var st=inv.status||'valid';
@@ -137,11 +144,12 @@ function ctSheet3Html(){
   return h+'</tbody></table>';
 }
 function ctSheet4Html(){
-  var rows=ctState.wb.subcontracts||[];
+  var tk='ct_s4',spec={project:{type:'text',get:function(s){return s.project_name||s.contract_no||''}},vendor:{type:'text',get:function(s){return s.vendor_name||''}},amount:{type:'num',get:function(s){return Number(s.subcontract_amount||0)}},paid:{type:'num',get:function(s){return Number(s.paid_amount||0)}},inv:{type:'num',get:function(s){return Number(s.invoiced_amount||0)}},st:{type:'text',get:function(s){return (CT_SUB_STATUS[s.status]&&CT_SUB_STATUS[s.status][1])||s.status||''}},_latest:{type:'date',get:function(s){return s.updated_at||s.created_at||''}}};
+  var rows=ctSort(ctState.wb.subcontracts||[],tk,spec,'_latest');
   var h='<table class="tv-table tv-table-dense"><thead><tr>'
-    +'<th class="tv-sticky-col">关联项目</th><th>委外 / 分包单位</th><th>合同内容 / 专业</th>'
-    +'<th class="num">分包金额</th><th class="num">已付分包款</th><th class="num">已收进项票 / 缺票</th>'
-    +'<th>状态</th><th>附件</th><th>操作</th></tr></thead><tbody>';
+    +ctTh(tk,'project','关联项目','tv-sticky-col')+ctTh(tk,'vendor','委外 / 分包单位')+'<th>合同内容 / 专业</th>'
+    +ctTh(tk,'amount','分包金额','num')+ctTh(tk,'paid','已付分包款','num')+ctTh(tk,'inv','已收进项票 / 缺票','num')
+    +ctTh(tk,'st','状态')+'<th>附件</th><th>操作</th></tr></thead><tbody>';
   if(!rows.length)return h+'<tr><td colspan="9" class="tv-muted" style="text-align:center;padding:18px">暂无委外分包记录，点右上角「+ 新增分包」。</td></tr></tbody></table>';
   rows.forEach(function(s){
     var st=CT_SUB_STATUS[s.status]||['blue','执行中'];
@@ -160,11 +168,12 @@ function ctSheet4Html(){
   return h+'</tbody></table>';
 }
 function ctSheetDepositsHtml(){
-  var rows=ctState.wb.deposits||[];
+  var tk='ct_sd',spec={project:{type:'text',get:function(d){return d.project_name||d.contract_no||''}},type:{type:'text',get:function(d){return d.deposit_type||''}},paid:{type:'num',get:function(d){return Number(d.paid_amount!=null?d.paid_amount:(d.amount||0))}},pdate:{type:'date',get:function(d){return d.paid_date||''}},due:{type:'date',get:function(d){return d.expected_return_date||''}},ret:{type:'num',get:function(d){return Number(d.returned_amount||0)}},unret:{type:'num',get:function(d){return d.status==='forfeited'?0:Math.max(0,Number(d.unreturned_amount!=null?d.unreturned_amount:(Number(d.paid_amount||0)-Number(d.returned_amount||0))))}},st:{type:'text',get:function(d){return d.status||''}}};
+  var rows=ctSort(ctState.wb.deposits||[],tk,spec,'pdate');
   var h='<table class="tv-table tv-table-dense"><thead><tr>'
-    +'<th class="tv-sticky-col">项目 / 关联合同</th><th>保证金类型</th><th>收款单位</th>'
-    +'<th class="num tv-col-sep">缴纳金额</th><th class="num">缴纳日期</th><th>预计退回 / 条件</th>'
-    +'<th class="num tv-col-sep">已退金额</th><th class="num">未退余额</th><th>状态</th><th>操作</th></tr></thead><tbody>';
+    +ctTh(tk,'project','项目 / 关联合同','tv-sticky-col')+ctTh(tk,'type','保证金类型')+'<th>收款单位</th>'
+    +ctTh(tk,'paid','缴纳金额','num tv-col-sep')+ctTh(tk,'pdate','缴纳日期','num','desc')+ctTh(tk,'due','预计退回 / 条件')
+    +ctTh(tk,'ret','已退金额','num tv-col-sep')+ctTh(tk,'unret','未退余额','num')+ctTh(tk,'st','状态')+'<th>操作</th></tr></thead><tbody>';
   if(!rows.length)return h+'<tr><td colspan="10" class="tv-muted" style="text-align:center;padding:18px">暂无保证金记录，点上方「+ 登记保证金」新增。</td></tr></tbody></table>';
   rows.forEach(function(d){
     var paid=Number(d.paid_amount!=null?d.paid_amount:(d.amount||0));

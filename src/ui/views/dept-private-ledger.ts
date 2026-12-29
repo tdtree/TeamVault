@@ -50,10 +50,12 @@ function openPicker(spaces,cb){
   };
 }
 function entriesHtml(dept){
-  var rows=pl.wb.entries||[],writable=canWrite(dept);
+  var writable=canWrite(dept),tk='pl_ent',spec={date:{type:'date',get:function(r){return r.entry_date||''}},dir:{type:'text',get:function(r){return r.direction==='in'?'收入':'支出'}},acc:{type:'text',get:function(r){return r.account_name||''}},cat:{type:'text',get:function(r){return r.category||''}},amount:{type:'num',get:function(r){return Number(r.amount||0)}},tag:{type:'text',get:function(r){return r.project_tag||''}}};
+  var rows=TV.tableSort?TV.tableSort.sort(pl.wb.entries||[],tk,spec,'date','desc'):(pl.wb.entries||[]);
+  var th=function(ck,lb,cls,dd){return TV.tableSort?TV.tableSort.th(tk,ck,lb,cls,dd):'<th class="'+(cls||'')+'">'+esc(lb)+'</th>'};
   var h='<table class="tv-table tv-table-dense"><thead><tr>'
-    +'<th class="tv-sticky-col">日期</th><th>收支类型</th><th>账户</th><th>分类</th><th class="num">金额</th>'
-    +'<th>经手人 / 对方</th><th>事由</th><th>所属项目 / 标签</th><th>凭证附件</th>'
+    +th('date','日期','tv-sticky-col','desc')+th('dir','收支类型')+th('acc','账户')+th('cat','分类')+th('amount','金额','num')
+    +'<th>经手人 / 对方</th><th>事由</th>'+th('tag','所属项目 / 标签')+'<th>凭证附件</th>'
     +(writable?'<th>操作</th>':'')+'</tr></thead><tbody>';
   if(!rows.length)return h+'<tr><td colspan="'+(writable?10:9)+'" class="tv-muted" style="text-align:center;padding:18px">暂无私账流水记录。</td></tr></tbody></table>';
   rows.forEach(function(r){
@@ -73,10 +75,12 @@ function entriesHtml(dept){
   return h+'</tbody></table>';
 }
 function accountsHtml(){
-  var rows=pl.wb.accounts||[];
+  var tk='pl_acc',spec={name:{type:'text',get:function(a){return a.account_name||''}},in:{type:'num',get:function(a){return Number(a.total_in||0)}},out:{type:'num',get:function(a){return Number(a.total_out||0)}},bal:{type:'num',get:function(a){return Number(a.balance||0)}},cnt:{type:'num',get:function(a){return Number(a.entry_count||0)}}};
+  var rows=TV.tableSort?TV.tableSort.sort(pl.wb.accounts||[],tk,spec,'bal','desc'):(pl.wb.accounts||[]);
+  var th=function(ck,lb,cls,dd){return TV.tableSort?TV.tableSort.th(tk,ck,lb,cls,dd):'<th class="'+(cls||'')+'">'+esc(lb)+'</th>'};
   var h='<table class="tv-table tv-table-dense"><thead><tr>'
-    +'<th class="tv-sticky-col">账户名称</th><th class="num">累计收入</th><th class="num">累计支出</th>'
-    +'<th class="num">当前余额</th><th class="num">流水笔数</th></tr></thead><tbody>';
+    +th('name','账户名称','tv-sticky-col')+th('in','累计收入','num')+th('out','累计支出','num')
+    +th('bal','当前余额','num','desc')+th('cnt','流水笔数','num')+'</tr></thead><tbody>';
   if(!rows.length)return h+'<tr><td colspan="5" class="tv-muted" style="text-align:center;padding:18px">暂无账户汇总数据。</td></tr></tbody></table>';
   rows.forEach(function(a){
     var bal=Number(a.balance)||0;
@@ -89,12 +93,14 @@ function accountsHtml(){
   return h+'</tbody></table>';
 }
 function categoriesHtml(){
-  var rows=pl.wb.categories||[];
+  var tk='pl_cat',spec={cat:{type:'text',get:function(r){return r.category||''}},dir:{type:'text',get:function(r){return r.direction==='in'?'收入':'支出'}},amt:{type:'num',get:function(r){return Number(r.total_amount||0)}},cnt:{type:'num',get:function(r){return Number(r.entry_count||0)}}};
+  var rows=TV.tableSort?TV.tableSort.sort(pl.wb.categories||[],tk,spec,'amt','desc'):(pl.wb.categories||[]);
+  var th=function(ck,lb,cls,dd){return TV.tableSort?TV.tableSort.th(tk,ck,lb,cls,dd):'<th class="'+(cls||'')+'">'+esc(lb)+'</th>'};
   var sumIn=0,sumOut=0;
   rows.forEach(function(r){if(r.direction==='in')sumIn+=Number(r.total_amount||0);else sumOut+=Number(r.total_amount||0)});
   var h='<table class="tv-table tv-table-dense"><thead><tr>'
-    +'<th class="tv-sticky-col">分类</th><th>收支类型</th><th class="num">合计金额</th>'
-    +'<th class="num">笔数</th><th>占比</th></tr></thead><tbody>';
+    +th('cat','分类','tv-sticky-col')+th('dir','收支类型')+th('amt','合计金额','num','desc')
+    +th('cnt','笔数','num')+'<th>占比</th></tr></thead><tbody>';
   if(!rows.length)return h+'<tr><td colspan="5" class="tv-muted" style="text-align:center;padding:18px">暂无分类统计数据。</td></tr></tbody></table>';
   rows.forEach(function(r){
     var isIn=r.direction==='in',denom=isIn?sumIn:sumOut,pct=denom>0?Math.round((Number(r.total_amount||0)/denom)*1000)/10:0;
@@ -196,6 +202,7 @@ function openPanel(container,dept){
   var add=$('#plAddBtn',container);if(add)add.onclick=function(){openEntryModal(container,null)};
   container.onclick=function(ev){
     var t=ev.target;if(!t||!t.closest)return;
+    if(TV.tableSort&&TV.tableSort.handleClick(ev,function(){renderSheet(container)}))return;
     var sh=t.closest('[data-pl-sheet]');
     if(sh){pl.sheet=sh.getAttribute('data-pl-sheet')||'entries';renderSheet(container);return}
     var ed=t.closest('[data-pl-edit]');

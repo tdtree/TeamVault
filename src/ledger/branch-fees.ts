@@ -153,7 +153,7 @@ export function listBranchFees(
   return db
     .prepare(
       `SELECT * FROM branch_management_fees ${where}
-       ORDER BY (due_date = '') ASC, due_date ASC, id DESC LIMIT ?`,
+       ORDER BY (due_date = '') ASC, due_date DESC, id DESC LIMIT ?`,
     )
     .all(...params) as BranchManagementFeeRow[]
 }

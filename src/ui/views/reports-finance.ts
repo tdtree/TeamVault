@@ -101,13 +101,29 @@ function rpFinContractsHtml(rows, filter, activeId, deposits){
     depMap[cid] = (depMap[cid] || 0) + rpDepUnret(d);
   });
   var list = rpFilterContracts(rows, filter, deposits);
+  var tk = 'rp_fin_c';
+  var spec = {
+    name: { type:'text', get:function(c){ return c.project_name || c.contract_no || ''; } },
+    customer: { type:'text', get:function(c){ return c.customer_name || ''; } },
+    total: { type:'num', get:function(c){ return Number(c.total_amount || 0); } },
+    progress: { type:'num', get:function(c){ return Number(c.paid_percent) || (Number(c.total_amount||0) > 0 ? Number(c.paid_amount||0)/Number(c.total_amount)*100 : 0); } },
+    invoiced: { type:'num', get:function(c){ return Number(c.invoiced_amount || 0); } },
+    paid: { type:'num', get:function(c){ return Number(c.paid_amount || 0); } },
+    unpaid: { type:'num', get:function(c){ return Number(c.unpaid_amount || 0); } },
+    sub: { type:'num', get:function(c){ return Number(c.subcontract_amount || 0); } },
+    dep: { type:'num', get:function(c){ return depMap[Number(c.id)] != null ? depMap[Number(c.id)] : Number(c.deposit_unreturned || c.deposit_unreturned_amount || c.unreturned_deposit_amount || 0); } },
+    status: { type:'text', get:function(c){ return (RP_CT_ST[c.status] && RP_CT_ST[c.status][1]) || c.status || ''; } },
+    _latest: { type:'date', get:function(c){ return c.sign_date || ''; } }
+  };
+  if(TV.tableSort) list = TV.tableSort.sort(list, tk, spec, '_latest', 'desc');
+  var th = function(ck, lb, cls, dd){ return TV.tableSort ? TV.tableSort.th(tk, ck, lb, cls, dd) : '<th class="' + (cls||'') + '">' + esc(lb) + '</th>'; };
   var h = '<table class="tv-table tv-table-dense"><thead><tr>'
-    + '<th class="tv-sticky-col">合同 / 项目名称</th><th>甲方名称</th>'
-    + '<th class="num tv-col-sep">合同金额</th><th>付款节点进度</th>'
-    + '<th class="num tv-col-sep">已开票</th><th class="num">已收款</th><th class="num">未收尾款</th>'
-    + '<th class="num tv-col-sep">分包总额</th><th class="num">分包受票 / 缺票</th>'
-    + '<th class="num tv-col-sep">未退保证金</th>'
-    + '<th class="tv-col-sep">状态 / 原件</th></tr></thead><tbody>';
+    + th('name', '合同 / 项目名称', 'tv-sticky-col') + th('customer', '甲方名称')
+    + th('total', '合同金额', 'num tv-col-sep') + th('progress', '付款节点进度')
+    + th('invoiced', '已开票', 'num tv-col-sep') + th('paid', '已收款', 'num') + th('unpaid', '未收尾款', 'num')
+    + th('sub', '分包总额', 'num tv-col-sep') + '<th class="num">分包受票 / 缺票</th>'
+    + th('dep', '未退保证金', 'num tv-col-sep')
+    + th('status', '状态 / 原件', 'tv-col-sep') + '</tr></thead><tbody>';
   if(!list.length){
     return h + '<tr><td colspan="11" class="tv-muted" style="text-align:center;padding:18px">当前筛选下暂无合同财务记录。</td></tr></tbody></table>';
   }
@@ -151,10 +167,23 @@ function rpFilterDeposits(rows, filter){
 }
 function rpFinDepositsHtml(rows, filter, canEdit){
   var list = rpFilterDeposits(rows, filter);
+  var tk = 'rp_fin_d';
+  var spec = {
+    project: { type:'text', get:function(d){ return d.project_name || d.contract_no || ''; } },
+    type: { type:'text', get:function(d){ return d.deposit_type || ''; } },
+    paid: { type:'num', get:rpDepPaid },
+    paid_date: { type:'date', get:function(d){ return d.paid_date || ''; } },
+    due: { type:'date', get:function(d){ return d.expected_return_date || ''; } },
+    returned: { type:'num', get:function(d){ return Number(d.returned_amount || 0); } },
+    unret: { type:'num', get:rpDepUnret },
+    status: { type:'text', get:function(d){ return rpDepStatusInfo(d)[1]; } }
+  };
+  if(TV.tableSort) list = TV.tableSort.sort(list, tk, spec, 'paid_date', 'desc');
+  var th = function(ck, lb, cls, dd){ return TV.tableSort ? TV.tableSort.th(tk, ck, lb, cls, dd) : '<th class="' + (cls||'') + '">' + esc(lb) + '</th>'; };
   var h = '<table class="tv-table tv-table-dense"><thead><tr>'
-    + '<th class="tv-sticky-col">项目 / 关联合同</th><th>保证金类型</th><th>收款单位</th>'
-    + '<th class="num tv-col-sep">支付金额</th><th class="num">支付日期</th><th>应退日期 / 条件</th>'
-    + '<th class="num tv-col-sep">已退金额</th><th class="num">未退余额</th><th>是否退回</th>'
+    + th('project', '项目 / 关联合同', 'tv-sticky-col') + th('type', '保证金类型') + '<th>收款单位</th>'
+    + th('paid', '支付金额', 'num tv-col-sep') + th('paid_date', '支付日期', 'num', 'desc') + th('due', '应退日期 / 条件')
+    + th('returned', '已退金额', 'num tv-col-sep') + th('unret', '未退余额', 'num') + th('status', '是否退回')
     + '<th class="tv-col-sep">凭证 / 操作</th></tr></thead><tbody>';
   if(!list.length){
     return h + '<tr><td colspan="10" class="tv-muted" style="text-align:center;padding:18px">暂无保证金记录，可点击上方「+ 登记保证金」录入或从知识库同步提取。</td></tr></tbody></table>';

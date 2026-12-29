@@ -236,9 +236,8 @@ export function listDeposits(db: Db, opts: ListDepositsOptions = {}): ListDeposi
        FROM contract_deposits d
        LEFT JOIN contracts c ON c.id = d.contract_id
        ${whereSql}
-       ORDER BY (d.status IN ('unreturned','partial')) DESC,
-                (d.expected_return_date = '') ASC,
-                d.expected_return_date ASC,
+       ORDER BY (d.paid_date = '') ASC,
+                d.paid_date DESC,
                 d.updated_at DESC,
                 d.id DESC
        LIMIT ?`,

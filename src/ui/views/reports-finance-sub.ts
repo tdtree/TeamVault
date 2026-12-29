@@ -125,9 +125,20 @@ function rpRefLink(ref, title){
 function rpFinMilestonesHtml(rows){
   var list = Array.isArray(rows) ? rows : [];
   var today = rpToday();
+  var tk = 'rp_fin_ms';
+  var spec = {
+    project: { type:'text', get:function(m){ return m.project_name || m.contract_no || ''; } },
+    stage: { type:'text', get:function(m){ return m.stage_name || ''; } },
+    planned: { type:'num', get:function(m){ return Number(m.planned_amount || 0); } },
+    actual: { type:'num', get:function(m){ return Number(m.actual_amount != null ? m.actual_amount : (m.status === 'paid' ? m.planned_amount : 0)); } },
+    date: { type:'date', get:function(m){ return m.paid_date || m.due_date || ''; } },
+    status: { type:'text', get:function(m){ var k = m.status || 'pending'; return (k === 'pending' && m.due_date && String(m.due_date).slice(0,10) < today) ? '已逾期' : ((RP_MS_ST[k] && RP_MS_ST[k][1]) || k); } }
+  };
+  if(TV.tableSort) list = TV.tableSort.sort(list, tk, spec, 'date', 'desc');
+  var th = function(ck, lb, cls, dd){ return TV.tableSort ? TV.tableSort.th(tk, ck, lb, cls, dd) : '<th class="' + (cls||'') + '">' + esc(lb) + '</th>'; };
   var h = '<table class="tv-table tv-table-dense"><thead><tr>'
-    + '<th class="tv-sticky-col">关联项目 / 合同</th><th>节点名称</th><th class="num tv-col-sep">比例 / 计划金额</th>'
-    + '<th class="num">实收金额</th><th class="num">到期 / 收款日</th><th>状态</th><th class="tv-col-sep">回单 / 操作</th></tr></thead><tbody>';
+    + th('project', '关联项目 / 合同', 'tv-sticky-col') + th('stage', '节点名称') + th('planned', '比例 / 计划金额', 'num tv-col-sep')
+    + th('actual', '实收金额', 'num') + th('date', '到期 / 收款日', 'num', 'desc') + th('status', '状态') + '<th class="tv-col-sep">回单 / 操作</th></tr></thead><tbody>';
   if(!list.length) return h + '<tr><td colspan="7" class="tv-muted" style="text-align:center;padding:18px">暂无付款节点明细。</td></tr></tbody></table>';
   list.forEach(function(m){
     var stKey = m.status || 'pending';
@@ -150,9 +161,20 @@ function rpFinMilestonesHtml(rows){
 }
 function rpFinInvoicesHtml(rows){
   var list = Array.isArray(rows) ? rows : [];
+  var tk = 'rp_fin_inv';
+  var spec = {
+    project: { type:'text', get:function(x){ return x.project_name || x.contract_no || ''; } },
+    no: { type:'text', get:function(x){ return x.invoice_no || ''; } },
+    buyer: { type:'text', get:function(x){ return x.buyer_name || ''; } },
+    amount: { type:'num', get:function(x){ return Number(x.amount || 0); } },
+    date: { type:'date', get:function(x){ return x.issue_date || ''; } },
+    status: { type:'text', get:function(x){ return (RP_INV_ST[x.status||'valid'] && RP_INV_ST[x.status||'valid'][1]) || x.status || ''; } }
+  };
+  if(TV.tableSort) list = TV.tableSort.sort(list, tk, spec, 'date', 'desc');
+  var th = function(ck, lb, cls, dd){ return TV.tableSort ? TV.tableSort.th(tk, ck, lb, cls, dd) : '<th class="' + (cls||'') + '">' + esc(lb) + '</th>'; };
   var h = '<table class="tv-table tv-table-dense"><thead><tr>'
-    + '<th class="tv-sticky-col">关联项目</th><th>发票号码</th><th>购买方</th>'
-    + '<th class="num tv-col-sep">开票金额</th><th class="num">开票日期</th><th>票种 / 税率</th><th>状态</th><th class="tv-col-sep">原件</th></tr></thead><tbody>';
+    + th('project', '关联项目', 'tv-sticky-col') + th('no', '发票号码') + th('buyer', '购买方')
+    + th('amount', '开票金额', 'num tv-col-sep') + th('date', '开票日期', 'num', 'desc') + '<th>票种 / 税率</th>' + th('status', '状态') + '<th class="tv-col-sep">原件</th></tr></thead><tbody>';
   if(!list.length) return h + '<tr><td colspan="8" class="tv-muted" style="text-align:center;padding:18px">暂无销项开票记录。</td></tr></tbody></table>';
   list.forEach(function(inv){
     var st = RP_INV_ST[inv.status || 'valid'] || ['blue', inv.status || '有效'];
@@ -170,10 +192,22 @@ function rpFinInvoicesHtml(rows){
 }
 function rpFinSubcontractsHtml(rows){
   var list = Array.isArray(rows) ? rows : [];
+  var tk = 'rp_fin_sub';
+  var spec = {
+    project: { type:'text', get:function(s){ return s.project_name || s.contract_no || ''; } },
+    vendor: { type:'text', get:function(s){ return s.vendor_name || ''; } },
+    amount: { type:'num', get:function(s){ return Number(s.subcontract_amount || 0); } },
+    paid: { type:'num', get:function(s){ return Number(s.paid_amount || 0); } },
+    invoiced: { type:'num', get:function(s){ return Number(s.invoiced_amount || 0); } },
+    status: { type:'text', get:function(s){ return (RP_SUB_ST[s.status] && RP_SUB_ST[s.status][1]) || s.status || ''; } },
+    _latest: { type:'date', get:function(s){ return s.updated_at || s.created_at || ''; } }
+  };
+  if(TV.tableSort) list = TV.tableSort.sort(list, tk, spec, '_latest', 'desc');
+  var th = function(ck, lb, cls){ return TV.tableSort ? TV.tableSort.th(tk, ck, lb, cls) : '<th class="' + (cls||'') + '">' + esc(lb) + '</th>'; };
   var h = '<table class="tv-table tv-table-dense"><thead><tr>'
-    + '<th class="tv-sticky-col">关联项目</th><th>分包单位</th><th>专业与内容</th>'
-    + '<th class="num tv-col-sep">分包总额</th><th class="num">已付分包款</th><th class="num">已收进项票 / 缺票</th>'
-    + '<th>状态</th><th class="tv-col-sep">原件</th></tr></thead><tbody>';
+    + th('project', '关联项目', 'tv-sticky-col') + th('vendor', '分包单位') + '<th>专业与内容</th>'
+    + th('amount', '分包总额', 'num tv-col-sep') + th('paid', '已付分包款', 'num') + th('invoiced', '已收进项票 / 缺票', 'num')
+    + th('status', '状态') + '<th class="tv-col-sep">原件</th></tr></thead><tbody>';
   if(!list.length) return h + '<tr><td colspan="8" class="tv-muted" style="text-align:center;padding:18px">暂无委外分包记录。</td></tr></tbody></table>';
   list.forEach(function(s){
     var st = RP_SUB_ST[s.status] || ['blue', '执行中'];

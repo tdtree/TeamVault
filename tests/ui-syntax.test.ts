@@ -622,3 +622,48 @@ describe('ui-syntax · 模型宽输入 / 检索精排模型（可选）/ 连通�
     }
   })
 })
+
+describe('ui-syntax · 通用表格默认最新优先与列头排序', () => {
+  it('TV.tableSort 默认最新优先、空值沉底、数值/日期/文本排序与点击切换状态机正确', () => {
+    const scripts = extractInlineScripts(HTML)
+    const allJs = scripts.join('\n')
+    expect(allJs).toContain('TV.tableSort')
+    expect(allJs).toContain('data-tsort-table')
+    expect(allJs).toContain('tv-th-sort')
+
+    const sandbox: any = { window: {} }
+    vm.createContext(sandbox)
+    const tsScript = readFileSync(join(process.cwd(), 'src', 'ui', 'kit', 'table-sort.ts'), 'utf8')
+    const match = /String\.raw`([\s\S]*)`/.exec(tsScript)
+    expect(match).toBeTruthy()
+    vm.runInContext(match![1], sandbox)
+    const ts = sandbox.window.TV.tableSort
+    const rows = [
+      { id: 1, name: '乙项目', date: '2025-03-01', amount: '¥50,000' },
+      { id: 2, name: '甲项目', date: '', amount: '' },
+      { id: 3, name: '丙项目', date: '2026-12-20', amount: '¥1,200,000' },
+      { id: 4, name: '丁项目', date: '2026-01-15', amount: '¥80,000' },
+    ]
+    const spec = {
+      name: { type: 'text', get: (r: any) => r.name },
+      date: { type: 'date', get: (r: any) => r.date },
+      amount: { type: 'num', get: (r: any) => r.amount },
+    }
+    // 默认按日期降序（最新优先），空值沉底
+    expect(ts.sort(rows, 't1', spec, 'date', 'desc').map((r: any) => r.id)).toEqual([3, 4, 1, 2])
+    // 默认降序表头首击直接切为升序，空值仍沉底
+    ts.toggle('t1', 'date', 'desc')
+    expect(ts.sort(rows, 't1', spec, 'date', 'desc').map((r: any) => r.id)).toEqual([1, 4, 3, 2])
+    // 切换至金额列：首击降序，次击升序，三次恢复默认日期最新优先
+    ts.toggle('t1', 'amount', '')
+    expect(ts.sort(rows, 't1', spec, 'date', 'desc').map((r: any) => r.id)).toEqual([3, 4, 1, 2])
+    ts.toggle('t1', 'amount', '')
+    expect(ts.sort(rows, 't1', spec, 'date', 'desc').map((r: any) => r.id)).toEqual([1, 4, 3, 2])
+    ts.toggle('t1', 'amount', '')
+    expect(ts.get('t1')).toBeNull()
+    expect(ts.sort(rows, 't1', spec, 'date', 'desc').map((r: any) => r.id)).toEqual([3, 4, 1, 2])
+    // 默认表头渲染蓝色激活降序符号
+    expect(ts.th('t1', 'date', '日期', 'num', 'desc')).toContain('active')
+    expect(ts.th('t1', 'date', '日期', 'num', 'desc')).toContain('▼')
+  })
+})
