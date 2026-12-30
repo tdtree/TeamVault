@@ -29,6 +29,14 @@ var PLUGIN_LABEL={
   doc_templates:'模板与合同起草',company_certs:'企业证照',registered_staff:'注册人员',employees:'员工档案',cert_packager:'证照打包',outputs:'部门成果库',private_ledger:'私账记账',
   design_standards:'规范查询',design_deliverables:'项目成果查询',design_vendors:'委外名录',design_issues:'技术问题库',design_schedule:'人员排期'
 };
+var REPORT_PLUGINS={
+  contracts:true,invoices:true,quotes:true,deposits:true,project_tracking:true,
+  bank_flows:true,branch_fees:true,design_deliverables:true,design_schedule:true
+};
+var SINGLE_SHEET_MAP={
+  contracts:'fin_contracts',invoices:'fin_details',quotes:'biz_ops',
+  deposits:'fin_deposits',project_tracking:'proj_tracks'
+};
 var dp={depts:[],dept:null,tab:'',loading:false};
 
 function parseDeptTarget(){
@@ -69,11 +77,11 @@ function renderPanel(container){
   var plugin=dp.tab;
   if(!plugin){panel.innerHTML='<div class="tv-card tv-muted">该部门尚未启用任何业务插件，请联系管理员在设置页勾选。</div>';return}
   if(plugin==='_report'&&TV.sectorReports&&TV.sectorReports.renderDeptPanel){TV.sectorReports.renderDeptPanel(panel,dp.dept);return}
-  if(plugin==='contracts'&&TV.sectorReports&&TV.sectorReports.renderDeptPanel){TV.sectorReports.renderDeptPanel(panel,dp.dept,'fin_contracts');return}
-  if(plugin==='invoices'&&TV.sectorReports&&TV.sectorReports.renderDeptPanel){TV.sectorReports.renderDeptPanel(panel,dp.dept,'fin_details');return}
-  if(plugin==='quotes'&&TV.sectorReports&&TV.sectorReports.renderDeptPanel){TV.sectorReports.renderDeptPanel(panel,dp.dept,'biz_ops');return}
-  if(plugin==='deposits'&&TV.sectorReports&&TV.sectorReports.renderDeptPanel){TV.sectorReports.renderDeptPanel(panel,dp.dept,'fin_deposits');return}
-  if(plugin==='project_tracking'&&TV.sectorReports&&TV.sectorReports.renderDeptPanel){TV.sectorReports.renderDeptPanel(panel,dp.dept,'proj_tracks');return}
+  if(SINGLE_SHEET_MAP[plugin]&&TV.sectorReports&&TV.sectorReports.renderDeptPanel){
+    var targetTab=SINGLE_SHEET_MAP[plugin];
+    TV.sectorReports.renderDeptPanel(panel,dp.dept,{deptId:dp.dept.id,singleSheet:true,defaultTab:targetTab,allowedTabs:[targetTab]});
+    return;
+  }
   if(plugin==='bank_flows'&&TV.deptFinance&&TV.deptFinance.bankPanel){TV.deptFinance.bankPanel(panel,dp.dept);return}
   if(plugin==='branch_fees'&&TV.deptFinance&&TV.deptFinance.branchPanel){TV.deptFinance.branchPanel(panel,dp.dept);return}
   if((plugin==='company_certs'||plugin==='registered_staff'||plugin==='employees'||plugin==='cert_packager')&&TV.deptCerts&&TV.deptCerts.panel){TV.deptCerts.panel(plugin,panel,dp.dept);return}
@@ -89,7 +97,7 @@ function renderPanel(container){
 }
 function deptTabList(dept){
   var raw=(dept&&Array.isArray(dept.enabledPlugins))?dept.enabledPlugins:[];
-  var out=['_report'],seen={'_report':true},seenDrafter=false;
+  var out=[],seen={'_report':true},seenDrafter=false,hasReport=false;
   for(var i=0;i<raw.length;i++){
     var p=raw[i];
     if(!p||seen[p])continue;
@@ -98,8 +106,10 @@ function deptTabList(dept){
       seenDrafter=true;
     }
     seen[p]=true;
+    if(REPORT_PLUGINS[p])hasReport=true;
     out.push(p);
   }
+  if(hasReport)out.unshift('_report');
   return out;
 }
 function renderTabs(container){
@@ -162,7 +172,7 @@ async function loadDept(root){
     var switched=!prev||Number(prev.id)!==Number(hit.id)||String(prev.code||'')!==String(hit.code||'');
     dp.dept=hit;
     var plugins=deptTabList(hit);
-    if(switched||plugins.indexOf(dp.tab)<0)dp.tab=plugins[0]||'_report';
+    if(switched||plugins.indexOf(dp.tab)<0)dp.tab=plugins[0]||'';
     dp.loading=false;
     renderHeader(root);
   }catch(e){

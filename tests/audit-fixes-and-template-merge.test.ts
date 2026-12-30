@@ -214,7 +214,6 @@ describe('模板与合同起草合并及死代码清理', () => {
 
     const tabMatches = tabsEl.innerHTML.match(/data-dp-tab="([^"]+)"/g) ?? []
     expect(tabMatches).toEqual([
-      'data-dp-tab="_report"',
       'data-dp-tab="kb_docs"',
       'data-dp-tab="doc_templates"',
     ])

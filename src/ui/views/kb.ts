@@ -56,9 +56,12 @@ function kbRefreshDeptSelects(){
   var df=$('#kbDocDeptFilter');if(df)df.innerHTML=kbDeptOptsHtml(kbState.docDeptFilter,false,'全部部门');
 }
 var KB_HTML='<div id="kbOverviewBar" style="margin-bottom:8px"></div>'
- +'<div class="tv-tabs" id="kbTabs">'
+ +'<div class="tv-tabs" id="kbTabs" style="align-items:center">'
  +'<button type="button" class="tv-tab active" data-ktab="spaces">NAS 挂载空间</button>'
- +'<button type="button" class="tv-tab" data-ktab="docs">知识文档库</button></div>'
+ +'<button type="button" class="tv-tab" data-ktab="docs">知识文档库</button>'
+ +'<span style="flex:1"></span>'
+ +'<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" id="kbUploadBtn" style="margin:4px 0;flex:0 0 auto">上传文件</button>'
+ +'<input type="file" id="kbDropInput" multiple style="display:none"></div>'
  +'<div data-kpanel="spaces" style="margin-top:8px">'
  +'<div class="tv-kb-bar">'
  +'<select class="tv-select" id="kbSpaceDeptFilter" aria-label="按部门筛选"></select>'
@@ -68,9 +71,7 @@ var KB_HTML='<div id="kbOverviewBar" style="margin-bottom:8px"></div>'
  +'<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" id="kbSpaceBatchSet" hidden>批量设置</button>'
  +'<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" id="kbRagCleanup" hidden>超期清理</button>'
  +'<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" id="kbSpaceBatch" hidden>批量挂载</button>'
- +'<button type="button" class="tv-btn tv-btn-primary tv-btn-sm" id="kbSpaceAdd" hidden>+ 新增空间</button>'
- +'<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" id="kbDropPick">上传文件</button>'
- +'<input type="file" id="kbDropInput" multiple style="display:none"></div>'
+ +'<button type="button" class="tv-btn tv-btn-primary tv-btn-sm" id="kbSpaceAdd" hidden>+ 新增空间</button></div>'
  +'<div id="kbSpaceList" class="tv-list"></div></div>'
  +'<div data-kpanel="docs" hidden style="margin-top:8px">'
  +'<div class="tv-kb-bar">'
@@ -82,7 +83,6 @@ var KB_HTML='<div id="kbOverviewBar" style="margin-bottom:8px"></div>'
  +'<input class="tv-input" id="kbDocSearch" placeholder="搜索标题 / 路径 / 分类" style="width:190px">'
  +'<span style="flex:1"></span>'
  +'<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" id="kbDocTpl">载入示例模板</button>'
- +'<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" id="kbDocUpload">上传文件</button>'
  +'<button type="button" class="tv-btn tv-btn-primary tv-btn-sm" id="kbDocAdd">+ 新增文档</button></div>'
  +'<div class="tv-grid" style="display:grid;gap:10px;grid-template-columns:repeat(auto-fit,minmax(300px,1fr))">'
  +'<div class="tv-card" style="padding:8px"><div id="kbDocList" class="tv-list"></div></div>'
@@ -128,9 +128,8 @@ function kbOpenUploadModal(files){
 }
 var kbDropWired=false;
 function kbWireDrop(){
-  var pick=$('#kbDropPick'),docUp=$('#kbDocUpload'),input=$('#kbDropInput');
+  var pick=$('#kbUploadBtn'),input=$('#kbDropInput');
   if(pick&&input)pick.onclick=function(){input.click()};
-  if(docUp&&input)docUp.onclick=function(){input.click()};
   if(input)input.onchange=function(){var fs=Array.prototype.slice.call(input.files||[]);input.value='';if(fs.length)kbOpenUploadModal(fs)};
   if(kbDropWired)return;
   kbDropWired=true;
