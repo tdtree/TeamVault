@@ -84,8 +84,9 @@ function stBindRender(){
     +'<button type="button" class="tv-btn tv-btn-primary tv-btn-sm" id="stBindSave">保存节点分配</button></div></div>';
   html+='<details class="model-url-help"><summary>接口地址填写说明</summary><ul>'
     +'<li>对话与视觉识字：api.example.com/v1/chat/completions</li>'
-    +'<li>向量检索模型：api.example.com/v1/embed</li>'
-    +'<li>检索精排模型：api.example.com/v1/score</li>'
+    +'<li>向量检索模型：api.example.com/v1/embed'+'dings</li>'
+    +'<li>检索精排模型：api.example.com/v1/re'+'rank（或 /re'+'ranking）</li>'
+    +'<li>从其他工具复制的地址若只到 /v1，请补全为上述完整路径（表单也会提示并支持一键补全）。</li>'
     +'<li>请按完整地址填写，系统不会自动补全路径；开头补上协议前缀即可。</li></ul></details>';
   box.innerHTML=html;
 }

@@ -3,6 +3,32 @@ import { decryptSecret, encryptSecret, isEncryptedSecret } from '../auth/crypto.
 import type { Db } from '../ledger/db.js'
 import { maskUrlSecrets, validateProxyUrl } from './proxy-fetch.js'
 
+const BASE_PATH_ONLY_RE = /^\/(?:v1|v1beta\/openai|compatible-mode\/v1|openai\/v1|api\/v1|api\/v3)$/i
+
+/**
+ * 仅用于表单提示与 404 诊断建议：识别明显只填了 Base URL（裸域名或 /v1 等前缀）的地址，
+ * 返回建议的完整端点 URL；对自定义路径、查询参数或已含完整后缀的地址一律返回 null。
+ * 运行时请求仍严格遵循 V2「URL 零猜测」契约，绝不自动改写或补全。
+ */
+export function suggestFullEndpointUrl(kind: ModelKind, rawUrl: string): string | null {
+  const raw = String(rawUrl ?? '').trim()
+  if (!raw) return null
+  let u: URL
+  try {
+    u = new URL(raw)
+  } catch {
+    return null
+  }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') return null
+  if (u.search || u.hash) return null
+  const cleanPath = u.pathname.replace(/\/+$/, '')
+  if (cleanPath && !BASE_PATH_ONLY_RE.test(cleanPath)) return null
+  const suffix =
+    kind === 'embed' ? '/embeddings' : kind === 'rerank' ? '/rerank' : '/chat/completions'
+  const prefix = cleanPath || '/v1'
+  return `${u.origin}${prefix}${suffix}`
+}
+
 export type ThinkingLevel = 'off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max'
 export type ModelKind = 'chat' | 'vision' | 'embed' | 'rerank'
 
@@ -1014,6 +1040,7 @@ function publicProvider(p: ProviderEntry | RuntimeProviderEntry): Record<string,
   const plain = typeof anyP.apiKey === 'string' ? anyP.apiKey.trim() : ''
   const enc = typeof anyP.apiKeyEnc === 'string' ? anyP.apiKeyEnc.trim() : ''
   const hasKey = Boolean(plain || enc)
+  const keyDecryptFailed = 'apiKey' in anyP && Boolean(enc) && !plain
   const out: Record<string, unknown> = {}
   for (const k of [
     'id',
@@ -1038,6 +1065,7 @@ function publicProvider(p: ProviderEntry | RuntimeProviderEntry): Record<string,
   }
   out.apiKey = plain ? maskApiKey(plain) : hasKey ? 'sk-***' : ''
   out.hasKey = hasKey
+  if (keyDecryptFailed) out.keyDecryptFailed = true
   return out
 }
 

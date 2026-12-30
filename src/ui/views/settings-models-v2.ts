@@ -10,7 +10,7 @@ var ST_MP_LEVELS=[['off','关闭'],['minimal','极简'],['low','低'],['medium',
 var ST_MP_LEVEL_CN={off:'关闭',minimal:'极简',low:'低',medium:'中',high:'高',xhigh:'较高',max:'最高'};var stMpState={cfg:null,reindexTip:false};
 function stMpEmpty(){return {version:2,chat:[],vision:[],embed:[],rerank:{enabled:false,topN:6,providers:[]},nodeBindings:{},geminiBypass:{enabled:false,proxyUrl:''}}}
 function stMpToInternal(p){
-  p=p||{};return {id:p.id||'',name:p.name||'',endpointUrl:p.endpointUrl||'',model:p.model||'',enabled:p.enabled!==false,apiKey:'',_hasKey:Boolean(p.hasKey),_masked:p.apiKey||'',
+  p=p||{};return {id:p.id||'',name:p.name||'',endpointUrl:p.endpointUrl||'',model:p.model||'',enabled:p.enabled!==false,apiKey:'',_hasKey:Boolean(p.hasKey),_keyDecryptFailed:Boolean(p.keyDecryptFailed),_masked:p.apiKey||'',
     fallbackModels:Array.isArray(p.fallbackModels)?p.fallbackModels.slice():[],dimensions:p.dimensions,asymmetric:p.asymmetric,timeoutMs:p.timeoutMs!=null?p.timeoutMs:'',
     supportsThinking:p.supportsThinking,supportsVision:p.supportsVision,contextLength:p.contextLength!=null?p.contextLength:'',maxOutputTokens:p.maxOutputTokens!=null?p.maxOutputTokens:'',
     defaultThinkingLevel:p.defaultThinkingLevel||'',proxyUrl:p.proxyUrl!=null?String(p.proxyUrl):'',_models:null,_modelMsg:'',_testHtml:'',_open:false,_autoLoading:false,_isNew:false};}
@@ -41,7 +41,12 @@ function stMpChips(p,kind){
   if(p.fallbackModels&&p.fallbackModels.length)out.push('+'+p.fallbackModels.length+' 降级模型');
   return out.map(function(t){return '<span class="model-chip">'+t+'</span>'}).join('');
 }
-function stMpExample(kind){if(kind==='embed')return 'api.example.com/v1/embed';if(kind==='rerank')return 'api.example.com/v1/score';return 'api.example.com/v1/chat/completions'}
+function stMpExample(kind){if(kind==='embed')return 'api.example.com/v1/embed'+'dings';if(kind==='rerank')return 'api.example.com/v1/re'+'rank';return 'api.example.com/v1/chat/completions'}
+function stMpHintHtml(kind,url){
+  var sug=typeof stMpSuggestUrl==='function'?stMpSuggestUrl(kind,url):'';
+  if(sug)return '疑似基础地址，缺少完整路径；建议：<span class="tv-diag-mono">'+esc(sug)+'</span> <button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-mp-apply-url="'+esc(sug)+'">一键补全</button>';
+  return '请填写完整接口地址，系统不会自动补全路径，例：'+esc(stMpExample(kind))+'（开头补上协议前缀）';
+}
 function stMpRowHtml(kind,p,idx,total){
   var title=p.name||p.model||('通道 #'+(idx+1));var badge=idx===0?'主通道':'备用通道 '+idx;
   var summary='<summary class="model-row-sum"><span class="model-fold-tri" aria-hidden="true"></span>'
@@ -51,8 +56,8 @@ function stMpRowHtml(kind,p,idx,total){
     +'<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-mp-edit="1">编辑</button><button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-mp-action="test">测试</button></summary>';
   var body='<div class="model-row-body"><div class="model-form-grid">'
     +stMpField('名称','name',p.name,'text','例如 主通道')+stMpField('完整接口地址','endpointUrl',p.endpointUrl,'text',stMpExample(kind),'tv-model-input-wide')
-    +'<div class="tv-muted model-hint">请填写完整接口地址，系统不会自动补全路径，例：'+esc(stMpExample(kind))+'（开头补上协议前缀）</div>'
-    +stMpField('密钥（留空表示不修改）','apiKey','','password',p._hasKey?(p._masked||'已保存'):'尚未设置')+stMpField('模型名（可手动填写）','model',p.model,'text','模型名称');
+    +'<div class="tv-muted model-hint" data-mp-url-hint="1">'+stMpHintHtml(kind,p.endpointUrl)+'</div>'
+    +stMpField(p._keyDecryptFailed?'密钥（原密钥解密失败，请重填）':'密钥（留空不改；改域名/端口需重填）','apiKey','','password',p._keyDecryptFailed?'解密失败，请重新填写':(p._hasKey?(p._masked||'已保存'):'尚未设置'))+stMpField('模型名（可手动填写）','model',p.model,'text','模型名称');
   var models=p._models||[];var opts='<option value="">'+(models.length?'从已获取清单选择':'先点「获取模型」拉取可选清单')+'</option>';
   if(p.model&&models.indexOf(p.model)<0)opts+='<option value="'+esc(p.model)+'" selected>'+esc(p.model)+'</option>';
   opts+=models.map(function(m){return '<option value="'+esc(m)+'"'+(m===p.model?' selected':'')+'>'+esc(m)+'</option>'}).join('');
@@ -157,7 +162,7 @@ function stMpConfigPayload(){
 function stMpEmbedSig(){return stMpProviders('embed').map(function(p){return [p.id,p.enabled!==false?'1':'0',p.endpointUrl,p.model,p.apiKey||''].join('|')}).join(';')}
 function stMpClearSentKeys(){
   ['chat','vision','embed','rerank'].forEach(function(kind){stMpProviders(kind).forEach(function(p){
-    if(p.apiKey&&!/\*{3,}/.test(p.apiKey)){p._hasKey=true;p._masked='sk-***';p.apiKey=''}
+    if(p.apiKey&&!/\*{3,}/.test(p.apiKey)){p._hasKey=true;p._keyDecryptFailed=false;p._masked='sk-***';p.apiKey=''}
     if(p.endpointUrl&&p.model)p._isNew=false;
   })});
 }
@@ -167,6 +172,7 @@ async function stMpPut(payload){
   if(mc&&stMpState.cfg&&mc.geminiBypass&&typeof mc.geminiBypass==='object'){
     stMpState.cfg.geminiBypass={enabled:Boolean(mc.geminiBypass.enabled),proxyUrl:mc.geminiBypass.proxyUrl!=null?String(mc.geminiBypass.proxyUrl):''};
   }
+  if(updated&&Array.isArray(updated.warnings)&&updated.warnings.length)TV.toast(String(updated.warnings[0]),'warn');
 }
 async function stMpCommit(okMsg,oldEmbedSig){
   var newSig=oldEmbedSig!==undefined?stMpEmbedSig():'';
@@ -254,6 +260,8 @@ function stMpClick(ev){
   var enWrap=t.closest('[data-mp-enable-wrap]');
   if(enWrap){ev.preventDefault();ev.stopPropagation();var row0=enWrap.closest('details[data-mp-id]');if(!row0)return;stMpHavest();var old0=stMpEmbedSig();var p0=stMpFind(row0.getAttribute('data-mp-kind'),row0.getAttribute('data-mp-id'));if(!p0)return;p0.enabled=!p0.enabled;stMpCommit('通道状态已更新',old0);return}
   var edit=t.closest('[data-mp-edit]');if(edit){ev.preventDefault();ev.stopPropagation();var r1=edit.closest('details[data-mp-id]');if(r1){r1.open=!r1.open;var p1=stMpFind(r1.getAttribute('data-mp-kind'),r1.getAttribute('data-mp-id'));if(p1)p1._open=Boolean(r1.open)}return}
+  var applyUrl=t.closest('[data-mp-apply-url]');
+  if(applyUrl){ev.preventDefault();ev.stopPropagation();var ru=applyUrl.closest('details[data-mp-id]');if(!ru)return;stMpHavestRow(ru);var pu=stMpFind(ru.getAttribute('data-mp-kind'),ru.getAttribute('data-mp-id'));if(!pu)return;pu.endpointUrl=String(applyUrl.getAttribute('data-mp-apply-url')||'');pu._open=true;stMpRender();TV.toast('已填入建议完整地址，请核对后点「保存本行」并重测','ok');return}
   var act=t.closest('[data-mp-action]');if(act){ev.preventDefault();ev.stopPropagation();var row=act.closest('details[data-mp-id]');if(!row)return;var kind=row.getAttribute('data-mp-kind'),pro=stMpFind(kind,row.getAttribute('data-mp-id'));if(pro)stMpRowAction(kind,pro,act.getAttribute('data-mp-action'),act,row);return}
   var add=t.closest('[data-mp-add]');if(add){ev.preventDefault();stMpAddProvider(add.getAttribute('data-mp-add'));return}
   var up=t.closest('[data-mp-fb-up]'),down=t.closest('[data-mp-fb-down]'),del=t.closest('[data-mp-fb-del]');
@@ -270,9 +278,14 @@ function stMpChange(ev){
   if(rrEl){stMpHavest();var oldRr=stMpEmbedSig();var which=rrEl.getAttribute('data-mp-rerank');if(which==='enabled')stMpState.cfg.rerank.enabled=Boolean(rrEl.checked);else if(which==='topN'){var n=Number(rrEl.value);if(isFinite(n)&&n>=1)stMpState.cfg.rerank.topN=Math.min(20,Math.floor(n))}stMpCommit('检索精排设置已更新',oldRr);return}
   var sel=t.closest('[data-mp-models]');if(sel&&sel.value){var row=sel.closest('details[data-mp-id]');if(row)stMpHavestRow(row);var pro=row?stMpFind(row.getAttribute('data-mp-kind'),row.getAttribute('data-mp-id')):null;if(pro){pro.model=String(sel.value||'');stMpRender()}}
 }
+function stMpInput(ev){
+  var t=ev.target;if(!t||!t.matches||!t.matches('[data-mpf="endpointUrl"]'))return;
+  var row=t.closest('details[data-mp-id]');if(!row)return;
+  var hint=row.querySelector('[data-mp-url-hint]');if(hint)hint.innerHTML=stMpHintHtml(row.getAttribute('data-mp-kind'),t.value);
+}
 function stMpMount(){
   var box=$('#stMpMount');if(!box)return;
-  if(!box.getAttribute('data-mp-wired')){box.setAttribute('data-mp-wired','1');box.addEventListener('click',stMpClick);box.addEventListener('change',stMpChange);box.addEventListener('toggle',stMpToggle,true)}
+  if(!box.getAttribute('data-mp-wired')){box.setAttribute('data-mp-wired','1');box.addEventListener('click',stMpClick);box.addEventListener('change',stMpChange);box.addEventListener('input',stMpInput);box.addEventListener('toggle',stMpToggle,true)}
   if(!stMpState.cfg)stMpState.cfg=stMpEmpty();
   stMpRender();
 }

@@ -5,6 +5,7 @@ import {
   loadModelConfigV2,
   MAX_FALLBACK_MODELS,
   resolveNodeBinding,
+  suggestFullEndpointUrl,
   type NodeBindingKey,
   type RuntimeModelConfigV2,
   type RuntimeProviderEntry,
@@ -890,6 +891,7 @@ export function createLlmClient(config: LlmConfig, opts: CreateLlmClientOptions 
     f: { status: number },
     bodyText: string,
     provider: RuntimeProviderEntry,
+    kind?: 'chat' | 'vision' | 'embed',
   ): V2AttemptResult<never> {
     const status = Number(f.status)
     const httpStatus = Number.isFinite(status) && status > 0 ? status : null
@@ -898,12 +900,32 @@ export function createLlmClient(config: LlmConfig, opts: CreateLlmClientOptions 
       .trim()
       .slice(0, 200)
     const failure = describeFailure(httpStatus, String(bodyText ?? ''))
+    const suggested =
+      httpStatus === 404 && kind
+        ? suggestFullEndpointUrl(kind, String(provider.endpointUrl ?? ''))
+        : null
+    const suffix = suggested
+      ? `（疑似缺少路径后缀，建议改为 ${maskUrlSecrets(suggested)}）`
+      : ''
     return {
       ok: false,
       httpStatus,
-      errorDetail: `HTTP ${httpStatus ?? '未知'}${snippet ? `：${snippet}` : ''}`.slice(0, 300),
+      errorDetail: `HTTP ${httpStatus ?? '未知'}${snippet ? `：${snippet}` : ''}${suffix}`.slice(0, 300),
       retryable: failure.retryable,
       channelAuthFailure: failure.channelAuthFailure,
+    }
+  }
+
+  function missingKeyFailure(provider: RuntimeProviderEntry): V2AttemptResult<never> {
+    const hasEnc = Boolean(String(provider.apiKeyEnc ?? '').trim())
+    return {
+      ok: false,
+      httpStatus: null,
+      errorDetail: hasEnc
+        ? '已保存的 API Key 解密失败（请检查 APP_SECRET 或 data/.secret.key，或重新填写密钥）'
+        : '未配置 API Key',
+      retryable: false,
+      channelAuthFailure: true,
     }
   }
 
@@ -1022,9 +1044,7 @@ export function createLlmClient(config: LlmConfig, opts: CreateLlmClientOptions 
     serializedMessagesJson?: string,
   ): Promise<V2AttemptResult<string>> {
     const apiKey = String(provider.apiKey ?? '').trim()
-    if (!apiKey) {
-      return { ok: false, httpStatus: null, errorDetail: '未配置 API Key', retryable: true }
-    }
+    if (!apiKey) return missingKeyFailure(provider)
     const url = String(provider.endpointUrl ?? '').trim()
     const extraFields: Record<string, unknown> = {
       model,
@@ -1073,12 +1093,12 @@ export function createLlmClient(config: LlmConfig, opts: CreateLlmClientOptions 
         f = await v2Fetch(provider, url, undefined, kind, false, options?.signal, buildBody(false))
         if (!f.res) return v2NetworkFailure(f)
       } else {
-        return v2HttpFailure(f, firstErr.text, provider)
+        return v2HttpFailure(f, firstErr.text, provider, kind)
       }
     }
     if (!f.ok) {
       const b = await v2ReadBody(f.res)
-      return v2HttpFailure(f, b.text, provider)
+      return v2HttpFailure(f, b.text, provider, kind)
     }
     if (stream) {
       let full = ''
@@ -1157,9 +1177,7 @@ export function createLlmClient(config: LlmConfig, opts: CreateLlmClientOptions 
     inputs: string[],
   ): Promise<V2AttemptResult<number[][]>> {
     const apiKey = String(provider.apiKey ?? '').trim()
-    if (!apiKey) {
-      return { ok: false, httpStatus: null, errorDetail: '未配置 API Key', retryable: true }
-    }
+    if (!apiKey) return missingKeyFailure(provider)
     const url = String(provider.endpointUrl ?? '').trim()
     const modelName = model.startsWith('models/') ? model : `models/${model}`
     const dims = Number(provider.dimensions)
@@ -1177,7 +1195,7 @@ export function createLlmClient(config: LlmConfig, opts: CreateLlmClientOptions 
       if (!f.res) return v2NetworkFailure(f)
       if (!f.ok) {
         const b = await v2ReadBody(f.res)
-        return v2HttpFailure(f, b.text, provider)
+        return v2HttpFailure(f, b.text, provider, 'embed')
       }
       const parsed = await v2ReadBody(f.res)
       if (parsed.payload === null) {
@@ -1207,7 +1225,7 @@ export function createLlmClient(config: LlmConfig, opts: CreateLlmClientOptions 
       if (!f.res) return v2NetworkFailure(f)
       if (!f.ok) {
         const b = await v2ReadBody(f.res)
-        return v2HttpFailure(f, b.text, provider)
+        return v2HttpFailure(f, b.text, provider, 'embed')
       }
       const parsed = await v2ReadBody(f.res)
       if (parsed.payload === null) {
@@ -1240,9 +1258,7 @@ export function createLlmClient(config: LlmConfig, opts: CreateLlmClientOptions 
     options?: LlmEmbedOptions,
   ): Promise<V2AttemptResult<number[][]>> {
     const apiKey = String(provider.apiKey ?? '').trim()
-    if (!apiKey) {
-      return { ok: false, httpStatus: null, errorDetail: '未配置 API Key', retryable: true }
-    }
+    if (!apiKey) return missingKeyFailure(provider)
     const url = String(provider.endpointUrl ?? '').trim()
     if (isGeminiEmbedUrl(url)) return v2GeminiEmbedOnce(provider, model, inputs)
     const teiMode = isTeiEmbedUrl(url)
@@ -1272,10 +1288,10 @@ export function createLlmClient(config: LlmConfig, opts: CreateLlmClientOptions 
         if (!f.res) return v2NetworkFailure(f)
         if (!f.ok) {
           const b2 = await v2ReadBody(f.res)
-          return v2HttpFailure(f, b2.text, provider)
+          return v2HttpFailure(f, b2.text, provider, 'embed')
         }
       } else {
-        return v2HttpFailure(f, firstBody.text, provider)
+        return v2HttpFailure(f, firstBody.text, provider, 'embed')
       }
     }
     const parsed = await v2ReadBody(f.res)
@@ -1831,7 +1847,12 @@ export function createLlmClient(config: LlmConfig, opts: CreateLlmClientOptions 
   }
 
   function isConfigured(): boolean {
-    if (v2Config && v2EnabledProviders(v2Config.chat).length > 0) return true
+    if (v2Config) {
+      const enabledChat = v2EnabledProviders(v2Config.chat)
+      if (enabledChat.length > 0) {
+        return enabledChat.some((p) => String(p.apiKey ?? '').trim().length > 0)
+      }
+    }
     return Boolean(chatEndpoint.baseUrl && chatEndpoint.apiKey)
   }
 

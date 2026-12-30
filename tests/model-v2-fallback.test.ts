@@ -12,9 +12,12 @@ import {
   publicModelConfigV2,
   saveModelConfigV2,
   sanitizeModelConfigV2ForSave,
+  suggestFullEndpointUrl,
   type RuntimeModelConfigV2,
 } from '../src/ai/model-config.js'
 import { createLlmClient, LlmFallbackError } from '../src/ai/llm-client.js'
+import { settingsModelsJs } from '../src/ui/views/settings-models.js'
+import vm from 'node:vm'
 import { callRerankProviders } from '../src/kb/rerank.js'
 import { ensureInitialAdmin, openDatabase, type Db } from '../src/ledger/db.js'
 import { createApp } from '../src/server/http.js'
@@ -774,5 +777,257 @@ describe('Model Config V2 · sanitize helpers', () => {
     expect((pub as any).chat[0].hasKey).toBe(true)
     expect((pub as any).chat[0].apiKeyEnc).toBeUndefined()
     expect(JSON.stringify(pub)).not.toContain('sk-roundtrip-4321')
+  })
+})
+
+describe('Model Config V2 · base URL 404 诊断、空密钥与解密失败排查', () => {
+  it('suggestFullEndpointUrl 仅对裸域名与已知前缀建议完整路径，不改动自定义路径或已完整 URL', () => {
+    expect(suggestFullEndpointUrl('chat', 'http://192.0.2.10:8788/v1')).toBe(
+      'http://192.0.2.10:8788/v1/chat/completions',
+    )
+    expect(suggestFullEndpointUrl('chat', 'http://192.0.2.10:8788/v1/')).toBe(
+      'http://192.0.2.10:8788/v1/chat/completions',
+    )
+    expect(suggestFullEndpointUrl('chat', 'http://192.0.2.10:8788')).toBe(
+      'http://192.0.2.10:8788/v1/chat/completions',
+    )
+    expect(suggestFullEndpointUrl('embed', 'https://api.example.com/compatible-mode/v1')).toBe(
+      'https://api.example.com/compatible-mode/v1/embeddings',
+    )
+    expect(suggestFullEndpointUrl('rerank', 'https://api.example.com/v1')).toBe(
+      'https://api.example.com/v1/rerank',
+    )
+    expect(suggestFullEndpointUrl('chat', 'http://192.0.2.10:8788/v1/chat/completions')).toBeNull()
+    expect(suggestFullEndpointUrl('chat', 'http://custom.local/custom/chat-entry')).toBeNull()
+    expect(suggestFullEndpointUrl('chat', 'http://custom.local/v1?x=1')).toBeNull()
+    expect(suggestFullEndpointUrl('chat', 'ftp://custom.local/v1')).toBeNull()
+  })
+
+  it('V2 test-ai 填 /v1 返回 404 时仍原样请求（URL 零猜测），并返回 suggestedEndpointUrl 与 hint', async () => {
+    const w = await createWorld()
+    const cookie = await login(w.base)
+    const calls: string[] = []
+    w.mockFetch = (async (input: any) => {
+      calls.push(typeof input === 'string' ? input : String(input?.url ?? input))
+      return responseText('{"error":{"message":"not found","type":"invalid_request_error","code":404}}', 404)
+    }) as unknown as typeof fetch
+
+    const res = await api(w.base, 'POST', '/api/settings/test-ai', {
+      cookie,
+      body: {
+        kind: 'chat',
+        providerId: 'chat-base-404',
+        provider: {
+          endpointUrl: 'http://mock-base.local:8788/v1',
+          model: 'deepseek-test',
+          apiKey: 'sk-test-404',
+        },
+      },
+    })
+    expect(res.status).toBe(200)
+    expect(calls).toEqual(['http://mock-base.local:8788/v1'])
+    const data = res.json?.data ?? {}
+    expect(data.ok).toBe(false)
+    expect(data.httpStatus).toBe(404)
+    expect(data.suggestedEndpointUrl).toBe('http://mock-base.local:8788/v1/chat/completions')
+    expect(String(data.hint ?? '')).toContain('http://mock-base.local:8788/v1/chat/completions')
+  })
+
+  it('空 API Key 不重复重试同通道 fallbackModels，直接跳到备用通道；全空时 isConfigured() 为 false', async () => {
+    const cfgNoKey: RuntimeModelConfigV2 = {
+      version: 2,
+      chat: [
+        {
+          id: 'p1',
+          name: '空密钥通道',
+          endpointUrl: 'http://no-key.local/v1/chat/completions',
+          apiKeyEnc: '',
+          apiKey: '',
+          model: 'm1',
+          fallbackModels: ['m2', 'm3', 'm4', 'm5', 'm6'],
+          enabled: true,
+        },
+      ],
+      vision: [],
+      embed: [],
+      rerank: { enabled: false, topN: 6, providers: [] },
+    }
+    const clientNoKey = createLlmClient(
+      { baseUrl: '', apiKey: '', chatModel: '', visionModel: '', embedModel: '', modelConfigV2: cfgNoKey },
+      { fetchImpl: (async () => { throw new Error('should not fetch') }) as any, modelConfigV2: cfgNoKey },
+    )
+    expect(clientNoKey.isConfigured()).toBe(false)
+    let caught: unknown
+    try {
+      await clientNoKey.chat([{ role: 'user', content: 'hi' }])
+    } catch (err) {
+      caught = err
+    }
+    expect(caught).toBeInstanceOf(LlmFallbackError)
+    expect((caught as LlmFallbackError).attempts).toHaveLength(1)
+    expect((caught as LlmFallbackError).message).toContain('未配置 API Key')
+
+    // 若备用通道有密钥，立即跳过通道 1 剩余模型并命中通道 2
+    const cfgWithBackup: RuntimeModelConfigV2 = {
+      ...cfgNoKey,
+      chat: [
+        ...cfgNoKey.chat,
+        {
+          id: 'p2',
+          name: '有密钥备用',
+          endpointUrl: 'http://backup.local/v1/chat/completions',
+          apiKeyEnc: '',
+          apiKey: 'sk-backup-ok',
+          model: 'b1',
+          enabled: true,
+        },
+      ],
+    }
+    const called: string[] = []
+    const clientBackup = createLlmClient(
+      { baseUrl: '', apiKey: '', chatModel: '', visionModel: '', embedModel: '', modelConfigV2: cfgWithBackup },
+      {
+        fetchImpl: (async (url: any) => {
+          called.push(String(url))
+          return responseJson({ choices: [{ message: { content: 'fallback-ok' } }] })
+        }) as any,
+        modelConfigV2: cfgWithBackup,
+      },
+    )
+    expect(clientBackup.isConfigured()).toBe(true)
+    expect(await clientBackup.chat([{ role: 'user', content: 'hi' }])).toBe('fallback-ok')
+    expect(called).toEqual(['http://backup.local/v1/chat/completions'])
+  })
+
+  it('密文存在但解密失败时：publicModelConfigV2 标记 keyDecryptFailed，运行时与 test-ai 均提示解密失败', async () => {
+    const w = await createWorld()
+    const cookie = await login(w.base)
+    const otherKey = Buffer.alloc(32, 7)
+    const foreignEnc = encryptSecret('sk-other-secret-9999', otherKey)
+    w.db
+      .prepare(`UPDATE app_settings SET model_config_v2_json = ? WHERE id = 1`)
+      .run(
+        JSON.stringify({
+          version: 2,
+          chat: [
+            {
+              id: 'chat-dec-fail',
+              name: '解密异常通道',
+              endpointUrl: 'http://dec.local/v1/chat/completions',
+              apiKeyEnc: foreignEnc,
+              model: 'm-dec',
+              enabled: true,
+            },
+          ],
+          vision: [],
+          embed: [],
+          rerank: { enabled: false, topN: 6, providers: [] },
+        }),
+      )
+    const loaded = loadModelConfigV2(w.db, w.secretKey)
+    expect(loaded.chat[0].apiKey).toBe('')
+    const pub = publicModelConfigV2(loaded) as any
+    expect(pub.chat[0].keyDecryptFailed).toBe(true)
+
+    const client = createLlmClient(
+      { baseUrl: '', apiKey: '', chatModel: '', visionModel: '', embedModel: '', modelConfigV2: loaded },
+      { fetchImpl: (async () => { throw new Error('should not fetch') }) as any, modelConfigV2: loaded },
+    )
+    expect(client.isConfigured()).toBe(false)
+    await expect(client.chat([{ role: 'user', content: 'hi' }])).rejects.toThrow(/解密失败/)
+
+    const probeRes = await api(w.base, 'POST', '/api/settings/test-ai', {
+      cookie,
+      body: { kind: 'chat', providerId: 'chat-dec-fail' },
+    })
+    expect(probeRes.status).toBe(200)
+    expect(probeRes.json?.data?.ok).toBe(false)
+    expect(String(probeRes.json?.data?.errorDetail ?? '')).toContain('解密失败')
+  })
+
+  it('PUT /api/settings 变更通道域名/端口且未重填密钥时，安全清空原密钥并返回 warnings', async () => {
+    const w = await createWorld()
+    const cookie = await login(w.base)
+    const put1 = await api(w.base, 'PUT', '/api/settings', {
+      cookie,
+      body: {
+        modelConfig: {
+          version: 2,
+          chat: [
+            {
+              id: 'c-origin',
+              name: '主对话',
+              endpointUrl: 'http://old-host.local:8000/v1/chat/completions',
+              apiKey: 'sk-old-origin-key',
+              model: 'm1',
+              enabled: true,
+            },
+          ],
+          vision: [],
+          embed: [],
+          rerank: { enabled: false, topN: 6, providers: [] },
+        },
+      },
+    })
+    expect(put1.status).toBe(200)
+    const put2 = await api(w.base, 'PUT', '/api/settings', {
+      cookie,
+      body: {
+        modelConfig: {
+          version: 2,
+          chat: [
+            {
+              id: 'c-origin',
+              name: '主对话',
+              endpointUrl: 'http://new-host.local:8788/v1/chat/completions',
+              apiKey: '',
+              model: 'm1',
+              enabled: true,
+            },
+          ],
+          vision: [],
+          embed: [],
+          rerank: { enabled: false, topN: 6, providers: [] },
+        },
+      },
+    })
+    expect(put2.status).toBe(200)
+    expect(put2.json?.data?.modelConfig?.chat?.[0]?.hasKey).toBe(false)
+    expect(Array.isArray(put2.json?.data?.warnings)).toBe(true)
+    expect(String(put2.json?.data?.warnings?.[0] ?? '')).toContain('已清空原保存密钥')
+  })
+
+  it('设置页 UI 示例路径与 404 诊断卡片支持正确示例与一键补全', () => {
+    const sandbox: any = {
+      esc: (s: any) =>
+        String(s ?? '')
+          .replace(/&/g, '&amp;')
+          .replace(/</g, '&lt;')
+          .replace(/>/g, '&gt;')
+          .replace(/"/g, '&quot;'),
+      URL,
+      TV: { api: async () => ({}), toast: () => {}, confirmDialog: async () => false },
+      stState: { settings: {} },
+      $: () => null,
+      $$: () => [],
+    }
+    vm.createContext(sandbox)
+    vm.runInContext(settingsModelsJs, sandbox)
+    expect(sandbox.stMpExample('embed')).toBe('api.example.com/v1/embeddings')
+    expect(sandbox.stMpExample('rerank')).toBe('api.example.com/v1/rerank')
+    expect(sandbox.stMpSuggestUrl('chat', 'http://192.0.2.10:8788/v1')).toBe(
+      'http://192.0.2.10:8788/v1/chat/completions',
+    )
+    const card = sandbox.stDiagCardHtml('chat', {
+      ok: false,
+      httpStatus: 404,
+      targetUrl: 'http://192.0.2.10:8788/v1',
+      keySource: 'stored',
+      errorDetail: '{"error":{"message":"not found"}}',
+    })
+    expect(card).toContain('排障建议')
+    expect(card).toContain('http://192.0.2.10:8788/v1/chat/completions')
+    expect(card).toContain('data-mp-apply-url=')
+    expect(card).toContain('填入建议地址')
   })
 })
