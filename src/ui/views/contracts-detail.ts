@@ -8,6 +8,7 @@ const contractsDetailBaseJs = String.raw`
 function ctMsLabel(s){return s==='paid'?'已收款':(s==='waived'?'已豁免':'待收款')}
 function ctInvLabel(s){return s==='voided'?'已作废':(s==='red_offset'?'已红冲':'有效')}
 function ctToday(){var d=new Date();return d.getFullYear()+'-'+pad2(d.getMonth()+1)+'-'+pad2(d.getDate())}
+function ctIsPreviewableRef(ref){return TV.fpExt&&TV.fpExt.isPreviewableRef?TV.fpExt.isPreviewableRef(ref):/^(nas:|blob:|output:)/.test(String(ref||'').trim())}
 
 function ctMilestoneHtml(m){
   if(Number(ctState.msEdit)===Number(m.id))return ctMsEditHtml(m);
@@ -35,7 +36,7 @@ function ctInvoiceHtml(inv){
     html+='<button type="button" class="tv-btn tv-btn-ghost" data-inv="'+esc(inv.id)+'" data-inv-status="voided">作废</button>';
     html+='<button type="button" class="tv-btn tv-btn-ghost" data-inv="'+esc(inv.id)+'" data-inv-status="red_offset">红冲</button>';
   }
-  if(inv.source_ref)html+='<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-preview-open="'+esc(inv.source_ref)+'" data-preview-title="'+esc(inv.invoice_no||'发票原件')+'">预览</button>';
+  if(ctIsPreviewableRef(inv.source_ref))html+='<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-preview-open="'+esc(inv.source_ref)+'" data-preview-title="'+esc(inv.invoice_no||'发票原件')+'">预览</button>';
   return html+'</div>';
 }
 function ctPaymentHtml(p){
@@ -44,7 +45,7 @@ function ctPaymentHtml(p){
   html+='<span>'+esc(p.payer_name||'付款方未填写')+'</span>';
   html+='<span class="tv-muted">收款主体：'+esc(p.receiver_entity||'未填写')+'</span>';
   html+='<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-pay-edit="'+esc(p.id)+'">编辑</button>';
-  if(p.source_ref)html+='<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-preview-open="'+esc(p.source_ref)+'" data-preview-title="收款回单">预览</button>';
+  if(ctIsPreviewableRef(p.source_ref))html+='<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-preview-open="'+esc(p.source_ref)+'" data-preview-title="收款回单">预览</button>';
   return html+'</div>';
 }
 

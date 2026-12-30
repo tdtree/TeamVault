@@ -66,7 +66,7 @@ function certTableHtml(){
     var acts=(canEdit()?'<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-ct-renew="'+esc(r.id)+'">换版</button> ':'')
       +'<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-ct-ver="'+esc(r.id)+'">版本</button> '
       +(canEdit()?'<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-ct-edit="'+esc(r.id)+'">编辑</button> <button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-ct-del="'+esc(r.id)+'">删除</button>':'');
-    var pv=r.source_ref?' <button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-preview-open="'+esc(r.source_ref)+'" data-preview-title="'+esc(r.cert_name||'证照')+'">预览</button>':'';
+    var pv=(TV.fpExt&&TV.fpExt.isPreviewableRef?TV.fpExt.isPreviewableRef(r.source_ref):/^(nas:|blob:|output:)/.test(String(r.source_ref||'').trim()))?' <button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-preview-open="'+esc(r.source_ref)+'" data-preview-title="'+esc(r.cert_name||'证照')+'">预览</button>':'';
     h+='<tr><td class="tv-sticky-col"><b>'+esc(r.cert_name||'-')+'</b>'+pv+'</td><td>'+esc(r.holder_entity||'-')+'</td>'
       +'<td>'+G().relBadge(r.entity_relation)+'</td><td class="tv-num">'+esc(r.cert_no||'-')+'</td><td class="num">'+esc(r.expire_date||'-')+'</td>'
       +'<td class="tv-muted" style="max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="'+esc(r.relation_reason||'')+'">'+esc(r.relation_reason||'-')+'</td>'

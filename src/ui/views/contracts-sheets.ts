@@ -35,7 +35,8 @@ function ctOpenSpacePicker(spaces,cb){
   };
 }
 function ctRefBtn(ref,title){
-  if(!ref)return '<span class="tv-muted">-</span>';
+  var ok=TV.fpExt&&TV.fpExt.isPreviewableRef?TV.fpExt.isPreviewableRef(ref):/^(nas:|blob:|output:)/.test(String(ref||'').trim());
+  if(!ok)return '<span class="tv-muted">-</span>';
   return '<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-preview-open="'+esc(ref)+'" data-preview-title="'+esc(title||'附件原件')+'">预览</button>';
 }
 function ctFit(txt,opts){
@@ -179,7 +180,7 @@ function ctSheetDepositsHtml(){
     var paid=Number(d.paid_amount!=null?d.paid_amount:(d.amount||0));
     var unret=d.status==='forfeited'?0:Math.max(0,Number(d.unreturned_amount!=null?d.unreturned_amount:(paid-Number(d.returned_amount||0))));
     var st=d.status==='forfeited'?['red','已扣除']:(unret<=0&&paid>0?['green','已退清']:(d.is_overdue?['red','超期未退']:(Number(d.returned_amount||0)>0?['blue','部分退回']:['amber','未退回'])));
-    var vref=d.paid_source_ref||d.return_source_ref||'';
+    var vref=(TV.fpExt&&TV.fpExt.isPreviewableRef?TV.fpExt.isPreviewableRef(d.paid_source_ref):/^(nas:|blob:|output:)/.test(String(d.paid_source_ref||'').trim()))?d.paid_source_ref:((TV.fpExt&&TV.fpExt.isPreviewableRef?TV.fpExt.isPreviewableRef(d.return_source_ref):/^(nas:|blob:|output:)/.test(String(d.return_source_ref||'').trim()))?d.return_source_ref:'');
     h+='<tr><td class="tv-sticky-col">'+(d.contract_id?('<a href="javascript:void(0)" data-wb-cid="'+esc(d.contract_id)+'">'+ctFit(d.project_name||d.contract_no||('#'+d.contract_id),{bold:true,maxW:220})+'</a>'):ctFit(d.project_name||'未关联',{bold:true,maxW:220}))+'</td>'
       +'<td><span class="tv-badge">'+esc(d.deposit_type||'保证金')+'</span></td>'
       +'<td>'+ctFit(d.payee_name,{maxW:170})+'</td>'

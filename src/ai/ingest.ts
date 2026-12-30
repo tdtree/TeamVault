@@ -853,9 +853,13 @@ export async function ingestNasCandidate(
   if (!markdown) {
     return { draft: null, skipped: true, reason: 'NAS 文件解析内容为空' }
   }
-  const sourceRef =
-    textOf(input.sourceRef) ||
-    `nas:${Number.isFinite(spaceId) ? spaceId : 0}:${relPath || 'unknown'}`
+  const rawSourceRef = textOf(input.sourceRef)
+  const hasValidSpaceId = Number.isFinite(spaceId) && spaceId > 0
+  const sourceRef = rawSourceRef
+    ? /^(nas:|blob:|output:)/.test(rawSourceRef) || !hasValidSpaceId
+      ? rawSourceRef
+      : `nas:${spaceId}:${rawSourceRef}`
+    : `nas:${Number.isFinite(spaceId) ? spaceId : 0}:${relPath || 'unknown'}`
   return extractLedgerFromText(
     db,
     {

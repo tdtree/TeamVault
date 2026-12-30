@@ -35,6 +35,10 @@ function classify(ref, title){
   if(e==='ofd')return {ext:e,kind:'ofd'};
   return {ext:e,kind:'binary'};
 }
+function isPreviewableRef(ref){
+  var s=String(ref||'').trim();
+  return /^(nas:|blob:|output:)/.test(s);
+}
 function previewUrl(ref, dl){
   return '/api/files/preview?source_ref='+encodeURIComponent(String(ref||''))+(dl?'&download=1':'');
 }
@@ -229,7 +233,7 @@ function fitZoomPct(stage, img, rotDeg){
   var sh=Math.max(200,(stage.clientHeight||520)-24);
   return Math.max(25,Math.min(100,Math.round(Math.min(sw/iw,sh/ih)*100)));
 }
-TV.fpExt={escAttr:escAttr,extOf:extOf,classify:classify,previewUrl:previewUrl,bytesText:bytesText,
+TV.fpExt={escAttr:escAttr,extOf:extOf,classify:classify,isPreviewableRef:isPreviewableRef,previewUrl:previewUrl,bytesText:bytesText,
   timeText:timeText,tableHtml:tableHtml,sheetsOf:sheetsOf,sheetTabsHtml:sheetTabsHtml,binaryHtml:binaryHtml,
   mdToHtml:mdToHtml,mediaHtml:mediaHtml,pdfPageHtml:pdfPageHtml,imgStageHtml:imgStageHtml,
   applyTransform:applyTransform,fitZoomPct:fitZoomPct};

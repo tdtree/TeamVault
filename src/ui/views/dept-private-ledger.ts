@@ -68,7 +68,7 @@ function entriesHtml(dept){
       +'<td>'+esc(r.counterparty||'-')+'</td>'
       +'<td>'+esc(r.summary||'-')+'</td>'
       +'<td>'+(r.project_tag?('<span class="tv-badge blue">'+esc(r.project_tag)+'</span>'):'-')+'</td>'
-      +'<td>'+(r.source_ref?('<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-preview-open="'+esc(r.source_ref)+'" data-preview-title="私账凭证">预览</button>'):'<span class="tv-muted">-</span>')+'</td>'
+      +'<td>'+((TV.fpExt&&TV.fpExt.isPreviewableRef?TV.fpExt.isPreviewableRef(r.source_ref):/^(nas:|blob:|output:)/.test(String(r.source_ref||'').trim()))?('<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-preview-open="'+esc(r.source_ref)+'" data-preview-title="私账凭证">预览</button>'):'<span class="tv-muted">-</span>')+'</td>'
       +(writable?'<td style="white-space:nowrap"><button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-pl-edit="'+esc(r.id)+'">编辑</button> <button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-pl-del="'+esc(r.id)+'">删除</button></td>':'')
       +'</tr>';
   });

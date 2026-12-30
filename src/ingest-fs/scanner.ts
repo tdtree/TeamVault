@@ -1353,7 +1353,7 @@ async function scanSpaceWithWorker(
                 spaceName: space.name,
                 relPath: row.rel_path,
                 virtualPath: row.rel_path,
-                sourceRef: row.rel_path,
+                sourceRef: normalizeNasSourceRef(spaceId, row.rel_path),
                 markdown: parsed.markdown,
                 contentHash: parsed.contentHash,
                 fileHash: parsed.contentHash,
@@ -1386,6 +1386,13 @@ async function scanSpaceWithWorker(
 }
 
 // ==================== 单空间扫描 ====================
+
+function normalizeNasSourceRef(spaceId: number, relPath: string): string {
+  const raw = String(relPath ?? '').trim()
+  if (!raw) return ''
+  if (/^(nas:|blob:|output:)/.test(raw)) return raw
+  return `nas:${spaceId}:${raw}`
+}
 
 const EMPTY_RESULT: ScanSpaceResult = { processed: 0, indexed: 0, skipped: 0, encrypted: 0, capped: 0, errors: 0 }
 
@@ -2145,7 +2152,7 @@ async function runScanSpace(
                 spaceName: space.name,
                 relPath: item.relPath,
                 virtualPath: item.relPath,
-                sourceRef: item.relPath,
+                sourceRef: normalizeNasSourceRef(Number(space.id), item.relPath),
                 markdown: parseResult.markdown,
                 contentHash: parseResult.contentHash,
                 fileHash: parseResult.contentHash,
