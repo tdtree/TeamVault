@@ -48,7 +48,8 @@ function rpProjKpisHtml(hub, activeFilter, tab){
       + '<span class="tv-wb-kpi"><span class="tv-muted">平均进度</span><b style="color:var(--primary)">' + avgPct + '%</b></span>'
       + pill('has_changes', '发生变更项目', chgProjCnt + '个 / 共' + changes.length + '次', chgProjCnt > 0 ? 'amber' : '')
       + pill('has_sub', '分包/排期', subCnt + '项分包 / ' + staffing.length + '条', '')
-      + '<span class="tv-wb-kpi"><span class="tv-muted">关联知识库文档</span><b>' + docTotal + '</b></span>';
+      + '<span class="tv-wb-kpi"><span class="tv-muted">关联知识库文档</span><b>' + docTotal + '</b></span>'
+      + '<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-pt-overview="1">项目报价树</button>';
   }
   if(activeFilter) h += '<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-rp-filter="" style="margin-left:auto">清除筛选</button>';
   else h += '<span class="tv-muted" style="margin-left:auto">单击项目行展开全息时间线与知识库关联原件</span>';
@@ -105,7 +106,8 @@ function rpProjTracksHtml(rows, filter, activePid){
       + '<td class="tv-col-sep">' + chgHtml + '</td>'
       + '<td class="tv-col-sep">' + TV.fitTextHtml(p.staffing_summary || p.staffing_plan, { maxW:220 }) + '</td>'
       + '<td class="num tv-col-sep">' + (docs > 0 ? ('<span class="tv-badge blue">' + docs + '</span>') : '<span class="tv-muted">0</span>') + '</td>'
-      + '<td style="white-space:nowrap"><button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-rp-chgnew="' + esc(p.id || '') + '" data-rp-chgname="' + esc(p.project_name || '') + '">+变更</button> '
+      + '<td style="white-space:nowrap"><button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-pt-open="' + esc(p.id || 0) + '" data-pt-name="' + esc(p.project_name || '') + '">报价树</button> '
+      + '<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-rp-chgnew="' + esc(p.id || '') + '" data-rp-chgname="' + esc(p.project_name || '') + '">+变更</button> '
       + '<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-rp-pedit="' + esc(p.id || '') + '" data-rp-peditname="' + esc(p.project_name || '') + '">编辑</button></td></tr>';
   });
   return h + '</tbody></table>';

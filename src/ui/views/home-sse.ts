@@ -15,6 +15,7 @@ function hmCellText(key,val){
 }
 function hmCardHtml(card,idx){
   if(card&&card.type==='memory_update_suggestion'&&typeof hmMemoryCardHtml==='function')return hmMemoryCardHtml(card,idx);
+  if(card&&card.type==='project_quote_confirm'&&TV.projectTree&&typeof TV.projectTree.confirmCardHtml==='function')return TV.projectTree.confirmCardHtml(card,idx);
   var cols=card.columns||[];var rows=card.rows||[];
   var html='<div class="tv-card tv-chat-card" data-card-idx="'+idx+'">';
   html+='<div class="tv-row" style="display:flex;gap:8px;align-items:center"><b>'+esc(card.title||'查询结果')+'</b><span style="flex:1"></span>';

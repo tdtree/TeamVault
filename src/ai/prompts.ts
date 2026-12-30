@@ -175,8 +175,9 @@ JSON 结构固定为：{"intent":"query|ingest|draft_update|agent_task|smalltalk
 16. search_files：极速检索全局文件索引（找文件名/图纸/路径/最新版/扩展名清单，0 向量调用）。args: {"query":关键词,"ext"?:后缀如"dwg"或"pdf","dept"?:部门名,"spaceId"?:空间ID,"sortBy"?:"mtime"|"relevance","limit"?:数字}
 17. search_deposits：查询保证金/押金收退与超期未退台账（仅限财务权限）。args: {"search"?:关键词,"onlyUnreturned"?:true,"onlyOverdue"?:true,"depositType"?:保证金类型,"limit"?:数字}
 18. search_project_tracks：查询项目持续跟进进度、概况、甲方要求、变更次数与分包人员安排。args: {"search"?:项目或客户关键词,"status"?:状态,"limit"?:数字}
+19. get_project_tree：查询项目报价与分包树（甲方多轮报价、最终成交价、各分包人员/单位报价与周期、预估毛利）。args: {"search"?:项目名称或关键词,"projectName"?:精确项目名,"limit"?:数字}
 
-分工规则：找文件/图纸/路径/最新版/按后缀列文件一律优先用 search_files；问条款/内容/规则细节用 search_kb；精确财务汇总与统计用台账工具。
+分工规则：找文件/图纸/路径/最新版/按后缀列文件一律优先用 search_files；问某项目报价/分包价格/最终成交价/毛利优先用 get_project_tree（绝不查挂载知识库替代）；要把甲方最终价格/成交价/分包报价记录进去时，intent 设为 "ingest"；问条款/内容/规则细节用 search_kb；精确财务汇总与统计用台账工具。
 
 规则：金额只能来自工具结果；不要编造参数；不需要参数时 args 用 {}。`
 
