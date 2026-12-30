@@ -184,7 +184,7 @@ function addCompanyCerts(
       versionLabel: str(row.version_label),
       isLatest: Number(row.is_latest ?? 1) === 1,
       sourceRef: str(row.source_ref) || `company_cert:${id}`,
-      route: `#/certs?id=${id}`,
+      route: '#/dept/admin_ops',
       updatedAt: Number(row.created_at ?? 0) || 0,
       score: 40,
     })
@@ -224,7 +224,7 @@ function addRegisteredStaff(
       versionLabel: str(row.version_label),
       isLatest: Number(row.is_latest ?? 1) === 1,
       sourceRef: `registered_staff:${id}`,
-      route: `#/staff?id=${id}`,
+      route: '#/dept/admin_ops',
       updatedAt: Number(row.created_at ?? 0) || 0,
       score: 40,
     })
@@ -885,7 +885,7 @@ function collectFastItems(
           size: 0,
           mtimeMs: Number(row.created_at ?? 0) || 0,
           sourceRef: str(row.source_ref) || `company_cert:${id}`,
-          route: `#/certs?id=${id}`,
+          route: '#/dept/admin_ops',
           isLatest: Number(row.is_latest ?? 1) === 1,
           versionLabel: str(row.version_label),
         })
@@ -929,7 +929,7 @@ function collectFastItems(
           size: 0,
           mtimeMs: Number(row.created_at ?? 0) || 0,
           sourceRef: `registered_staff:${id}`,
-          route: `#/staff?id=${id}`,
+          route: '#/dept/admin_ops',
           isLatest: Number(row.is_latest ?? 1) === 1,
           versionLabel: str(row.version_label),
         })

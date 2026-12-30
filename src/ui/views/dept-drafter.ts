@@ -1,5 +1,5 @@
 /**
- * 部门板块附：Word 模板库管理与合同起草工作台。
+ * 部门板块附：模板与合同起草工作台。
  * 支持 .docx 模板上传、一句话起草、缺失变量补全、合规检查、下载 Word 与同步待确认草稿。
  * 暴露 TV.deptDrafter.panel(kind, container, dept)。
  */
@@ -14,7 +14,7 @@ function canManage(){return Boolean(TV.can&&(TV.can('is_admin')||TV.can('can_man
 function canDelete(){return Boolean(TV.can&&(TV.can('is_admin')||TV.can('can_manage_kb')))}
 function canSync(){return Boolean(TV.can&&TV.can('can_edit_ledger'))}
 function canDl(){return Boolean(TV.canDownload?TV.canDownload():(TV.can&&(TV.can('is_admin')||TV.can('can_download'))))}
-var dt={templates:[],selectedId:0,values:{},missing:[],questions:[],lint:null,prompt:'',busy:false,drafterMode:false};
+var dt={templates:[],selectedId:0,values:{},missing:[],questions:[],lint:null,prompt:'',busy:false};
 
 function templateById(id){return dt.templates.filter(function(t){return Number(t.id)===Number(id)})[0]||null}
 function currentTemplate(){
@@ -172,30 +172,31 @@ async function syncDraft(container){
   try{
     var res=await TV.api('POST','/api/templates/'+tpl.id+'/sync-draft',{values:dt.values});
     dt.lint=res&&res.lint?res.lint:null;
-    if(dt.lint&&dt.lint.ok){TV.toast('合规核验通过，已同步到待确认草稿箱','ok')}
-    else{TV.toast('合规核验未通过，请按提示修正变量','warn')}
+    if(res&&res.skipped){TV.toast((dt.lint&&dt.lint.ok)?'草稿已存在，已跳过重复生成':'草稿已跳过（重复），且存在合规提醒，请按下方提示修正','warn')}
+    else if(dt.lint&&dt.lint.ok){TV.toast('合规核验通过，已同步到待确认草稿箱','ok')}
+    else{TV.toast('草稿已生成并入待确认箱，但存在合规提醒，请核对修正后再确认','warn')}
   }catch(e){TV.toast(e.message||'同步草稿失败','err')}
   if(btn){btn.disabled=!canSync();btn.textContent='合规自检并同步草稿'}
   renderAll(container);
 }
-function openPanel(container,dept,kind){
-  var wantDraft=kind==='contract_drafter';
-  container.innerHTML='<div class="tv-card" style="margin-bottom:10px;background:var(--card)">'
+function openPanel(container,dept){
+  container.innerHTML='<div class="tv-card" style="background:var(--card)">'
+    +'<div class="tv-row" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:10px;padding-bottom:8px;border-bottom:1px solid var(--border)">'
+    +'<span style="color:var(--primary)">'+icon('edit','起')+'</span><b>模板与合同起草</b>'
+    +'<span class="tv-muted">'+(canDl()?'管理 .docx 模板（{变量名} 占位），一句话起草并补全变量后下载 Word 或转待确认草稿':'管理 .docx 模板（{变量名} 占位），一句话起草并补全变量后转待确认草稿（下载 Word 需管理员开通下载权限）')+'</span>'
+    +'<span style="flex:1"></span><button type="button" class="tv-btn tv-btn-ghost" id="dtRefresh">刷新</button></div>'
+    +'<div style="margin-bottom:14px;padding-bottom:12px;border-bottom:1px solid var(--border)">'
     +'<div class="tv-row" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:8px">'
-    +'<span style="color:var(--primary)">'+icon('file','模')+'</span><b>Word 模板库</b>'
-    +'<span class="tv-muted">上传 .docx 合同模板，变量使用 {变量名} 占位</span><span style="flex:1"></span>'
-    +'<button type="button" class="tv-btn tv-btn-ghost" id="dtRefresh">刷新</button></div>'
+    +'<span style="color:var(--primary)">'+icon('file','模')+'</span><b>模板管理</b><span class="tv-muted" id="dtInfo"></span></div>'
     +'<div class="tv-row" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:8px">'
     +'<input class="tv-input" id="dtName" placeholder="模板名称（默认取文件名）" style="max-width:220px">'
     +'<input class="tv-input" id="dtCat" placeholder="分类（如 施工合同）" style="max-width:170px">'
     +'<input type="file" class="tv-input" id="dtFile" accept=".docx">'
-    +'<button type="button" class="tv-btn tv-btn-primary" id="dtUpload"'+(canManage()?'':' disabled')+'>上传模板</button>'
-    +'<span class="tv-muted" id="dtInfo"></span></div>'
+    +'<button type="button" class="tv-btn tv-btn-primary" id="dtUpload"'+(canManage()?'':' disabled')+'>上传模板</button></div>'
     +'<div id="dtTplList" class="tv-list"></div></div>'
-    +'<div class="tv-card" style="background:var(--card)">'
+    +'<div>'
     +'<div class="tv-row" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:8px">'
-    +'<span style="color:var(--primary)">'+icon('edit','起')+'</span><b>合同起草</b>'
-    +'<span class="tv-muted">'+(canDl()?'一句话生成草稿，补全缺失变量后下载 Word 或转待确认草稿':'一句话生成草稿，补全缺失变量后转待确认草稿（如需下载 Word 请联系管理员开通下载权限）')+'</span></div>'
+    +'<span style="color:var(--primary)">'+icon('edit','起')+'</span><b>合同起草</b></div>'
     +'<div class="tv-grid" style="display:grid;gap:8px;grid-template-columns:repeat(auto-fit,minmax(260px,1fr))">'
     +'<label class="tv-model-row"><span class="tv-muted">选择模板</span><select class="tv-select" id="dtTplSelect"></select></label>'
     +'<label class="tv-model-row"><span class="tv-muted">合同要点描述</span><textarea class="tv-textarea" id="dtPrompt" rows="3" placeholder="例如：为某某公司起草一份装修施工合同，总价 50 万元，分 3 期付款">'+esc(dt.prompt||'')+'</textarea></label></div>'
@@ -205,7 +206,7 @@ function openPanel(container,dept,kind){
     +(canDl()?'<button type="button" class="tv-btn tv-btn-ghost" id="dtRenderBtn">下载 .docx</button>':'')+'</div>'
     +'<div id="dtQuestions" style="margin-top:8px"></div>'
     +'<div id="dtVarsBox" style="margin-top:8px"></div>'
-    +'<div id="dtLintBox" style="margin-top:8px"></div></div>';
+    +'<div id="dtLintBox" style="margin-top:8px"></div></div></div>';
   var up=$('#dtUpload',container);if(up)up.onclick=function(){uploadTemplate(container,dept)};
   var rf=$('#dtRefresh',container);if(rf)rf.onclick=function(){loadTemplates(container,dept)};
   var sel=$('#dtTplSelect',container);
@@ -233,6 +234,6 @@ function openPanel(container,dept,kind){
   if(promptEl)promptEl.oninput=function(){dt.prompt=String(promptEl.value||'')};
   loadTemplates(container,dept);
 }
-TV.deptDrafter={panel:function(kind,container,dept){openPanel(container,dept,kind)}};
+TV.deptDrafter={panel:function(_kind,container,dept){openPanel(container,dept)}};
 })();
 `

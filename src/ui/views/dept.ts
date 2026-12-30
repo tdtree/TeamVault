@@ -21,17 +21,14 @@ var esc=TV.esc;
 function $(s,r){return (r||document).querySelector(s)}
 function $$(s,r){return Array.prototype.slice.call((r||document).querySelectorAll(s))}
 function ic(name,fb){try{return (typeof TV.icon==='function'&&TV.icon(name))||fb||''}catch(e){return fb||''}}
-function fmtMoney(v){var n=Number(v||0);if(!isFinite(n))n=0;return n.toLocaleString('zh-CN',{minimumFractionDigits:2,maximumFractionDigits:2})}
 var PLUGIN_LABEL={
   _report:'部门实时报表',
   deposits:'保证金追踪',project_tracking:'项目持续跟进',
   contracts:'合同与收款',invoices:'发票与账龄',bank_flows:'银行流水',branch_fees:'分公司管理费',
-  quotes:'历史报价',aliases:'客户主体别名',contract_drafter:'合同起草',kb_docs:'知识库文档',nas_spaces:'NAS 空间',
-  doc_templates:'Word 模板库',company_certs:'企业证照',registered_staff:'注册人员',employees:'员工档案',cert_packager:'证照打包',outputs:'部门成果库',private_ledger:'私账记账',
+  quotes:'历史报价',aliases:'客户主体别名',contract_drafter:'模板与合同起草',kb_docs:'知识库文档',nas_spaces:'NAS 空间',
+  doc_templates:'模板与合同起草',company_certs:'企业证照',registered_staff:'注册人员',employees:'员工档案',cert_packager:'证照打包',outputs:'部门成果库',private_ledger:'私账记账',
   design_standards:'规范查询',design_deliverables:'项目成果查询',design_vendors:'委外名录',design_issues:'技术问题库',design_schedule:'人员排期'
 };
-var PLUGIN_ICON={deposits:'shield',project_tracking:'layers',contracts:'file',invoices:'receipt',bank_flows:'bank',branch_fees:'briefcase',doc_templates:'file',contract_drafter:'edit',company_certs:'award',registered_staff:'users',employees:'id',cert_packager:'package',kb_docs:'book',nas_spaces:'folder',outputs:'layers',private_ledger:'lock',
-  design_standards:'book',design_deliverables:'folder',design_vendors:'users',design_issues:'alert',design_schedule:'calendar'};
 var dp={depts:[],dept:null,tab:'',loading:false};
 
 function parseDeptTarget(){
@@ -51,9 +48,9 @@ function findDept(target){
 }
 function pluginLabel(p){return PLUGIN_LABEL[p]||p}
 function quickCardHtml(plugin){
-  if(plugin==='quotes'||plugin==='aliases'){
+  if(plugin==='aliases'){
     return '<div class="tv-card" style="background:var(--card)"><b>'+esc(pluginLabel(plugin))+'</b>'
-      +'<p class="tv-muted">历史报价与客户主体别名统一在台账页维护与查询，支持行内原地编辑。</p>'
+      +'<p class="tv-muted">客户主体别名统一在台账页维护与查询，支持行内原地编辑。</p>'
       +'<div class="tv-row" style="display:flex;gap:8px;flex-wrap:wrap"><a class="tv-btn tv-btn-primary" href="#/ledger">前往报价与到期台账</a>'
       +'<button type="button" class="tv-btn tv-btn-ghost" data-dp-refresh="1">刷新</button></div></div>';
   }
@@ -63,29 +60,7 @@ function quickCardHtml(plugin){
       +'<div class="tv-row" style="display:flex;gap:8px;flex-wrap:wrap"><a class="tv-btn tv-btn-primary" href="#/kb">前往资料与知识库</a>'
       +'<button type="button" class="tv-btn tv-btn-ghost" data-dp-refresh="1">刷新</button></div></div>';
   }
-  if(plugin==='contracts'||plugin==='invoices'){
-    return '<div class="tv-card" style="background:var(--card)"><div class="tv-row" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">'
-      +'<b>'+esc(pluginLabel(plugin))+'</b><span class="tv-muted">合同、收款节点与发票账龄概览</span><span style="flex:1"></span>'
-      +'<a class="tv-btn tv-btn-primary" href="#/contracts">前往合同与收款</a>'
-      +'<button type="button" class="tv-btn tv-btn-ghost" data-dp-refresh="1">刷新</button></div>'
-      +'<div id="dpContractPreview" class="tv-list" style="margin-top:8px"><p class="tv-muted">正在加载合同摘要…</p></div></div>';
-  }
   return '<div class="tv-card" style="background:var(--card)"><b>'+esc(pluginLabel(plugin))+'</b><p class="tv-muted">该业务插件已启用。</p></div>';
-}
-async function loadContractPreview(container){
-  var box=$('#dpContractPreview',container);if(!box)return;
-  try{
-    var res=await TV.api('GET','/api/contracts?limit=5');
-    var list=Array.isArray(res)?res:((res&&(res.items||res.rows||res.contracts))||[]);
-    if(!list.length){box.innerHTML='<div class="tv-muted">暂无合同记录。</div>';return}
-    box.innerHTML=list.slice(0,5).map(function(c){
-      var amount=c.contract_amount!=null?c.contract_amount:c.total_amount;
-      return '<div class="tv-row" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:4px 0;border-bottom:1px solid var(--border)">'
-        +'<b>'+esc(c.contract_no||('合同 #'+c.id))+'</b><span>'+esc(c.customer_name||'')+'</span>'
-        +'<span class="tv-muted">'+esc(c.project_name||'')+'</span><span style="flex:1"></span>'
-        +'<span class="num">'+fmtMoney(amount)+'</span></div>';
-    }).join('');
-  }catch(e){box.innerHTML='<div class="tv-muted">合同摘要暂不可用：'+esc(e.message||'请稍后重试')+'</div>'}
 }
 function renderPanel(container){
   var panel=$('#dpPanel',container);if(!panel||!dp.dept)return;
@@ -111,11 +86,21 @@ function renderPanel(container){
   if(plugin==='design_issues'&&TV.deptDesignKb&&TV.deptDesignKb.issuesPanel){TV.deptDesignKb.issuesPanel(panel,dp.dept);return}
   if(plugin==='design_schedule'&&TV.deptDesignGantt&&TV.deptDesignGantt.schedulePanel){TV.deptDesignGantt.schedulePanel(panel,dp.dept);return}
   panel.innerHTML=quickCardHtml(plugin);
-  if(plugin==='contracts'||plugin==='invoices')loadContractPreview(panel);
 }
 function deptTabList(dept){
-  var plugins=(dept&&Array.isArray(dept.enabledPlugins))?dept.enabledPlugins.slice():[];
-  return ['_report'].concat(plugins);
+  var raw=(dept&&Array.isArray(dept.enabledPlugins))?dept.enabledPlugins:[];
+  var out=['_report'],seen={'_report':true},seenDrafter=false;
+  for(var i=0;i<raw.length;i++){
+    var p=raw[i];
+    if(!p||seen[p])continue;
+    if(p==='doc_templates'||p==='contract_drafter'){
+      if(seenDrafter)continue;
+      seenDrafter=true;
+    }
+    seen[p]=true;
+    out.push(p);
+  }
+  return out;
 }
 function renderTabs(container){
   var tabs=$('#dpTabs',container);if(!tabs)return;

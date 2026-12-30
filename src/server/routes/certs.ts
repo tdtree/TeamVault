@@ -264,6 +264,7 @@ export function registerCertsRoutes(router: Router, _ctx: AppContext): void {
       const rows = listRegisteredStaff(ctx.db, {
         status: ctx.query.get('status') ?? undefined,
         search: ctx.query.get('search') ?? undefined,
+        includeHistorical: ctx.query.get('includeHistorical') === '1',
         limit: parseQueryInt(ctx, 'limit'),
       })
       ctx.ok(rows)
