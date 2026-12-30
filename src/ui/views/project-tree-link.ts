@@ -108,10 +108,11 @@ function openMergeModal(source, onDone){
     + '<div id="ptmChips"></div>'
     + '<label class="tv-model-row"><span class="tv-muted">搜索筛选主项目</span><input class="tv-input" id="ptmSearch" placeholder="输入项目名或甲方筛选"></label>'
     + '<label class="tv-model-row"><span class="tv-muted">选择目标主项目</span><select class="tv-select" id="ptmParent"><option value="0">加载中…</option></select></label>'
-    + '<div class="tv-grid" style="display:grid;gap:7px;grid-template-columns:repeat(auto-fit,minmax(170px,1fr))">'
-    + '<label class="tv-model-row"><span class="tv-muted">分包人/单位（可选覆盖）</span><input class="tv-input" id="ptmParty" value="' + esc(source.partyName || '') + '" placeholder="如 何彩云"></label>'
-    + '<label class="tv-model-row"><span class="tv-muted">专业/角色（可选）</span><input class="tv-input" id="ptmSpec" placeholder="如 设计劳务/结构"></label>'
-    + '</div>'
+    + '<div class="tv-grid" style="display:grid;gap:7px;grid-template-columns:repeat(auto-fit,minmax(160px,1fr))">'
+    + '<label class="tv-model-row"><span class="tv-muted">分包人/单位（可选）</span><input class="tv-input" id="ptmParty" value="' + esc(source.partyName || '') + '" placeholder="如 张工/何彩云"></label>'
+    + '<label class="tv-model-row"><span class="tv-muted">专业（可选）</span><input class="tv-input" list="ptSpecList" id="ptmSpec" placeholder="如 建筑/结构/设计劳务"></label>'
+    + '<label class="tv-model-row"><span class="tv-muted">分包类型</span><select class="tv-select" id="ptmSubType"><option value="">保持原状</option><option value="company">分包单位</option><option value="individual">委外人员</option></select></label>'
+    + '<label class="tv-model-row"><span class="tv-muted">合作方式</span><select class="tv-select" id="ptmAgree"><option value="">保持原状</option><option value="none">无合同</option><option value="agreement">协定/口头</option><option value="contract">有合同</option></select></label></div>'
     + '<label class="tv-model-row"><span class="tv-muted">备注（可选）</span><input class="tv-input" id="ptmNote" placeholder="合并说明"></label>'
     + '<div class="tv-row" style="justify-content:flex-end;gap:6px;margin-top:4px">'
     + '<button type="button" class="tv-btn tv-btn-ghost" id="ptmCancel">取消</button>'
@@ -146,6 +147,8 @@ function openMergeModal(source, onDone){
       sourceQuoteId: srcQid > 0 ? srcQid : undefined,
       partyName: String($('#ptmParty', c).value || '').trim() || undefined,
       specialty: String($('#ptmSpec', c).value || '').trim() || undefined,
+      subcontractType: String($('#ptmSubType', c).value || '').trim() || undefined,
+      agreementType: String($('#ptmAgree', c).value || '').trim() || undefined,
       note: String($('#ptmNote', c).value || '').trim() || undefined
     }).then(function(res){
       TV.toast('已并入主项目分包并保存别名', 'ok');

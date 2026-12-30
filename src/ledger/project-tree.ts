@@ -15,6 +15,8 @@ import type { ProjectTrackRow } from './types.js'
 export type QuoteEntrySide = 'client' | 'subcontract'
 export type QuoteEntryKind = 'quote' | 'revision' | 'final_deal'
 export type QuoteItemOrigin = 'entry' | 'quote' | 'subcontract' | 'contract'
+export type SubcontractType = 'company' | 'individual'
+export type AgreementType = 'contract' | 'agreement' | 'none'
 
 export interface ProjectQuoteEntryRow {
   id: number
@@ -23,6 +25,8 @@ export interface ProjectQuoteEntryRow {
   kind: QuoteEntryKind
   party_name: string
   specialty: string
+  subcontract_type: SubcontractType
+  agreement_type: AgreementType
   round_no: number
   amount: number
   cycle_days: number | null
@@ -43,6 +47,8 @@ export interface ProjectTreeTimelineItem {
   kind: QuoteEntryKind
   party_name: string
   specialty: string
+  subcontract_type: SubcontractType
+  agreement_type: AgreementType
   round_no: number
   display_round: string
   amount: number
@@ -65,6 +71,8 @@ export interface ProjectTreeSubcontractBranch {
   party_key: string
   party_name: string
   specialty: string
+  subcontract_type: SubcontractType
+  agreement_type: AgreementType
   latest_amount: number
   final_amount: number | null
   effective_amount: number
@@ -199,6 +207,8 @@ export function ensureProjectTreeSchema(db: Db): void {
       kind TEXT NOT NULL CHECK(kind IN ('quote','revision','final_deal')),
       party_name TEXT NOT NULL DEFAULT '',
       specialty TEXT NOT NULL DEFAULT '',
+      subcontract_type TEXT NOT NULL DEFAULT 'company' CHECK(subcontract_type IN ('company','individual')),
+      agreement_type TEXT NOT NULL DEFAULT 'none' CHECK(agreement_type IN ('contract','agreement','none')),
       round_no INTEGER NOT NULL DEFAULT 1,
       amount REAL NOT NULL DEFAULT 0,
       cycle_days INTEGER,
@@ -236,6 +246,8 @@ export function ensureProjectTreeSchema(db: Db): void {
   ensureColumn(db, 'quotes', 'project_id', 'INTEGER')
   ensureColumn(db, 'quotes', 'quote_side', "TEXT NOT NULL DEFAULT 'client'")
   ensureColumn(db, 'project_quote_entries', 'origin_quote_id', 'INTEGER')
+  ensureColumn(db, 'project_quote_entries', 'subcontract_type', "TEXT NOT NULL DEFAULT 'company'")
+  ensureColumn(db, 'project_quote_entries', 'agreement_type', "TEXT NOT NULL DEFAULT 'none'")
 
   if (tableExists(db, 'project_tracks')) {
     db.exec(`CREATE INDEX IF NOT EXISTS idx_project_tracks_merged ON project_tracks(merged_into_project_id)`)
@@ -262,6 +274,39 @@ function asText(v: unknown): string {
   if (typeof v === 'string') return v.trim()
   if (typeof v === 'number' && Number.isFinite(v)) return String(v)
   return ''
+}
+
+export function normalizeSubcontractType(v: unknown): SubcontractType {
+  const s = asText(v).toLowerCase()
+  if (s === 'individual' || s === 'person' || s === '委外人员' || s === '委外' || s === '个人' || s === '个人分包') {
+    return 'individual'
+  }
+  return 'company'
+}
+
+export function normalizeAgreementType(v: unknown): AgreementType {
+  const s = asText(v).toLowerCase()
+  if (s === 'contract' || s === '有合同' || s === '正式合同' || s === '签合同') return 'contract'
+  if (
+    s === 'agreement' ||
+    s === 'oral' ||
+    s === 'written' ||
+    s === '协定' ||
+    s === '口头' ||
+    s === '书面/口头协定' ||
+    s === '协定/口头' ||
+    s === '口头协定' ||
+    s === '书面协定'
+  ) {
+    return 'agreement'
+  }
+  return 'none'
+}
+
+function makeSubGroupKey(partyName: string, specialty: string, fallbackId?: number): string {
+  const pNorm = normalizeName(partyName) || (fallbackId ? `unknown:${fallbackId}` : 'unknown')
+  const sNorm = normalizeName(specialty)
+  return sNorm ? `${pNorm}::${sNorm}` : pNorm
 }
 
 function round2(n: number): number {
@@ -383,14 +428,48 @@ export function resolveActiveProjectId(db: Db, projectId: number): number | null
     if (visited.has(cur)) return null
     visited.add(cur)
     const row = db
-      .prepare(`SELECT id, merged_into_project_id FROM project_tracks WHERE id = ?`)
-      .get(cur) as { id: number; merged_into_project_id: number | null } | undefined
+      .prepare(`SELECT id, merged_into_project_id, status FROM project_tracks WHERE id = ?`)
+      .get(cur) as { id: number; merged_into_project_id: number | null; status?: string } | undefined
     if (!row) return null
+    if (String(row.status || 'active') === 'archived') return null
     const next = Number(row.merged_into_project_id || 0)
     if (!next || next <= 0) return Number(row.id)
     cur = next
   }
   return cur
+}
+
+export function archiveProjectTrack(
+  db: Db,
+  user: AuthUser,
+  projectId: number,
+  reason = '',
+  now: number = Date.now(),
+): { project: ProjectTrackRow; already_archived: boolean } | null {
+  ensureProjectTreeSchema(db)
+  const existing = db
+    .prepare(`SELECT * FROM project_tracks WHERE id = ?`)
+    .get(projectId) as ProjectTrackRow | undefined
+  if (!existing) return null
+  if (existing.status === 'archived') {
+    return { project: existing, already_archived: true }
+  }
+  const cleanReason = asText(reason)
+  db.prepare(`UPDATE project_tracks SET status = 'archived', updated_at = ? WHERE id = ?`).run(now, projectId)
+  writeAuditLog(
+    db,
+    {
+      username: user.username || 'system',
+      action: 'archive_project_track',
+      target_type: 'project_track',
+      target_id: projectId,
+      summary: `归档隐藏项目 #${projectId}：${existing.project_name}${cleanReason ? `（${cleanReason}）` : ''}`,
+      snapshot: { previous_status: existing.status, project_name: existing.project_name, reason: cleanReason },
+    },
+    now,
+  )
+  const updated = db.prepare(`SELECT * FROM project_tracks WHERE id = ?`).get(projectId) as ProjectTrackRow
+  return { project: updated, already_archived: false }
 }
 
 function buildAliasToActiveProjectMap(db: Db): Map<string, number> {
@@ -500,6 +579,7 @@ function findTrackByNormalizedName(db: Db, projectName: string): ProjectTrackRow
     .prepare(`SELECT * FROM project_tracks WHERE project_name = ? LIMIT 1`)
     .get(clean) as (ProjectTrackRow & { merged_into_project_id?: number | null }) | undefined
   if (exact) {
+    if (exact.status === 'archived') return undefined
     if (exact.merged_into_project_id) {
       const activeId = resolveActiveProjectId(db, Number(exact.merged_into_project_id))
       if (activeId) return db.prepare(`SELECT * FROM project_tracks WHERE id = ?`).get(activeId) as ProjectTrackRow | undefined
@@ -514,7 +594,7 @@ function findTrackByNormalizedName(db: Db, projectName: string): ProjectTrackRow
     return db.prepare(`SELECT * FROM project_tracks WHERE id = ?`).get(aliasTarget) as ProjectTrackRow | undefined
   }
   const rows = db
-    .prepare(`SELECT * FROM project_tracks ORDER BY updated_at DESC, id DESC LIMIT 500`)
+    .prepare(`SELECT * FROM project_tracks WHERE COALESCE(status, 'active') != 'archived' ORDER BY updated_at DESC, id DESC LIMIT 500`)
     .all() as Array<ProjectTrackRow & { merged_into_project_id?: number | null }>
   for (const r of rows) {
     if (normalizeName(r.project_name) === targetNorm) {
@@ -600,6 +680,9 @@ export function addProjectQuoteEntry(
   const partyName = asText(input.party_name ?? input.partyName) || defaultParty
   const partyNorm = normalizeName(partyName)
   const specialty = asText(input.specialty)
+  const specNorm = normalizeName(specialty)
+  const subcontractType = normalizeSubcontractType(input.subcontract_type ?? input.subcontractType)
+  const agreementType = normalizeAgreementType(input.agreement_type ?? input.agreementType)
   const cycleDays = parseCycleDays(input.cycle_days ?? input.cycleDays)
   const periodText = asText(input.period_text ?? input.periodText)
   const taxNote = asText(input.tax_note ?? input.taxNote)
@@ -611,12 +694,14 @@ export function addProjectQuoteEntry(
   const tx = db.transaction(() => {
     const siblings = db
       .prepare(
-        `SELECT id, party_name, round_no FROM project_quote_entries
+        `SELECT id, party_name, specialty, round_no FROM project_quote_entries
          WHERE project_id = ? AND side = ?
          ORDER BY round_no ASC, id ASC`,
       )
-      .all(track!.id, side) as Array<{ id: number; party_name: string; round_no: number }>
-    const sameParty = siblings.filter((s) => normalizeName(s.party_name) === partyNorm)
+      .all(track!.id, side) as Array<{ id: number; party_name: string; specialty: string; round_no: number }>
+    const sameParty = siblings.filter(
+      (s) => normalizeName(s.party_name) === partyNorm && normalizeName(s.specialty) === specNorm,
+    )
     const maxRound = sameParty.reduce((m, s) => Math.max(m, Number(s.round_no || 0)), 0)
     const roundNo = maxRound + 1
     let parentEntryId: number | null =
@@ -632,10 +717,10 @@ export function addProjectQuoteEntry(
     const info = db
       .prepare(
         `INSERT INTO project_quote_entries (
-           project_id, side, kind, party_name, specialty, round_no, amount,
+           project_id, side, kind, party_name, specialty, subcontract_type, agreement_type, round_no, amount,
            cycle_days, period_text, tax_note, is_final, parent_entry_id,
            source_ref, note, created_by, created_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         track!.id,
@@ -643,6 +728,8 @@ export function addProjectQuoteEntry(
         kindRaw,
         partyName,
         specialty,
+        subcontractType,
+        agreementType,
         roundNo,
         amount,
         cycleDays,
@@ -661,7 +748,7 @@ export function addProjectQuoteEntry(
     }
     const id = Number(info.lastInsertRowid)
     const kindLabel = kindRaw === 'final_deal' ? '最终成交价' : kindRaw === 'revision' ? '修订报价' : '报价'
-    const sideLabel = side === 'client' ? '甲方' : '分包'
+    const sideLabel = side === 'client' ? '甲方' : subcontractType === 'individual' ? '委外人员' : '分包'
     writeAuditLog(
       db,
       {
@@ -669,7 +756,7 @@ export function addProjectQuoteEntry(
         action: 'create_project_quote_entry',
         target_type: 'project_quote_entry',
         target_id: id,
-        summary: `项目「${track!.project_name}」新增${sideLabel}${kindLabel}（${partyName} R${roundNo}）：${amount}`,
+        summary: `项目「${track!.project_name}」新增${sideLabel}${kindLabel}（${partyName}${specialty ? `·${specialty}` : ''} R${roundNo}）：${amount}`,
       },
       now,
     )
@@ -698,6 +785,14 @@ export function updateProjectQuoteEntry(
       ? asText(patch.party_name ?? patch.partyName) || existing.party_name
       : existing.party_name
   const specialty = has('specialty') ? asText(patch.specialty) : existing.specialty
+  const subcontractType =
+    has('subcontract_type') || has('subcontractType')
+      ? normalizeSubcontractType(patch.subcontract_type ?? patch.subcontractType)
+      : normalizeSubcontractType(existing.subcontract_type)
+  const agreementType =
+    has('agreement_type') || has('agreementType')
+      ? normalizeAgreementType(patch.agreement_type ?? patch.agreementType)
+      : normalizeAgreementType(existing.agreement_type)
   const kind = (has('kind') ? asText(patch.kind) : existing.kind) as QuoteEntryKind
   if (kind !== 'quote' && kind !== 'revision' && kind !== 'final_deal') {
     throw new Error('报价记录类型无效')
@@ -728,24 +823,27 @@ export function updateProjectQuoteEntry(
   const tx = db.transaction(() => {
     if (wantFinal) {
       const partyNorm = normalizeName(partyName)
+      const specNorm = normalizeName(specialty)
       const siblings = db
-        .prepare(`SELECT id, party_name FROM project_quote_entries WHERE project_id = ? AND side = ? AND id != ?`)
-        .all(existing.project_id, existing.side, entryId) as Array<{ id: number; party_name: string }>
+        .prepare(`SELECT id, party_name, specialty FROM project_quote_entries WHERE project_id = ? AND side = ? AND id != ?`)
+        .all(existing.project_id, existing.side, entryId) as Array<{ id: number; party_name: string; specialty: string }>
       for (const s of siblings) {
-        if (normalizeName(s.party_name) === partyNorm) {
+        if (normalizeName(s.party_name) === partyNorm && normalizeName(s.specialty) === specNorm) {
           db.prepare(`UPDATE project_quote_entries SET is_final = 0 WHERE id = ?`).run(s.id)
         }
       }
     }
     db.prepare(
       `UPDATE project_quote_entries
-       SET kind = ?, party_name = ?, specialty = ?, amount = ?, cycle_days = ?,
-           period_text = ?, tax_note = ?, is_final = ?, source_ref = ?, note = ?
+       SET kind = ?, party_name = ?, specialty = ?, subcontract_type = ?, agreement_type = ?,
+           amount = ?, cycle_days = ?, period_text = ?, tax_note = ?, is_final = ?, source_ref = ?, note = ?
        WHERE id = ?`,
     ).run(
       kind,
       partyName,
       specialty,
+      subcontractType,
+      agreementType,
       amount,
       cycleDays,
       periodText,
@@ -832,14 +930,14 @@ function extractDraftProjectFields(rawJson: string): Record<string, any> {
 function recomputePartyRounds(db: Db, projectId: number, side: QuoteEntrySide): void {
   const rows = db
     .prepare(
-      `SELECT id, party_name, created_at FROM project_quote_entries
+      `SELECT id, party_name, specialty, created_at FROM project_quote_entries
        WHERE project_id = ? AND side = ?
        ORDER BY created_at ASC, id ASC`,
     )
-    .all(projectId, side) as Array<{ id: number; party_name: string; created_at: number }>
+    .all(projectId, side) as Array<{ id: number; party_name: string; specialty: string; created_at: number }>
   const grouped = new Map<string, Array<{ id: number }>>()
   for (const r of rows) {
-    const k = normalizeName(r.party_name) || `row:${r.id}`
+    const k = makeSubGroupKey(r.party_name, r.specialty, r.id)
     const arr = grouped.get(k) ?? []
     arr.push({ id: Number(r.id) })
     grouped.set(k, arr)
@@ -890,7 +988,7 @@ export function suggestProjectsForText(
     .prepare(
       `SELECT id, project_name, client_name, department_id, updated_at
        FROM project_tracks
-       WHERE merged_into_project_id IS NULL
+       WHERE merged_into_project_id IS NULL AND COALESCE(status, 'active') != 'archived'
        ORDER BY updated_at DESC, id DESC LIMIT 500`,
     )
     .all() as Array<{ id: number; project_name: string; client_name: string; department_id: number | null; updated_at: number }>
@@ -1083,6 +1181,8 @@ export interface MergeSubprojectInput {
   sourceQuoteId?: number | null
   partyName?: string
   specialty?: string
+  subcontractType?: SubcontractType | string
+  agreementType?: AgreementType | string
   note?: string
 }
 
@@ -1125,6 +1225,10 @@ export function mergeSubprojectIntoParent(
 
   const partyOverride = asText(input.partyName)
   const specOverride = asText(input.specialty)
+  const hasSubTypeOverride = input.subcontractType !== undefined && asText(input.subcontractType) !== ''
+  const subTypeOverride = hasSubTypeOverride ? normalizeSubcontractType(input.subcontractType) : null
+  const hasAgreeOverride = input.agreementType !== undefined && asText(input.agreementType) !== ''
+  const agreeOverride = hasAgreeOverride ? normalizeAgreementType(input.agreementType) : null
   const noteOverride = asText(input.note)
 
   const copyQuoteAsSubEntry = (quote: any, fallbackParty: string): boolean => {
@@ -1150,20 +1254,28 @@ export function mergeSubprojectIntoParent(
       return false
     }
     const partyNorm = normalizeName(party)
+    const specNorm = normalizeName(specOverride)
     const siblings = db
-      .prepare(`SELECT id, party_name, is_final FROM project_quote_entries WHERE project_id = ? AND side = 'subcontract'`)
-      .all(parentId) as Array<{ id: number; party_name: string; is_final: number }>
-    const hasFinal = siblings.some((s) => normalizeName(s.party_name) === partyNorm && Number(s.is_final) === 1)
+      .prepare(`SELECT id, party_name, specialty, is_final FROM project_quote_entries WHERE project_id = ? AND side = 'subcontract'`)
+      .all(parentId) as Array<{ id: number; party_name: string; specialty: string; is_final: number }>
+    const hasFinal = siblings.some(
+      (s) =>
+        normalizeName(s.party_name) === partyNorm &&
+        normalizeName(s.specialty) === specNorm &&
+        Number(s.is_final) === 1,
+    )
     db.prepare(
       `INSERT INTO project_quote_entries (
-         project_id, side, kind, party_name, specialty, round_no, amount,
+         project_id, side, kind, party_name, specialty, subcontract_type, agreement_type, round_no, amount,
          cycle_days, period_text, tax_note, is_final, parent_entry_id,
          source_ref, note, created_by, created_at, origin_quote_id
-       ) VALUES (?, 'subcontract', 'quote', ?, ?, 1, ?, NULL, '', ?, ?, NULL, ?, ?, ?, ?, ?)`,
+       ) VALUES (?, 'subcontract', 'quote', ?, ?, ?, ?, 1, ?, NULL, '', ?, ?, NULL, ?, ?, ?, ?, ?)`,
     ).run(
       parentId,
       party,
       specOverride,
+      subTypeOverride ?? 'company',
+      agreeOverride ?? 'none',
       amount,
       asText(quote.tax_note),
       hasFinal ? 0 : 1,
@@ -1196,10 +1308,23 @@ export function mergeSubprojectIntoParent(
       } else if (source.merged_into_project_id) {
         throw new Error(`项目「${source.project_name}」已并入其他主项目 (#${source.merged_into_project_id})`)
       } else {
+        const parentExisting = db
+          .prepare(`SELECT id, party_name, specialty FROM project_quote_entries WHERE project_id = ? AND side = 'subcontract'`)
+          .all(parentId) as Array<{ id: number; party_name: string; specialty: string }>
+        const parentSpecsByParty = new Map<string, Set<string>>()
+        for (const pe of parentExisting) {
+          const sn = normalizeName(pe.specialty)
+          if (!sn) continue
+          const pn = normalizeName(pe.party_name)
+          const set = parentSpecsByParty.get(pn) ?? new Set<string>()
+          set.add(sn)
+          parentSpecsByParty.set(pn, set)
+        }
         const srcNorm = normalizeName(source.project_name)
         const srcEntries = db
           .prepare(`SELECT * FROM project_quote_entries WHERE project_id = ? ORDER BY created_at ASC, id ASC`)
           .all(sourcePid) as ProjectQuoteEntryRow[]
+        const touchedPartiesForSpec = new Set<string>()
         for (const e of srcEntries) {
           const nextParty =
             partyOverride && (!e.party_name || e.party_name === '甲方')
@@ -1208,15 +1333,31 @@ export function mergeSubprojectIntoParent(
                 ? source.client_name || source.project_name
                 : e.party_name
           const nextSpec = specOverride && !e.specialty ? specOverride : e.specialty
+          if (specOverride && !e.specialty) touchedPartiesForSpec.add(normalizeName(nextParty))
+          const nextSubType = subTypeOverride ?? normalizeSubcontractType(e.subcontract_type)
+          const nextAgree = agreeOverride ?? normalizeAgreementType(e.agreement_type)
           const nextNote = noteOverride
             ? [e.note, noteOverride].filter(Boolean).join('；')
             : e.note
           db.prepare(
             `UPDATE project_quote_entries
-             SET project_id = ?, side = 'subcontract', party_name = ?, specialty = ?, note = ?
+             SET project_id = ?, side = 'subcontract', party_name = ?, specialty = ?,
+                 subcontract_type = ?, agreement_type = ?, note = ?
              WHERE id = ?`,
-          ).run(parentId, nextParty, nextSpec, nextNote, e.id)
+          ).run(parentId, nextParty, nextSpec, nextSubType, nextAgree, nextNote, e.id)
           movedEntries++
+        }
+        // 兼容历史未填专业的同对象主项目分包记录：仅当该对象在主项目无其他非空专业冲突时补齐为本次专业
+        if (specOverride && touchedPartiesForSpec.size > 0) {
+          const specNorm = normalizeName(specOverride)
+          for (const pe of parentExisting) {
+            const pn = normalizeName(pe.party_name)
+            if (!touchedPartiesForSpec.has(pn) || normalizeName(pe.specialty)) continue
+            const existingSpecs = parentSpecsByParty.get(pn)
+            if (!existingSpecs || (existingSpecs.size === 1 && existingSpecs.has(specNorm))) {
+              db.prepare(`UPDATE project_quote_entries SET specialty = ? WHERE id = ?`).run(specOverride, pe.id)
+            }
+          }
         }
 
         const allQuotes = db
@@ -1398,7 +1539,7 @@ export function listUnlinkedFinanceRecords(db: Db, user: AuthUser): UnlinkedFina
       .prepare(
         `SELECT id, project_name, client_name, department_id
          FROM project_tracks
-         WHERE merged_into_project_id IS NULL
+         WHERE merged_into_project_id IS NULL AND COALESCE(status, 'active') != 'archived'
          ORDER BY updated_at DESC, id DESC LIMIT 300`,
       )
       .all() as Array<{ id: number; project_name: string; client_name: string; department_id: number | null }>
@@ -1700,12 +1841,22 @@ export function findMatchingRecordedProjects(
     if (meta.draftId) cur.draft_ids.add(meta.draftId)
   }
 
-  // 1) active project_tracks（排除已并入子项目）
+  const archivedNormNames = new Set<string>(
+    (
+      db
+        .prepare(`SELECT project_name FROM project_tracks WHERE status = 'archived'`)
+        .all() as Array<{ project_name: string }>
+    )
+      .map((r) => normalizeName(r.project_name))
+      .filter(Boolean),
+  )
+
+  // 1) active project_tracks（排除已并入子项目及已归档项目）
   const tracks = db
     .prepare(
       `SELECT id, project_name, client_name, department_id, updated_at
        FROM project_tracks
-       WHERE merged_into_project_id IS NULL
+       WHERE merged_into_project_id IS NULL AND COALESCE(status, 'active') != 'archived'
        ORDER BY updated_at DESC LIMIT 500`,
     )
     .all() as Array<{ id: number; project_name: string; client_name: string; department_id: number | null; updated_at: number }>
@@ -1777,8 +1928,9 @@ export function findMatchingRecordedProjects(
   // 3) quotes（遵守行级隔离；若已挂接 project_id 则映射回主项目）
   const quotes = listQuotes(db, user, { limit: 500 }) as Array<any>
   for (const q of quotes) {
-    const qPid = q.project_id ? resolveActiveProjectId(db, Number(q.project_id)) : null
-    if (qPid && activeTracksById.has(qPid)) {
+    if (q.project_id && Number(q.project_id) > 0) {
+      const qPid = resolveActiveProjectId(db, Number(q.project_id))
+      if (!qPid || !activeTracksById.has(qPid)) continue
       if (q.quote_side === 'subcontract' && !canViewFinance) continue
       const parent = activeTracksById.get(qPid)!
       upsert(parent.project_name, 'quote', {
@@ -1789,6 +1941,7 @@ export function findMatchingRecordedProjects(
       })
       continue
     }
+    if (archivedNormNames.has(normalizeName(q.project_or_product))) continue
     upsert(q.project_or_product, 'quote', {
       clientName: q.customer_name,
       ts: Number(q.created_at || 0),
@@ -1837,7 +1990,7 @@ export function findMatchingRecordedProjects(
     }
     const f = extractDraftProjectFields(d.fields_json)
     const pname = asText(f.project_name ?? f.project_or_product ?? f.title)
-    if (!pname) continue
+    if (!pname || archivedNormNames.has(normalizeName(pname))) continue
     upsert(pname, 'pending_draft', {
       clientName: asText(f.customer_name ?? f.client_name),
       ts: Number(d.created_at || 0),
@@ -1988,9 +2141,23 @@ function buildProjectTreesInternal(
     return b
   }
 
-  // 1) active project_tracks（隐藏已并入主项目的子项目）
+  const archivedNormNames = new Set<string>(
+    (
+      db
+        .prepare(`SELECT project_name FROM project_tracks WHERE status = 'archived'`)
+        .all() as Array<{ project_name: string }>
+    )
+      .map((r) => normalizeName(r.project_name))
+      .filter(Boolean),
+  )
+
+  // 1) active project_tracks（隐藏已并入主项目及已归档项目）
   const tracks = db
-    .prepare(`SELECT * FROM project_tracks WHERE merged_into_project_id IS NULL ORDER BY updated_at DESC, id DESC LIMIT 500`)
+    .prepare(
+      `SELECT * FROM project_tracks
+       WHERE merged_into_project_id IS NULL AND COALESCE(status, 'active') != 'archived'
+       ORDER BY updated_at DESC, id DESC LIMIT 500`,
+    )
     .all() as ProjectTrackRow[]
   for (const t of tracks) {
     if (!isAccessibleDeptId(allowedDeptIds, t.department_id, isAdmin)) continue
@@ -2047,6 +2214,8 @@ function buildProjectTreesInternal(
       kind: e.kind,
       party_name: e.party_name || (e.side === 'client' ? b.client_name || '甲方' : '未指定分包'),
       specialty: e.specialty || '',
+      subcontract_type: normalizeSubcontractType(e.subcontract_type),
+      agreement_type: normalizeAgreementType(e.agreement_type),
       round_no: Number(e.round_no || 1),
       display_round: `R${e.round_no || 1}`,
       amount: round2(Number(e.amount || 0)),
@@ -2080,13 +2249,16 @@ function buildProjectTreesInternal(
     const qid = Number(q.id)
     if (copiedQuoteIds.has(qid)) continue
     let targetBucket: Bucket | undefined
-    const explicitPid = q.project_id ? resolveActiveProjectId(db, Number(q.project_id)) : null
-    if (explicitPid) {
+    if (q.project_id && Number(q.project_id) > 0) {
+      const explicitPid = resolveActiveProjectId(db, Number(q.project_id))
+      if (!explicitPid) continue
       const k = trackIdToKey.get(explicitPid)
       if (k) targetBucket = buckets.get(k)
       else continue // 属于无权访问部门的主项目，绝不泄漏
     } else {
-      const aliasPid = aliasToActivePid.get(normalizeName(q.project_or_product))
+      const qNorm = normalizeName(q.project_or_product)
+      if (archivedNormNames.has(qNorm)) continue
+      const aliasPid = aliasToActivePid.get(qNorm)
       if (aliasPid) {
         const k = trackIdToKey.get(aliasPid)
         if (k) targetBucket = buckets.get(k)
@@ -2104,6 +2276,8 @@ function buildProjectTreesInternal(
         kind: 'quote',
         party_name: q.customer_name || '未指定分包',
         specialty: '',
+        subcontract_type: 'company',
+        agreement_type: 'none',
         round_no: 1,
         display_round: 'R1',
         amount: round2(Number(q.amount || 0)),
@@ -2133,6 +2307,8 @@ function buildProjectTreesInternal(
       kind: 'quote',
       party_name: q.customer_name || b.client_name || '甲方',
       specialty: '',
+      subcontract_type: 'company',
+      agreement_type: 'none',
       round_no: 1,
       display_round: 'R1',
       amount: round2(Number(q.amount || 0)),
@@ -2163,13 +2339,16 @@ function buildProjectTreesInternal(
       .all() as any[]
     for (const c of contracts) {
       let targetBucket: Bucket | undefined
-      const explicitPid = c.project_id ? resolveActiveProjectId(db, Number(c.project_id)) : null
-      if (explicitPid) {
+      if (c.project_id && Number(c.project_id) > 0) {
+        const explicitPid = resolveActiveProjectId(db, Number(c.project_id))
+        if (!explicitPid) continue
         const k = trackIdToKey.get(explicitPid)
         if (k) targetBucket = buckets.get(k)
         else continue
       } else {
-        const aliasPid = aliasToActivePid.get(normalizeName(c.project_name))
+        const cNorm = normalizeName(c.project_name)
+        if (archivedNormNames.has(cNorm)) continue
+        const aliasPid = aliasToActivePid.get(cNorm)
         if (aliasPid) {
           const k = trackIdToKey.get(aliasPid)
           if (k) targetBucket = buckets.get(k)
@@ -2202,6 +2381,8 @@ function buildProjectTreesInternal(
           kind: 'final_deal',
           party_name: asText(c.customer_name) || '未指定分包',
           specialty: '',
+          subcontract_type: 'company',
+          agreement_type: 'contract',
           round_no: 1,
           display_round: 'R1',
           amount: amt,
@@ -2233,6 +2414,8 @@ function buildProjectTreesInternal(
           kind: 'final_deal',
           party_name: b.contractFinalParty,
           specialty: '',
+          subcontract_type: 'company',
+          agreement_type: 'contract',
           round_no: 1,
           display_round: 'R1',
           amount: amt,
@@ -2264,15 +2447,17 @@ function buildProjectTreesInternal(
       .all() as any[]
     for (const s of subs) {
       let key: string | undefined
-      if (s.project_id) {
+      if (s.project_id && Number(s.project_id) > 0) {
         const activePid = resolveActiveProjectId(db, Number(s.project_id))
         key = activePid ? trackIdToKey.get(activePid) : undefined
         if (!key) continue
       } else {
         key = contractIdToKey.get(Number(s.contract_id))
         if (!key) {
-          const aliasPid = aliasToActivePid.get(normalizeName(s.project_name))
-          key = aliasPid ? trackIdToKey.get(aliasPid) : normalizeName(s.project_name)
+          const sNorm = normalizeName(s.project_name)
+          if (archivedNormNames.has(sNorm)) continue
+          const aliasPid = aliasToActivePid.get(sNorm)
+          key = aliasPid ? trackIdToKey.get(aliasPid) : sNorm
         }
       }
       const b = (key ? buckets.get(key) : undefined) ?? ensureBucket(s.project_name, { updatedAt: Number(s.updated_at || 0) })
@@ -2284,6 +2469,8 @@ function buildProjectTreesInternal(
         kind: 'quote',
         party_name: asText(s.vendor_name) || '未指定分包',
         specialty: asText(s.specialty),
+        subcontract_type: 'company',
+        agreement_type: 'contract',
         round_no: 1,
         display_round: 'R1',
         amount: round2(Number(s.subcontract_amount || 0)),
@@ -2393,12 +2580,31 @@ function buildProjectTreesInternal(
     const latestClientQuoteItem = clientQuotes.slice(-1)[0] ?? null
     const latestClientQuote = latestClientQuoteItem ? latestClientQuoteItem.amount : null
 
+    // 统计各对象在非空专业下的分支集合：无 specialty 字段的正式分包合同（origin==='contract'）
+    // 在该对象仅存在唯一专业分支时并入该分支，避免合同与报价被拆成两行重复计入分包总额
+    const nonEmptySpecsByParty = new Map<string, Set<string>>()
+    for (const s of b.subItems) {
+      const sn = normalizeName(s.specialty)
+      if (!sn) continue
+      const pn = normalizeName(s.party_name)
+      if (!pn) continue
+      const set = nonEmptySpecsByParty.get(pn) ?? new Set<string>()
+      set.add(sn)
+      nonEmptySpecsByParty.set(pn, set)
+    }
+
     const subGroupsMap = new Map<string, ProjectTreeTimelineItem[]>()
     for (const s of b.subItems) {
-      const pKey = normalizeName(s.party_name) || `unknown:${s.id}`
-      const arr = subGroupsMap.get(pKey) ?? []
+      let effectiveSpec = s.specialty
+      if (!normalizeName(effectiveSpec) && s.origin === 'contract') {
+        const pn = normalizeName(s.party_name)
+        const specs = pn ? nonEmptySpecsByParty.get(pn) : undefined
+        if (specs && specs.size === 1) effectiveSpec = Array.from(specs)[0]
+      }
+      const groupKey = makeSubGroupKey(s.party_name, effectiveSpec, s.id)
+      const arr = subGroupsMap.get(groupKey) ?? []
       arr.push(s)
-      subGroupsMap.set(pKey, arr)
+      subGroupsMap.set(groupKey, arr)
     }
 
     const subcontractGroups: ProjectTreeSubcontractBranch[] = []
@@ -2410,11 +2616,17 @@ function buildProjectTreesInternal(
       const effectiveItem = finalItem ?? latestItem
       const spec = items.map((i) => i.specialty).filter(Boolean).slice(-1)[0] ?? ''
       const cycle = items.map((i) => i.cycle_label).filter(Boolean).slice(-1)[0] ?? ''
+      const subcontractType: SubcontractType = items.some((i) => i.subcontract_type === 'individual')
+        ? 'individual'
+        : effectiveItem.subcontract_type
+      const agreementType: AgreementType = effectiveItem.agreement_type
       subcontractTotalSum = round2(subcontractTotalSum + effectiveItem.amount)
       subcontractGroups.push({
         party_key: partyKey,
         party_name: latestItem.party_name,
         specialty: spec,
+        subcontract_type: subcontractType,
+        agreement_type: agreementType,
         latest_amount: latestItem.amount,
         final_amount: finalItem ? finalItem.amount : null,
         effective_amount: effectiveItem.amount,
@@ -2425,7 +2637,12 @@ function buildProjectTreesInternal(
         items,
       })
     }
-    subcontractGroups.sort((a, c) => c.effective_amount - a.effective_amount)
+    subcontractGroups.sort(
+      (a, c) =>
+        c.effective_amount - a.effective_amount ||
+        a.party_name.localeCompare(c.party_name) ||
+        a.specialty.localeCompare(c.specialty),
+    )
 
     const allCycles = [...clientQuotes, ...subcontractGroups.flatMap((g) => g.items)]
       .filter((i) => i.cycle_label)

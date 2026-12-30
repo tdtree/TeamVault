@@ -6,6 +6,7 @@ import { clearPendingDraft } from '../../ai/pending-draft-state.js'
 import {
   addProjectAlias,
   addProjectQuoteEntry,
+  archiveProjectTrack,
   deleteProjectAlias,
   deleteProjectQuoteEntry,
   ensureProjectTreeSchema,
@@ -233,6 +234,36 @@ export function registerProjectTreeRoutes(router: Router, _appCtx: AppContext): 
     } catch (err: any) {
       throw ctx.fail(400, String(err?.message ?? '关联单据失败'))
     }
+  })
+
+  // 1h) 软归档隐藏噪声项目（可逆，绝不物理删除）
+  router.add('POST', '/api/projects/:id/archive', async (ctx) => {
+    ensureProjectTreeSchema(ctx.db)
+    let projectId: number
+    try {
+      projectId = parsePositiveId(ctx.params.id, '项目编号')
+    } catch (err: any) {
+      throw ctx.fail(400, String(err?.message ?? '无效的项目编号'))
+    }
+    const proj = ctx.db
+      .prepare(`SELECT id, department_id, project_name, status FROM project_tracks WHERE id = ?`)
+      .get(projectId) as { id: number; department_id: number | null; project_name: string; status: string } | undefined
+    if (!proj) throw ctx.fail(404, `项目 #${projectId} 不存在`)
+    const user = requireActiveReader(ctx)
+    if (Number(user.is_admin) !== 1) {
+      if (proj.department_id && Number.isInteger(proj.department_id) && proj.department_id > 0) {
+        if (!canAccessDepartment(ctx.db, user, proj.department_id) || !canWriteDepartment(ctx.db, user, proj.department_id)) {
+          throw ctx.fail(403, PERMISSION_DENIED_ERROR)
+        }
+      } else if (!hasFeature(user, 'can_edit_ledger')) {
+        throw ctx.fail(403, PERMISSION_DENIED_ERROR)
+      }
+    }
+    const body = (await ctx.readJson()) ?? {}
+    const reason = String(body.reason ?? '').trim()
+    const res = archiveProjectTrack(ctx.db, user, projectId, reason, ctx.nowMs())
+    if (!res) throw ctx.fail(404, `项目 #${projectId} 不存在`)
+    ctx.ok(res)
   })
 
   // 2) 单项目完整 3 级报价树（支持 id 或 projectName 查询）

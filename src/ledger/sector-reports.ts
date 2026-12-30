@@ -606,6 +606,20 @@ const SUBCONTRACT_RE = /分包合同|委外合同|分包协议|委外协议|分�
 const CONTRACT_RE = /合同|协议/
 const NON_BUSINESS_CONTRACT_RE = /劳动合同|聘用合同|保密协议/
 const MILESTONE_STAGE_RE = /(预付款|首付款|定金|进度款|初设款|初步设计款|施工图款|验收款|结算款|尾款|质保金)/
+const PROJECT_KEYWORD_RE = /(项目|工程|建设|设计|改造|装修|消防|景观|规划|站|楼|校|馆|院|厂|村|路|桥|河|区|期)/
+const NOISE_PROJECT_NAME_RE =
+  /^(?:模板.*|.*模板|成果文件.*|.*成果文件|.*专业|.*合同|.*花名册|.*范本|.*示例|.*样例)$/i
+
+export function isLikelyValidProjectName(raw: string): boolean {
+  const clean = asText(raw).replace(/\s+/g, '')
+  if (clean.length < 2) return false
+  if (/^\d{4}年?$/.test(clean) || /^[\d\-_./]+$/.test(clean)) return false
+  if (NOISE_PROJECT_NAME_RE.test(clean)) return false
+  const zhCount = (clean.match(/[\u4e00-\u9fa5]/g) ?? []).length
+  if (zhCount <= 2 && !PROJECT_KEYWORD_RE.test(clean)) return false
+  if (/^模板|\d{4}年?人才/.test(clean) && !PROJECT_KEYWORD_RE.test(clean)) return false
+  return true
+}
 
 function extractDocSourceRef(doc: any): string {
   const sp = asText(doc.source_path)
@@ -632,23 +646,30 @@ function inferProjectNameFromDoc(doc: any, knownProjects: Array<{ id: number; pr
   const genericFolders = new Set([
     '项目', '项目资料', '设计部', '财务部', '综合部', '业务部', '施工图', '方案设计',
     '初设', '初步设计', '变更', '变更单', '合同', '主合同', '分包合同', '委外合同', '发票', '保证金', '归档', '过程文件',
+    '成果文件', '成果', '模板', '范本', '示例', '样例', '人才合同', '合同模板',
     '2023', '2024', '2025', '2026', '2027',
   ])
   for (let i = parts.length - 2; i >= 0; i--) {
     const seg = parts[i]
-    if (seg.length >= 2 && !genericFolders.has(seg) && !/^\d{4}年?$/.test(seg)) {
+    if (
+      seg.length >= 2 &&
+      !genericFolders.has(seg) &&
+      !/^\d{4}年?$/.test(seg) &&
+      isLikelyValidProjectName(seg)
+    ) {
       return seg
     }
   }
   const bodyM = /(?:项目名称|工程名称|项目)[：:\s]+([^\n\r，,。；;]{2,40})/.exec(String(doc.content_md ?? ''))
   if (bodyM) {
-    return bodyM[1].trim()
+    const candidate = bodyM[1].trim()
+    if (isLikelyValidProjectName(candidate)) return candidate
   }
   const stripped = title
     .replace(/\.(pdf|docx?|xlsx?|pptx?|md|txt|dwg|dxf|png|jpe?g)$/i, '')
     .replace(/[-_\s]*(项目概况|工程概况|设计任务书|甲方要求|招标技术要求|立项说明|设计变更单?|工程签证单?|洽商单?|修改通知|审图回复|补充要求|第[一二三四五六七八九十\d]+次变更|履约保证金|投标保证金|质量保证金|农民工工资保证金|保证金缴纳凭条|保证金回执|押金|分包合同|委外合同|分包协议|委外协议|分包结算|委外结算|设计合同|主合同|施工合同|服务合同|合同|协议).*$/i, '')
     .trim()
-  return stripped.length >= 2 ? stripped : ''
+  return isLikelyValidProjectName(stripped) ? stripped : ''
 }
 
 function extractSectionText(content: string, headingRe: RegExp, maxLen: number): string {
@@ -802,10 +823,14 @@ export async function syncReportsFromMountedKb(
 
   const deptFilter = opts.departmentId && Number.isInteger(opts.departmentId) && opts.departmentId > 0 ? opts.departmentId : null
   const loadKnownProjects = () =>
-    (db.prepare(`SELECT id, project_name FROM project_tracks ORDER BY length(project_name) DESC`).all() as Array<{
-      id: number
-      project_name: string
-    }>).map((r) => ({ id: Number(r.id), project_name: r.project_name, norm: normalizeName(r.project_name) }))
+    (
+      db
+        .prepare(`SELECT id, project_name FROM project_tracks WHERE COALESCE(status, 'active') != 'archived' ORDER BY length(project_name) DESC`)
+        .all() as Array<{
+        id: number
+        project_name: string
+      }>
+    ).map((r) => ({ id: Number(r.id), project_name: r.project_name, norm: normalizeName(r.project_name) }))
 
   let knownProjects = loadKnownProjects()
   const llmCandidateDocs: any[] = []
@@ -853,7 +878,8 @@ export async function syncReportsFromMountedKb(
     // ---------- 1) 项目概况 / 甲方要求 ----------
     if (OVERVIEW_RE.test(titlePath) || OVERVIEW_RE.test(content.slice(0, 500))) {
       const projectName = inferProjectNameFromDoc(doc, knownProjects)
-      if (projectName) {
+      const beforeExisted = Boolean(projectName && knownProjects.some((p) => p.norm === normalizeName(projectName)))
+      if (projectName && (beforeExisted || isLikelyValidProjectName(projectName))) {
         const overview =
           extractSectionText(content, /(项目概况|工程概况|立项说明|建设内容)/, 240) ||
           clipClean(content, 240)
@@ -866,7 +892,6 @@ export async function syncReportsFromMountedKb(
         const ownerM = /(?:负责人|项目经理|设计负责|总负责)[：:\s]+([^\n\r，,。；;]{2,20})/.exec(content)
         const stageM = /(方案设计|初步设计|初设|施工图|深化设计|竣工验收|招标投标)/.exec(`${titlePath} ${content.slice(0, 400)}`)
 
-        const beforeExisted = knownProjects.some((p) => p.norm === normalizeName(projectName))
         const row = upsertProjectTrack(
           db,
           {
@@ -899,7 +924,8 @@ export async function syncReportsFromMountedKb(
         .get(sourceRef)
       if (!existingChange) {
         const projectName = inferProjectNameFromDoc(doc, knownProjects)
-        if (projectName) {
+        const existsKnown = Boolean(projectName && knownProjects.some((p) => p.norm === normalizeName(projectName)))
+        if (projectName && (existsKnown || isLikelyValidProjectName(projectName))) {
           const changeNoM = /(第[一二三四五六七八九十\d]+次变更|BG[-_]?\d+|QZ[-_]?\d+|变更单?\s*[#No.]?\s*[A-Za-z0-9-]+)/i.exec(
             `${doc.title ?? ''} ${content.slice(0, 300)}`,
           )
