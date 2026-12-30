@@ -202,6 +202,48 @@ describe('ui-simplify-sync · 简化 NAS 空间、预算参数与移除冗余同
     expect(reportsViewJs).not.toContain('同步内置台账')
     expect(reportsViewJs).toContain('扫描或上传资料后自动同步提取台账')
     expect(reportsFinanceJs).toContain('扫描或上传相关资料后也会自动提取同步')
+    expect(reportsFinanceJs).toContain('rpIsPreviewableRef(c.source_ref)')
+    expect(reportsFinanceJs).toContain('rpIsPreviewableRef(d.paid_source_ref)')
+    expect(reportsFinanceJs).toContain('isPreviewableRef')
+    // 确认 reportsFinanceJs 语法正常且对 chat:7 等非文件引用返回空预览按钮
+    const ctx: any = {
+      TV: {
+        esc: (s: any) => String(s ?? ''),
+        fitTextHtml: (s: any) => String(s ?? ''),
+      },
+    }
+    const rpMoney = (v: any) => String(v ?? 0)
+    const rpCompactMoney = (v: any) => String(v ?? 0)
+    const rpToday = () => '2026-12-30'
+    const mod = vm.runInNewContext(
+      `${reportsFinanceJs}\n;({ rpFinContractsHtml, rpFinDepositsHtml, rpIsPreviewableRef })`,
+      { ...ctx, esc: ctx.TV.esc, rpMoney, rpCompactMoney, rpToday },
+    )
+    expect(mod.rpIsPreviewableRef('chat:7')).toBe(false)
+    expect(mod.rpIsPreviewableRef('dir/file.pdf')).toBe(false)
+    expect(mod.rpIsPreviewableRef('nas:1:dir/file.pdf')).toBe(true)
+    const cHtml = mod.rpFinContractsHtml(
+      [
+        { id: 1, project_name: 'A', source_ref: 'chat:7' },
+        { id: 2, project_name: 'B', source_ref: 'nas:1:b.pdf' },
+      ],
+      '',
+      0,
+      [],
+    )
+    expect(cHtml).not.toContain('data-preview-open="chat:7"')
+    expect(cHtml).toContain('data-preview-open="nas:1:b.pdf"')
+    const dHtml = mod.rpFinDepositsHtml(
+      [
+        { id: 1, project_name: 'D1', paid_source_ref: 'chat:7', return_source_ref: 'blob:abc' },
+        { id: 2, project_name: 'D2', paid_source_ref: 'bare/path.pdf', return_source_ref: '' },
+      ],
+      '',
+      false,
+    )
+    expect(dHtml).not.toContain('data-preview-open="chat:7"')
+    expect(dHtml).not.toContain('data-preview-open="bare/path.pdf"')
+    expect(dHtml).toContain('data-preview-open="blob:abc"')
   })
 })
 
