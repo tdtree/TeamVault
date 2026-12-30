@@ -65,6 +65,14 @@ import {
 import { listCustomCategories, listCustomRecords } from '../ledger/custom-records.js'
 import { listDeposits } from '../ledger/deposits.js'
 import { listProjectTracksEnriched } from '../ledger/project-tracks.js'
+import {
+  addProjectQuoteEntry,
+  findMatchingRecordedProjects,
+  getProjectTree,
+  listProjectTrees,
+  type MatchedRecordedProject,
+  type ProjectTreeDetail,
+} from '../ledger/project-tree.js'
 import { confirmDraft, discardDraft } from '../ledger/drafts.js'
 
 // ==================== 对外类型（跨 agent 契约） ====================
@@ -182,6 +190,7 @@ const TOOL_WHITELIST = new Set<string>([
   'search_files',
   'search_deposits',
   'search_project_tracks',
+  'get_project_tree',
 ])
 
 const FINANCE_TOOLS = new Set<string>([
@@ -1445,6 +1454,72 @@ export async function executeTool(
         }
       }
 
+      case 'get_project_tree': {
+        const projectName = argString(safeArgs, ['projectName', 'project_name'])
+        const search = argString(safeArgs, ['search', 'keyword', 'query'])
+        const projectId = argInt(safeArgs, ['projectId', 'project_id', 'id'], 1, Number.MAX_SAFE_INTEGER)
+        const trees: ProjectTreeDetail[] = []
+        if (projectId || projectName) {
+          const single = getProjectTree(db, user, { projectId, projectName })
+          if (single) trees.push(single)
+        }
+        if (trees.length === 0) {
+          const summaries = listProjectTrees(db, user, {
+            search: search || projectName,
+            limit: argInt(safeArgs, ['limit'], 1, 20) ?? 10,
+          })
+          for (const s of summaries) {
+            const full = getProjectTree(
+              db,
+              user,
+              s.project_id > 0 ? { projectId: s.project_id } : { projectName: s.project_name },
+            )
+            if (full) trees.push(full)
+          }
+        }
+        const citations: Citation[] = trees.map((t, i) => {
+          const parts = [`项目报价树：${t.project_name}`]
+          if (t.client_name) parts.push(`甲方：${t.client_name}`)
+          if (t.latest_client_quote !== null) parts.push(`最新甲方报价：${fmtAmount(t.latest_client_quote)} 元`)
+          if (t.final_deal_amount !== null) parts.push(`最终成交价：${fmtAmount(t.final_deal_amount)} 元`)
+          if (t.can_view_finance && t.subcontract_total !== null) {
+            parts.push(`分包总价：${fmtAmount(t.subcontract_total)} 元（${t.vendor_count ?? 0} 家/人）`)
+            if (t.margin !== null) parts.push(`预估毛利：${fmtAmount(t.margin)} 元`)
+            for (const g of t.subcontract_groups) {
+              parts.push(`分包-${g.party_name}${g.specialty ? `(${g.specialty})` : ''}：${fmtAmount(g.effective_amount)} 元/${g.round_count}轮${g.cycle_label ? `/${g.cycle_label}` : ''}`)
+            }
+          }
+          parts.push(`报价与修订总轮次：${t.revision_count}`)
+          return {
+            index: i + 1,
+            type: 'project_tree',
+            title: `报价树：${t.project_name}`,
+            content: parts.join('｜'),
+            ref_id: t.project_id || undefined,
+          }
+        })
+        const cols = [
+          { key: 'project_name', label: '项目名称' },
+          { key: 'client_name', label: '甲方' },
+          { key: 'latest_client_quote', label: '最新报价' },
+          { key: 'final_deal_amount', label: '最终成交价' },
+          ...(canViewFinance
+            ? [
+                { key: 'subcontract_total', label: '分包总价' },
+                { key: 'margin', label: '预估毛利' },
+                { key: 'vendor_count', label: '分包人数' },
+              ]
+            : []),
+          { key: 'latest_cycle', label: '周期' },
+          { key: 'revision_count', label: '轮次' },
+        ]
+        const cards: ChatCard[] =
+          trees.length > 0
+            ? [{ type: 'project_tree_list', title: '项目报价与分包树', columns: cols, rows: trees }]
+            : []
+        return { ok: true, data: { items: trees, count: trees.length }, citations, cards }
+      }
+
       default:
         return { ok: false, error: '不支持的查询工具；仅支持台账与知识库查询' }
     }
@@ -1539,13 +1614,158 @@ const RECORD_LABEL: Record<string, string> = {
   subcontract: '委外分包',
   project_track: '项目跟进',
   project_change: '项目变更',
+  project_quote_entry: '项目报价树记录',
 }
 
 // ==================== 离线启发式：录入意图识别与工具路由 ====================
 
-const STRONG_INGEST_RE = /(帮我|请)?\s*(录入|登记|记录一下|记一下|记下来|帮我记|建档|新建|新增|添加|保存)\s*(一条|一下|下)?/ 
+const STRONG_INGEST_RE = /(帮我|请)?\s*(录入|登记|记录一下|记一下|记下来|记录进去|记进去|录进去|写进去|补录|帮我记|建档|新建|新增|添加|保存)\s*(一条|一下|下)?/
 const MEDIUM_INGEST_RE =
   /(开了|开具|收到|已收|签了|签订了|支付了|付了|转了).{0,14}(发票|货款|款项|款|合同|定金|预付款|尾款)|报价单[:：]?|开票给|录入系统|入账/
+
+const FINAL_DEAL_INTENT_RE =
+  /(最终[成报]?交?价|最终价格|成交价|定标价|中标价|敲定[了的]?价[格钱]?|甲方最终|甲方成交|谈妥价|合同定[价标]|确认成交|价格定在)/
+const RECORD_INTO_RE =
+  /(记录进去|记进去|录进去|写进去|填进去|补录进|更新进|更新到|记到.{0,8}里|记录一下|记一下|记下来|登记|录入|补录|追加|更新.{0,6}价)/
+const PROJECT_SUB_QUOTE_RE = /(分包[报单]?价|委外[报单]?价|外包[报单]?价|分包费用|分包给)/
+const PROJECT_CLIENT_QUOTE_RE = /(报给甲方|给甲方的?报价|甲方报价|报给客户|客户报价)/
+const PROJECT_TREE_QUERY_RE =
+  /(报价树|分包报价|分包多少钱|分包总价|分包费用|最终成交价|成交价是多少|毛利|多轮报价)/
+
+const PQ_SOURCE_LABEL: Record<string, string> = {
+  project_track: '项目跟进',
+  entry: '报价树',
+  quote: '报价台账',
+  subcontract: '分包台账',
+  pending_draft: '近期草稿',
+}
+
+interface ParsedProjectQuoteUpdate {
+  side: 'client' | 'subcontract'
+  kind: 'quote' | 'revision' | 'final_deal'
+  amount: number | null
+  cycle_days: number | null
+  period_text: string
+  tax_note: string
+  party_name: string
+  specialty: string
+}
+
+function parseQuoteAmount(text: string): number | null {
+  const s = String(text ?? '').replace(/[,，]/g, '')
+  const wan = /(\d+(?:\.\d+)?)\s*万(?:元)?/.exec(s)
+  if (wan) {
+    const n = Number(wan[1]) * 10000
+    if (Number.isFinite(n) && n >= 0) return Math.round(n * 100) / 100
+  }
+  const yuan = /(\d+(?:\.\d+)?)\s*(?:元|块)/.exec(s)
+  if (yuan) {
+    const n = Number(yuan[1])
+    if (Number.isFinite(n) && n >= 0) return Math.round(n * 100) / 100
+  }
+  const bare = /(?:价格|金额|成交价|最终价|报价|定在|改为|改成|是|为)\s*[:：]?\s*(\d{3,}(?:\.\d+)?)(?!\s*(?:天|日|周|月|年|号|期|轮|%))/.exec(s)
+  if (bare) {
+    const n = Number(bare[1])
+    if (Number.isFinite(n) && n >= 0) return Math.round(n * 100) / 100
+  }
+  return null
+}
+
+function parseQuoteCycle(text: string): { cycle_days: number | null; period_text: string } {
+  const s = String(text ?? '')
+  const dayM = /(\d{1,4})\s*(?:天|日|工作日)/.exec(s)
+  if (dayM) return { cycle_days: Number(dayM[1]), period_text: dayM[0].replace(/\s+/g, '') }
+  const wkM = /(\d{1,3})\s*(?:个)?(?:周|星期)/.exec(s)
+  if (wkM) return { cycle_days: Number(wkM[1]) * 7, period_text: wkM[0].replace(/\s+/g, '') }
+  const moM = /(\d{1,2})\s*(?:个)?月/.exec(s)
+  if (moM) return { cycle_days: Number(moM[1]) * 30, period_text: moM[0].replace(/\s+/g, '') }
+  return { cycle_days: null, period_text: '' }
+}
+
+function parseQuoteTaxNote(text: string): string {
+  const m = /(含税\s*\d+%?|不含税|未税|专票|普票)/.exec(String(text ?? ''))
+  return m ? m[1].replace(/\s+/g, '') : ''
+}
+
+function parseProjectQuoteUpdateIntent(text: string): ParsedProjectQuoteUpdate | null {
+  const t = String(text ?? '').trim()
+  if (!t) return null
+  const isFinal = FINAL_DEAL_INTENT_RE.test(t)
+  const isRecord = RECORD_INTO_RE.test(t)
+  const isSub = PROJECT_SUB_QUOTE_RE.test(t)
+  const isClient = PROJECT_CLIENT_QUOTE_RE.test(t)
+  const isPureQuery = /(多少|是多少|几轮|有哪些|哪些|查一下|查询|看一下|列出|汇总|统计|[？?]$)/.test(t) && !isRecord
+  if (isPureQuery) return null
+  if (!((isFinal && (isRecord || parseQuoteAmount(t) !== null || t.includes('把甲方'))) || (isRecord && (isSub || isClient)))) {
+    return null
+  }
+  const side: 'client' | 'subcontract' = isSub && !isFinal ? 'subcontract' : 'client'
+  const kind: 'quote' | 'revision' | 'final_deal' = isFinal
+    ? 'final_deal'
+    : /(修改|调整|改价|重新报价|修订|第[一二三四五六七八九十\d]+轮|[二三四五]轮)/.test(t)
+      ? 'revision'
+      : 'quote'
+  const amount = parseQuoteAmount(t)
+  const cycle = parseQuoteCycle(t)
+  const tax_note = parseQuoteTaxNote(t)
+  let party_name = ''
+  if (side === 'subcontract') {
+    const pm = /(?:分包给|委外给|外包给)\s*([^\s，,。：:]+)/.exec(t)
+    if (pm) party_name = pm[1].trim()
+  }
+  const specM = /(建筑|结构|机电|暖通|给排水|电气|幕墙|景观|室内|照明|造价|施工图|方案)/.exec(t)
+  return {
+    side,
+    kind,
+    amount,
+    cycle_days: cycle.cycle_days,
+    period_text: cycle.period_text,
+    tax_note,
+    party_name,
+    specialty: side === 'subcontract' && specM ? specM[1] : '',
+  }
+}
+
+function buildProjectQuoteConfirmCard(payload: Record<string, any>): ChatCard {
+  const kindLabel =
+    payload.kind === 'final_deal' ? '最终成交价' : payload.kind === 'revision' ? '报价修订' : '报价记录'
+  const sideLabel = payload.side === 'subcontract' ? '分包' : '甲方'
+  const srcText = Array.isArray(payload.matched_sources) && payload.matched_sources.length
+    ? payload.matched_sources.map((s: string) => PQ_SOURCE_LABEL[s] || s).join('、')
+    : '待建新项目'
+  return {
+    type: 'project_quote_confirm',
+    title: `待确认写入项目报价树（${sideLabel}${kindLabel}）`,
+    columns: [
+      { key: 'project_name', label: '项目名称' },
+      { key: 'side_label', label: '报价方' },
+      { key: 'party_name', label: '对象/分包人' },
+      { key: 'amount_text', label: '金额' },
+      { key: 'cycle_label', label: '周期' },
+      { key: 'source_label', label: '匹配来源' },
+    ],
+    rows: [
+      {
+        project_name: payload.project_name || '未识别项目',
+        side_label: `${sideLabel}·${kindLabel}`,
+        party_name: payload.party_name || (payload.side === 'client' ? '甲方' : '待补充'),
+        amount_text: payload.amount !== null && payload.amount !== undefined ? `${fmtAmount(payload.amount)} 元` : '待补充金额',
+        cycle_label: payload.period_text || (payload.cycle_days ? `${payload.cycle_days}天` : '-'),
+        source_label: srcText,
+      },
+    ],
+    detail: payload,
+  }
+}
+
+function extractFallbackProjectName(text: string): string {
+  const cleaned = String(text ?? '')
+    .replace(/^(?:请|帮我|麻烦)\s*/, '')
+    .replace(/\s*(?:把)?(?:甲方)?(?:最终[成报]?交?价|最终价格|成交价|定标价|中标价|分包报价|报给甲方).*$/i, '')
+    .replace(/[，,。：:\s]+$/g, '')
+    .trim()
+  return cleaned.length >= 2 && cleaned.length <= 40 ? cleaned : ''
+}
 
 function detectIngestIntent(text: string): boolean {
   const t = (text ?? '').trim()
@@ -1643,7 +1863,15 @@ function heuristicRoute(question: string): HeuristicRoute {
     else if (/即将到期|快到期/.test(q)) args.withinDays = 30
     return { tool: 'list_expirations', args }
   }
-  // 4) 报价
+  // 4) 报价树 / 分包报价 / 最终成交价查询
+  if (PROJECT_TREE_QUERY_RE.test(q)) {
+    const cleaned = q
+      .replace(/(帮我|请|查一下|查询|看一下|看看|报价树|分包报价|分包多少钱|分包总价|分包费用|最终成交价|成交价是多少|毛利|多轮报价|是多少|多少钱|情况)/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+    return { tool: 'get_project_tree', args: cleaned ? { search: cleaned } : {} }
+  }
+  // 4.0) 报价
   if (/报价/.test(q)) return { tool: 'search_quotes', args: {} }
   // 4.1) 保证金 / 押金
   if (/(保证金|履约保函|质保金|押金|退保)/.test(q)) {
@@ -1723,6 +1951,7 @@ const TOOL_INTRO: Record<string, string> = {
   search_files: '已检索全局文件索引，匹配文件如下：',
   search_deposits: '已查询保证金与押金台账，结果如下：',
   search_project_tracks: '已查询项目持续跟进台账，结果如下：',
+  get_project_tree: '已查询项目报价与分包树，结果如下：',
   search_kb: '已检索企业知识库，相关片段如下：',
 }
 
@@ -2241,6 +2470,61 @@ export async function handleChatSend(input: ChatSendInput): Promise<ChatSendResu
       return finish(reply, { citations: [], cards: [], pending_draft: null })
     }
     if (ctrl === 'confirm') {
+      if (activePending.draft_type === 'project_quote_entry') {
+        const pf = activePending.fields || {}
+        const amt = Number(pf.amount)
+        if (pf.amount === null || pf.amount === undefined || !Number.isFinite(amt) || amt < 0) {
+          const reply = '还缺少金额，请直接回复金额（例如「95万」或「18300元」），我再为您确认写入报价树。'
+          emit('meta', { sessionId, citations: [], cards: [buildProjectQuoteConfirmCard(pf)] })
+          emit('delta', { text: reply })
+          return finish(reply, { citations: [], cards: [buildProjectQuoteConfirmCard(pf)], pending_draft: activePending })
+        }
+        if (!hasFeature(user, 'can_edit_ledger') || (pf.side === 'subcontract' && !hasFeature(user, 'can_view_finance'))) {
+          const reply = PERMISSION_DENIED_ERROR
+          emit('meta', { sessionId, citations: [], cards: [] })
+          emit('delta', { text: reply })
+          return finish(reply, { citations: [], cards: [], pending_draft: activePending })
+        }
+        try {
+          const entry = addProjectQuoteEntry(db, { ...pf, amount: amt, source_ref: `chat:${sessionId}` }, user.username, Date.now())
+          clearPendingDraft(db, sessionId)
+          const tree = getProjectTree(db, user, { projectId: entry.project_id })
+          const kindLabel = entry.kind === 'final_deal' ? '最终成交价' : entry.kind === 'revision' ? '报价修订' : '报价'
+          const sideLabel = entry.side === 'subcontract' ? '分包' : '甲方'
+          const reply = `已写入项目「${tree?.project_name || pf.project_name}」报价树：${sideLabel}${kindLabel}（${entry.party_name} R${entry.round_no}）${fmtAmount(entry.amount)} 元`
+            + (tree && tree.can_view_finance && tree.margin !== null && tree.subcontract_total !== null
+              ? `；当前分包总价 ${fmtAmount(tree.subcontract_total)} 元，预估毛利 ${fmtAmount(tree.margin)} 元。`
+              : '。')
+          const treeCard = tree
+            ? {
+                type: 'project_tree_list',
+                title: `已更新：${tree.project_name} 报价与分包树`,
+                columns: [
+                  { key: 'project_name', label: '项目名称' },
+                  { key: 'latest_client_quote', label: '最新报价' },
+                  { key: 'final_deal_amount', label: '最终成交价' },
+                  ...(tree.can_view_finance
+                    ? [
+                        { key: 'subcontract_total', label: '分包总价' },
+                        { key: 'margin', label: '预估毛利' },
+                      ]
+                    : []),
+                  { key: 'revision_count', label: '轮次' },
+                ],
+                rows: [tree],
+              }
+            : null
+          const cards = treeCard ? [treeCard] : []
+          emit('meta', { sessionId, citations: [], cards })
+          emit('delta', { text: reply })
+          return finish(reply, { citations: [], cards, pending_draft: null })
+        } catch (err: any) {
+          const reply = `写入报价树失败：${String(err?.message ?? err)}。`
+          emit('meta', { sessionId, citations: [], cards: [] })
+          emit('delta', { text: reply })
+          return finish(reply, { citations: [], cards: [], pending_draft: activePending })
+        }
+      }
       const commitCheck = validateCommit(activePending.draft_type, activePending.fields)
       if (!commitCheck.ok) {
         const reply = `还无法确认入库：${commitCheck.errors.join('；')}。请先补充缺失信息后再确认。`
@@ -2274,6 +2558,150 @@ export async function handleChatSend(input: ChatSendInput): Promise<ChatSendResu
         }
       }
     }
+  }
+
+  // 项目报价树更新优先匹配：先查刚记录的项目/报价/分包/草稿，绝不误翻挂载 NAS 文件
+  const handleProjectQuoteUpdateFlow = (parsed: ParsedProjectQuoteUpdate): ChatSendResult => {
+    if (parsed.side === 'subcontract' && !hasFeature(user, 'can_view_finance')) {
+      emit('meta', { sessionId, citations: [], cards: [] })
+      emit('delta', { text: PERMISSION_DENIED_ERROR })
+      return finish(PERMISSION_DENIED_ERROR, { citations: [], cards: [] })
+    }
+    const matches: MatchedRecordedProject[] = findMatchingRecordedProjects(db, userContent, user, { limit: 5 })
+    const top = matches[0]
+    const fallbackName = extractFallbackProjectName(userContent)
+    const projectName = top?.project_name || fallbackName
+    const projectId = top?.project_id || 0
+    const existingTree = projectName
+      ? getProjectTree(db, user, projectId > 0 ? { projectId } : { projectName })
+      : null
+    const payload = {
+      session_id: sessionId,
+      project_id: projectId,
+      project_name: projectName,
+      side: parsed.side,
+      kind: parsed.kind,
+      party_name: parsed.party_name || top?.client_name || (parsed.side === 'client' ? '甲方' : ''),
+      specialty: parsed.specialty,
+      amount: parsed.amount,
+      cycle_days: parsed.cycle_days,
+      period_text: parsed.period_text,
+      tax_note: parsed.tax_note,
+      note: userContent,
+      matched_sources: top?.sources ?? [],
+      status: projectName && parsed.amount !== null ? 'draft_ready' : 'draft_needs_info',
+    }
+    const missing: string[] = []
+    if (!projectName) missing.push('project_name')
+    if (parsed.amount === null) missing.push('amount')
+    const pendingState = upsertPendingDraft(
+      db,
+      {
+        session_id: sessionId,
+        draft_id: `pq:${sessionId}:${now}`,
+        db_draft_id: null,
+        draft_type: 'project_quote_entry',
+        status: missing.length === 0 ? 'draft_ready' : 'draft_needs_info',
+        summary: `${projectName || '待确认项目'} ${parsed.side === 'subcontract' ? '分包' : '甲方'}${parsed.kind === 'final_deal' ? '最终成交价' : '报价'}`,
+        fields: payload,
+        missing_fields: missing,
+        assumptions: [],
+        raw_inputs: [userContent],
+        department: departmentName,
+        ttlMs: pendingDraftTtlMs,
+      },
+      now,
+    )
+    const card = buildProjectQuoteConfirmCard(payload)
+    const lines: string[] = []
+    if (top) {
+      const srcDesc = top.sources.map((s) => PQ_SOURCE_LABEL[s] || s).join('、')
+      lines.push(`已匹配到已记录项目「${top.project_name}」（来源：${srcDesc}）。`)
+      if (existingTree) {
+        const snap: string[] = []
+        if (existingTree.latest_client_quote !== null) snap.push(`最新甲方报价 ${fmtAmount(existingTree.latest_client_quote)} 元`)
+        if (existingTree.final_deal_amount !== null) snap.push(`当前成交价 ${fmtAmount(existingTree.final_deal_amount)} 元`)
+        if (existingTree.can_view_finance && existingTree.subcontract_total !== null) {
+          snap.push(`分包总价 ${fmtAmount(existingTree.subcontract_total)} 元（${existingTree.vendor_count ?? 0} 家/人）`)
+        }
+        if (snap.length > 0) lines.push(`当前记录：${snap.join('，')}。`)
+      }
+    } else if (projectName) {
+      lines.push(`未在已记录的项目跟进/报价/分包台账中找到「${projectName}」，将为您新建该项目报价树节点。`)
+    } else {
+      lines.push('已在已记录的项目跟进、报价、分包及近期草稿中查找，暂未识别出项目名称，请补充项目名称与金额。')
+    }
+    if (missing.length > 0) {
+      const missLabels = missing.map((m) => (m === 'amount' ? '金额' : '项目名称'))
+      lines.push(`请直接回复补充${missLabels.join('、')}（例如「95万」或「95万 含税6%」），核对后即可写入报价树。`)
+    } else {
+      lines.push(`待写入：${parsed.side === 'subcontract' ? '分包' : '甲方'}${parsed.kind === 'final_deal' ? '最终成交价' : '报价'} ${fmtAmount(parsed.amount)} 元${parsed.period_text ? `（周期 ${parsed.period_text}）` : ''}。请点击卡片「确认写入报价树」或直接回复「确认」。`)
+    }
+    const reply = lines.join('\n')
+    emit('meta', { sessionId, citations: [], cards: [card] })
+    emit('delta', { text: reply })
+    return finish(reply, { citations: [], cards: [card], pending_draft: pendingState })
+  }
+
+  // 若正在续填 project_quote_entry，优先合并金额/周期/税率/对象
+  if (activePending && activePending.draft_type === 'project_quote_entry' && looksLikeDraftSupplement(userContent, activePending)) {
+    const prev: Record<string, any> = activePending.fields || {}
+    const parsedAmt = parseQuoteAmount(userContent) ?? (() => {
+      const bare = /^\s*(\d+(?:\.\d+)?)\s*$/.exec(userContent)
+      return bare ? Math.round(Number(bare[1]) * 100) / 100 : null
+    })()
+    const cyc = parseQuoteCycle(userContent)
+    const tax = parseQuoteTaxNote(userContent)
+    const nextFields: Record<string, any> = {
+      ...prev,
+      amount: parsedAmt !== null ? parsedAmt : prev.amount,
+      cycle_days: cyc.cycle_days !== null ? cyc.cycle_days : prev.cycle_days,
+      period_text: cyc.period_text || prev.period_text || '',
+      tax_note: tax || prev.tax_note || '',
+      note: [prev.note, userContent].filter(Boolean).join('；'),
+    }
+    if (!nextFields.project_name && userContent.length <= 40 && parsedAmt === null) {
+      const matches = findMatchingRecordedProjects(db, userContent, user, { limit: 1 })
+      nextFields.project_name = matches[0]?.project_name || userContent
+      nextFields.project_id = matches[0]?.project_id || 0
+      nextFields.matched_sources = matches[0]?.sources ?? []
+    }
+    const missing: string[] = []
+    if (!nextFields.project_name) missing.push('project_name')
+    if (nextFields.amount === null || nextFields.amount === undefined) missing.push('amount')
+    nextFields.status = missing.length === 0 ? 'draft_ready' : 'draft_needs_info'
+    const nextPending = upsertPendingDraft(
+      db,
+      {
+        session_id: sessionId,
+        draft_id: activePending.draft_id,
+        db_draft_id: null,
+        draft_type: 'project_quote_entry',
+        status: missing.length === 0 ? 'draft_ready' : 'draft_needs_info',
+        summary: activePending.summary,
+        fields: nextFields,
+        missing_fields: missing,
+        assumptions: [],
+        raw_inputs: [...activePending.raw_inputs, userContent],
+        department: departmentName,
+        ttlMs: pendingDraftTtlMs,
+      },
+      now,
+    )
+    const card = buildProjectQuoteConfirmCard(nextFields)
+    const reply =
+      missing.length === 0
+        ? `已补齐「${nextFields.project_name}」${nextFields.side === 'subcontract' ? '分包' : '甲方'}${nextFields.kind === 'final_deal' ? '最终成交价' : '报价'}：${fmtAmount(nextFields.amount)} 元${nextFields.period_text ? `（${nextFields.period_text}）` : ''}。请点击「确认写入报价树」或回复「确认」。`
+        : `已更新信息，仍缺：${missing.map((m) => (m === 'amount' ? '金额' : '项目名称')).join('、')}。`
+    emit('meta', { sessionId, citations: [], cards: [card] })
+    emit('delta', { text: reply })
+    return finish(reply, { citations: [], cards: [card], pending_draft: nextPending })
+  }
+
+  // 直接拦截「<项目名> 把甲方最终价格记录进去」等项目报价树更新，绝不误走 search_kb
+  const pqUpdateIntent = parseProjectQuoteUpdateIntent(userContent)
+  if (pqUpdateIntent) {
+    return handleProjectQuoteUpdateFlow(pqUpdateIntent)
   }
 
   // 通用办公模式：若用户正在续填草稿则优先续填，否则直接调用通用助手
@@ -2403,6 +2831,14 @@ export async function handleChatSend(input: ChatSendInput): Promise<ChatSendResu
         const route = heuristicRoute(userContent)
         routerTool = route.tool
         routerArgs = route.args
+      }
+    } else if (routerTool === 'search_kb' && PROJECT_TREE_QUERY_RE.test(userContent)) {
+      const matched = findMatchingRecordedProjects(db, userContent, user, { limit: 1 })
+      if (matched.length > 0) {
+        routerTool = 'get_project_tree'
+        routerArgs = matched[0].project_id > 0
+          ? { projectId: matched[0].project_id }
+          : { projectName: matched[0].project_name }
       }
     }
   }

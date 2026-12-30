@@ -40,6 +40,9 @@ TV.can = function(key){
   if(m.user && m.user[key] !== undefined) return Boolean(m.user[key]);
   return false;
 };
+TV.canDownload = function(){
+  return TV.can('is_admin') || TV.can('can_download');
+};
 
 function $(id){ return document.getElementById(id); }
 

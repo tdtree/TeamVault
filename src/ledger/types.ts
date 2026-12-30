@@ -43,6 +43,7 @@ export interface UserRow {
   can_view_all_quotes: number
   can_edit_ledger: number
   can_manage_kb: number
+  can_download?: number
   active: number
   must_change_pwd: number
   pending_approval?: number

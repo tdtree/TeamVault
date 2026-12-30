@@ -151,6 +151,7 @@ export function registerLedgerRoutes(router: Router, _appCtx: AppContext): void 
 
   router.add('GET', '/api/contracts/export.csv', async (ctx) => {
     const user = requireFinance(ctx)
+    if (!hasFeature(user, 'can_download')) throw ctx.fail(403, PERMISSION_DENIED_ERROR)
     const sortBy = (ctx.query.get('sortBy') ?? ctx.query.get('sort_by') ?? undefined) as
       | ContractSortKey
       | undefined
@@ -1328,7 +1329,8 @@ export function registerLedgerRoutes(router: Router, _appCtx: AppContext): void 
   // ==================== 对话卡片一键导出 CSV ====================
 
   router.add('POST', '/api/cards/export.csv', async (ctx) => {
-    ctx.requireUser()
+    const user = ctx.requireUser()
+    if (!hasFeature(user, 'can_download')) throw ctx.fail(403, PERMISSION_DENIED_ERROR)
     const body = await ctx.readJson()
     const input =
       body && typeof body === 'object' && !Array.isArray(body) && hasOwn(body, 'cards')

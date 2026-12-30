@@ -6,6 +6,7 @@ export const filePreviewJs = String.raw`
 (function(){
 var TV=window.TV=window.TV||{},esc=TV.esc,X=TV.fpExt||{},S=null;
 function ico(n,s){return (typeof TV.icon==='function')?TV.icon(n,s||15):''}
+function canDl(){return (typeof TV.canDownload==='function')?TV.canDownload():Boolean(TV.can&&(TV.can('is_admin')||TV.can('can_download')))}
 var SHELL='<div class="tv-modal" role="dialog" aria-modal="true">'
   +'<div class="tv-modal-head"><div class="tv-modal-title" id="fpTitle"></div>'
   +'<a class="tv-preview-dl-icon" id="fpDl" target="_blank" rel="noopener" download title="下载源文件" aria-label="下载源文件"></a>'
@@ -51,7 +52,7 @@ function barHtml(){
 function paint(){
   var el=rootEl();if(!el||!S)return;
   var t=el.querySelector('#fpTitle');if(t)t.textContent=String(S.title||'原件预览');
-  var dl=el.querySelector('#fpDl');if(dl){dl.setAttribute('href',X.previewUrl(S.ref,true));dl.innerHTML=ico('download',15)}
+  var dl=el.querySelector('#fpDl');if(dl){if(canDl()){dl.hidden=false;dl.style.display='';dl.setAttribute('href',X.previewUrl(S.ref,true));dl.innerHTML=ico('download',15)}else{dl.hidden=true;dl.style.display='none';if(dl.removeAttribute)dl.removeAttribute('href');else dl.setAttribute('href','');dl.innerHTML=''}}
   var bar=el.querySelector('#fpBar');if(bar)bar.innerHTML=barHtml();
   bindPdfJump();
   var v=vw();if(!v)return;
@@ -63,7 +64,7 @@ function paint(){
   if(S.kind==='doc'||S.kind==='code'){loadText();return}
   if(S.kind==='zip'){loadZip();return}
   if(S.kind==='ofd'){loadOfd();return}
-  v.innerHTML=X.binaryHtml({},S.ref,S.lanPath,S.title,'该格式暂不支持在线预览，请点右上角下载图标查看。');
+  v.innerHTML=X.binaryHtml({},S.ref,S.lanPath,S.title,canDl()?'该格式暂不支持在线预览，请点右上角下载图标查看。':'该格式暂不支持在线预览，如需原件请联系管理员开通下载权限。');
 }
 function activeImg(){var el=rootEl();return el?(el.querySelector('#fpImg')||el.querySelector('#fpPdfImg')):null}
 function applyImg(){
@@ -156,7 +157,7 @@ function selectSheet(idx){
     renderSheet();
   }).catch(function(e){
     if(!S||S.sheetReqId!==reqId)return;
-    renderSheet(false,'加载工作表失败：'+((e&&e.message)||'请稍后重试或下载源文件查看'));
+    renderSheet(false,'加载工作表失败：'+((e&&e.message)||(canDl()?'请稍后重试或下载源文件查看':'请稍后重试或联系管理员')));
   });
 }
 function loadSheet(){
@@ -209,10 +210,10 @@ function loadOfd(){
   TV.api('GET','/api/files/structured-preview?source_ref='+encodeURIComponent(S.ref)).then(function(res){
     var v=vw();if(!v||!S)return;var d=res||{};
     if(d.kind==='text'&&d.text){v.innerHTML='<div class="tv-md-body">'+X.mdToHtml(String(d.text))+'</div>';return}
-    v.innerHTML=X.binaryHtml(d,S.ref,S.lanPath,S.title,'数电发票 / 公文原件暂未提取到文字摘要，可点右上角下载图标查看。');
-  }).catch(function(){var v=vw();if(v&&S)v.innerHTML=X.binaryHtml({},S.ref,S.lanPath,S.title,'数电发票 / 公文原件暂未提取到文字摘要，可点右上角下载图标查看。')});
+    v.innerHTML=X.binaryHtml(d,S.ref,S.lanPath,S.title,canDl()?'数电发票 / 公文原件暂未提取到文字摘要，可点右上角下载图标查看。':'数电发票 / 公文原件暂未提取到文字摘要，如需原件请联系管理员开通下载权限。');
+  }).catch(function(){var v=vw();if(v&&S)v.innerHTML=X.binaryHtml({},S.ref,S.lanPath,S.title,canDl()?'数电发票 / 公文原件暂未提取到文字摘要，可点右上角下载图标查看。':'数电发票 / 公文原件暂未提取到文字摘要，如需原件请联系管理员开通下载权限。')});
 }
-function fail(e,prefix){var v=vw();if(v&&S)v.innerHTML=X.binaryHtml({},S.ref,S.lanPath,S.title,(prefix||'在线解析预览不可用')+'：'+((e&&e.message)||'请下载源文件查看'))}
+function fail(e,prefix){var v=vw();if(v&&S)v.innerHTML=X.binaryHtml({},S.ref,S.lanPath,S.title,(prefix||'在线解析预览不可用')+'：'+((e&&e.message)||(canDl()?'请下载源文件查看':'如需原件请联系管理员开通下载权限')))}
 function onClick(ev){
   var el=rootEl();if(!el)return;if(ev.target===el){closePreview();return}
   var t=ev.target;if(!t||!t.closest)return;

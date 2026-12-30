@@ -105,7 +105,7 @@ function kbNasDetailHtml(d,spaceName){
     +'<div class="tv-row" style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px">'
     +'<button type="button" class="tv-btn tv-btn-primary tv-btn-sm" data-kd-preview="1">查看原件</button>'
     +'<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-kd-copy="1">复制局域网路径</button>'
-    +'<a class="tv-btn tv-btn-ghost tv-btn-sm" href="'+esc(kbPreviewHref(d,true))+'" target="_blank" rel="noopener" download>下载原件</a>'
+    +((TV.canDownload&&TV.canDownload())?'<a class="tv-btn tv-btn-ghost tv-btn-sm" href="'+esc(kbPreviewHref(d,true))+'" target="_blank" rel="noopener" download>下载原件</a>':'')
     +(can('can_manage_kb')?'<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-kd-tags="1">标签管理</button>':'')+'</div>';
   html+=lan?('<div class="tv-muted" style="margin-top:6px;word-break:break-all">局域网路径：'+esc(lan)+'</div>')
     :'<div class="tv-muted" style="margin-top:6px">该空间还没有配置局域网路径前缀，复制前请先让管理员在空间设置里填写。</div>';

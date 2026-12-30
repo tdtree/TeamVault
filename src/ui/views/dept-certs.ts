@@ -11,6 +11,7 @@ function $$(s,r){return Array.prototype.slice.call((r||document).querySelectorAl
 function G(){return TV.deptCertsGuide||{relBadge:function(x){return esc(x||'')},relOptsHtml:function(){return ''},openGuideModal:function(){},openProfileModal:function(){},profilesTableHtml:function(){return ''}}}
 function canEdit(){return Boolean(TV.can&&TV.can('can_edit_ledger'))}
 function canOps(){return Boolean(TV.can&&(TV.can('can_view_finance')||TV.can('can_edit_ledger')))}
+function canDl(){return Boolean(TV.canDownload?TV.canDownload():(TV.can&&(TV.can('is_admin')||TV.can('can_download'))))}
 var BADGE={active:'green',renewing:'amber',probation:'amber',expired:'red',inactive:'',resigned:'',archived:''};
 var ST_LABEL={active:'有效',renewing:'续期中',expired:'已过期',archived:'已归档',probation:'试用期',inactive:'停用',resigned:'离职'};
 var VER_KIND={certs_internal:{t:'company_cert',pre:'cert',api:'/api/company-certs'},certs_external:{t:'company_cert',pre:'cert',api:'/api/company-certs'},certs_pending:{t:'company_cert',pre:'cert',api:'/api/company-certs'},registered_staff:{t:'registered_staff',pre:'staff',api:'/api/registered-staff'}};
@@ -109,8 +110,8 @@ function empTableHtml(){
 }
 function packHtml(){
   return '<div style="padding:12px"><div class="tv-row" style="gap:8px;flex-wrap:wrap;margin-bottom:8px">'
-    +'<input class="tv-input" id="ctWatermark" placeholder="水印文字，例如：仅限某某项目投标使用" style="flex:1;min-width:220px">'
-    +'<button type="button" class="tv-btn tv-btn-primary tv-btn-sm" id="ctPackBtn">打包下载 ZIP</button>'
+    +(canDl()?('<input class="tv-input" id="ctWatermark" placeholder="水印文字，例如：仅限某某项目投标使用" style="flex:1;min-width:220px">'
+      +'<button type="button" class="tv-btn tv-btn-primary tv-btn-sm" id="ctPackBtn">打包下载 ZIP</button>'):'<span class="tv-muted">如需打包下载证照原件，请联系管理员开通下载权限</span>')
     +'<span class="tv-muted" id="ctPackInfo"></span></div>'
     +'<div class="tv-grid" style="display:grid;gap:10px;grid-template-columns:repeat(auto-fit,minmax(260px,1fr))">'
     +'<div class="tv-card" style="background:var(--surface-2)"><b>企业证照</b><div class="tv-list" style="margin-top:6px">'
@@ -182,7 +183,7 @@ function renderWorkbook(container){
   if(sheets){
     var tabs=[['certs_internal','本公司证照'],['certs_external','外部单位证照'],['certs_pending','待确认归属'+(pending?' ('+pending+')':'')],['profiles','单位关系档案'],['registered_staff','注册人员']];
     if(canOps())tabs.push(['employees','员工档案']);
-    tabs.push(['cert_packager','证照打包']);
+    if(canDl())tabs.push(['cert_packager','证照打包']);
     sheets.innerHTML=tabs.map(function(t){return '<button type="button" class="tv-wb-tab'+(wb.sheet===t[0]?' active':'')+'" data-cw-sh="'+t[0]+'">'+esc(t[1])+'</button>'}).join('');
   }
   var pb=$('#ctPackBtn',container);

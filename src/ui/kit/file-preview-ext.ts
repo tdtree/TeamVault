@@ -128,7 +128,7 @@ function binaryHtml(res, ref, lanPath, fileName, note){
     +'<div class="tv-row" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><b>'+esc(name)+'</b>';
   if(/\.(dwg|dxf)$/i.test(name))html+='<span class="tv-badge blue">CAD 图纸</span>';
   if(d.mimeType)html+='<span class="tv-badge">'+esc(String(d.mimeType))+'</span>';
-  html+='</div><p class="tv-muted" style="margin:8px 0">'+esc(note||'该格式暂不支持在线预览，请下载源文件查看。')+'</p>';
+  html+='</div><p class="tv-muted" style="margin:8px 0">'+esc(note||((TV.canDownload&&TV.canDownload())?'该格式暂不支持在线预览，请下载源文件查看。':'该格式暂不支持在线预览，如需原件请联系管理员开通下载权限。'))+'</p>';
   if(lanPath)html+='<div class="tv-muted" style="word-break:break-all">局域网路径：'+esc(lanPath)+'</div>';
   return html+'</div>';
 }

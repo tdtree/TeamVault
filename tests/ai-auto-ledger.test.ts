@@ -174,9 +174,9 @@ describe('AI 自动直写正式台账与专用 Excel 导出目录', () => {
       const finDept = db.prepare(`SELECT id FROM departments WHERE code = 'finance'`).get() as { id: number }
       const designDept = db.prepare(`SELECT id FROM departments WHERE code = 'design'`).get() as { id: number }
       db.prepare(
-        `INSERT INTO users (username, display_name, password_hash, is_admin, can_view_finance, can_view_all_quotes, can_edit_ledger, can_manage_kb, active, must_change_pwd, created_at)
-         VALUES ('fin_member', '财务成员', ?, 0, 0, 0, 0, 0, 1, 0, ?),
-                ('des_member', '设计成员', ?, 0, 0, 0, 0, 0, 1, 0, ?)`,
+        `INSERT INTO users (username, display_name, password_hash, is_admin, can_view_finance, can_view_all_quotes, can_edit_ledger, can_manage_kb, can_download, active, must_change_pwd, created_at)
+         VALUES ('fin_member', '财务成员', ?, 0, 0, 0, 0, 0, 1, 1, 0, ?),
+                ('des_member', '设计成员', ?, 0, 0, 0, 0, 0, 1, 1, 0, ?)`,
       ).run(hashPassword('pass123456'), Date.now(), hashPassword('pass123456'), Date.now())
       const finUser = db.prepare(`SELECT id FROM users WHERE username = 'fin_member'`).get() as { id: number }
       const desUser = db.prepare(`SELECT id FROM users WHERE username = 'des_member'`).get() as { id: number }

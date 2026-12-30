@@ -58,15 +58,22 @@ afterAll(async () => {
 function makeUser(
   db: Db,
   username: string,
-  opts: { isAdmin?: number; canViewFinance?: number; canEditLedger?: number } = {},
+  opts: { isAdmin?: number; canViewFinance?: number; canEditLedger?: number; canDownload?: number } = {},
 ): number {
   const info = db
     .prepare(
       `INSERT INTO users (username, display_name, password_hash, is_admin, can_view_finance,
-         can_view_all_quotes, can_edit_ledger, can_manage_kb, active, must_change_pwd, created_at)
-       VALUES (?, ?, 'x', ?, ?, 0, ?, 1, 1, 0, 1000)`,
+         can_view_all_quotes, can_edit_ledger, can_manage_kb, can_download, active, must_change_pwd, created_at)
+       VALUES (?, ?, 'x', ?, ?, 0, ?, 1, ?, 1, 0, 1000)`,
     )
-    .run(username, username, opts.isAdmin ?? 0, opts.canViewFinance ?? 0, opts.canEditLedger ?? 1)
+    .run(
+      username,
+      username,
+      opts.isAdmin ?? 0,
+      opts.canViewFinance ?? 0,
+      opts.canEditLedger ?? 1,
+      opts.canDownload ?? 0,
+    )
   return Number(info.lastInsertRowid)
 }
 
@@ -77,7 +84,7 @@ async function setupWorld() {
   const adminId = makeUser(db, 'p2_admin', { isAdmin: 1, canViewFinance: 1 })
   const finId = makeUser(db, 'p2_fin', { canViewFinance: 1, canEditLedger: 1 })
   const normalId = makeUser(db, 'p2_normal', { canViewFinance: 0, canEditLedger: 1 })
-  const zbjyReadId = makeUser(db, 'p2_zbjy_r', { canViewFinance: 0, canEditLedger: 0 })
+  const zbjyReadId = makeUser(db, 'p2_zbjy_r', { canViewFinance: 0, canEditLedger: 0, canDownload: 1 })
   const zbjyWriteId = makeUser(db, 'p2_zbjy_w', { canViewFinance: 0, canEditLedger: 0 })
 
   const now = Date.now()

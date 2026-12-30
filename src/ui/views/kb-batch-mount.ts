@@ -22,9 +22,7 @@ kbBatchMountModal=function(){
    +'<div class="tv-grid" style="display:grid;gap:8px;grid-template-columns:repeat(auto-fit,minmax(220px,1fr))"><div><div class="tv-muted" style="margin-bottom:4px">归属部门板块（必选其一）</div><div class="tv-row" style="display:flex;gap:8px;flex-wrap:wrap">'
    +'<label class="tv-row" style="display:flex;gap:4px;align-items:center"><input type="checkbox" id="bmPublic"><span>全员公共</span></label>'
    +(depts.length?depts.map(function(d){return '<label class="tv-row" style="display:flex;gap:4px;align-items:center"><input type="checkbox" data-bm-dept="'+esc(d.id)+'"><span>'+esc(d.name||d.code||('部门 #'+d.id))+'</span></label>'}).join(''):'<span class="tv-muted">暂无部门板块。</span>')
-   +'</div></div><label class="tv-row"><span class="tv-muted">工作模式</span><select class="tv-select" id="bmModeSel">'
-   +'<option value="'+esc(MODE_SEARCH)+'">仅查资料</option><option value="'+esc(MODE_LEDGER)+'">自动识别入账</option><option value="'+esc(MODE_BOTH)+'">资料与入账双开启</option></select></label>'
-   +'<label class="tv-row"><span class="tv-muted">默认索引级别</span><select class="tv-select" id="bmIndexMode">'
+   +'</div></div><label class="tv-row"><span class="tv-muted">默认索引级别</span><select class="tv-select" id="bmIndexMode">'
    +'<option value="">按部门智能推荐</option><option value="meta_only">L1 仅文件</option><option value="text_only">L2 全文</option><option value="full_rag">L3 核心问答</option></select></label></div>'
    +'</div><div class="tv-row" style="margin-top:10px"><button type="button" class="tv-btn tv-btn-primary" id="bmSubmit">一键批量挂载</button></div>';
   var content=TV.modal('批量挂载 NAS 目录',html);if(!content)return;
@@ -97,10 +95,9 @@ kbBatchMountModal=function(){
     var isPub=Boolean($('#bmPublic',content)&&$('#bmPublic',content).checked);
     var deptIds=isPub?[]:$$('[data-bm-dept]',content).filter(function(x){return x.checked}).map(function(x){return Number(x.getAttribute('data-bm-dept'))}).filter(function(n){return n>0});
     if(!isPub&&!deptIds.length){TV.toast('请选择归属部门或勾选「全员公共」','warn');return}
-    var mode=val('#bmModeSel')||MODE_SEARCH;
     var indexMode=val('#bmIndexMode');
     var folders=fkeys.map(function(key){
-      var it=bm.selectedFolders[key]||{};var f={name:it.name||'目录',ingestMode:mode,departmentIds:deptIds};
+      var it=bm.selectedFolders[key]||{};var f={name:it.name||'目录',departmentIds:deptIds};
       if(bm.mode==='local'){f.sourceType='local';f.hostMountPath=it.fullPath||it.relPath||''}
       else if(bm.mode==='smb'){f.sourceType='smb';f.hostMountPath='';f.remoteHost=val('#bmHost');f.remoteShare=val('#bmShare');f.remoteSubpath=it.relPath||'';f.remoteUser=val('#bmUser');f.remotePass=val('#bmPass')}
       else{f.sourceType='webdav';f.hostMountPath='';f.remoteHost=val('#bmEndpoint');f.remoteSubpath=it.relPath||'';f.remoteUser=val('#bmDavUser');f.remotePass=val('#bmDavPass')}
@@ -108,7 +105,7 @@ kbBatchMountModal=function(){
     });
     var files=fikeys.map(function(key){
       var it=bm.selectedFiles[key]||{};
-      var f={name:it.name||'文件',fullPath:it.fullPath||it.relPath||key,relPath:it.relPath||'',size:Number(it.size||0),sourceType:bm.mode,ingestMode:mode,departmentIds:deptIds};
+      var f={name:it.name||'文件',fullPath:it.fullPath||it.relPath||key,relPath:it.relPath||'',size:Number(it.size||0),sourceType:bm.mode,departmentIds:deptIds};
       if(bm.mode==='smb'){f.remoteHost=val('#bmHost');f.remoteShare=val('#bmShare');f.remoteSubpath=it.relPath||'';f.remoteUser=val('#bmUser');f.remotePass=val('#bmPass')}
       else if(bm.mode==='webdav'){f.remoteHost=val('#bmEndpoint');f.remoteSubpath=it.relPath||'';f.remoteUser=val('#bmDavUser');f.remotePass=val('#bmDavPass')}
       return f;

@@ -13,6 +13,7 @@ function icon(n,fb){try{return (typeof TV.icon==='function'&&TV.icon(n))||fb||''
 function canManage(){return Boolean(TV.can&&(TV.can('is_admin')||TV.can('can_manage_kb')||TV.can('can_edit_ledger')))}
 function canDelete(){return Boolean(TV.can&&(TV.can('is_admin')||TV.can('can_manage_kb')))}
 function canSync(){return Boolean(TV.can&&TV.can('can_edit_ledger'))}
+function canDl(){return Boolean(TV.canDownload?TV.canDownload():(TV.can&&(TV.can('is_admin')||TV.can('can_download'))))}
 var dt={templates:[],selectedId:0,values:{},missing:[],questions:[],lint:null,prompt:'',busy:false,drafterMode:false};
 
 function templateById(id){return dt.templates.filter(function(t){return Number(t.id)===Number(id)})[0]||null}
@@ -194,14 +195,14 @@ function openPanel(container,dept,kind){
     +'<div class="tv-card" style="background:var(--card)">'
     +'<div class="tv-row" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:8px">'
     +'<span style="color:var(--primary)">'+icon('edit','起')+'</span><b>合同起草</b>'
-    +'<span class="tv-muted">一句话生成草稿，补全缺失变量后下载 Word 或转待确认草稿</span></div>'
+    +'<span class="tv-muted">'+(canDl()?'一句话生成草稿，补全缺失变量后下载 Word 或转待确认草稿':'一句话生成草稿，补全缺失变量后转待确认草稿（如需下载 Word 请联系管理员开通下载权限）')+'</span></div>'
     +'<div class="tv-grid" style="display:grid;gap:8px;grid-template-columns:repeat(auto-fit,minmax(260px,1fr))">'
     +'<label class="tv-model-row"><span class="tv-muted">选择模板</span><select class="tv-select" id="dtTplSelect"></select></label>'
     +'<label class="tv-model-row"><span class="tv-muted">合同要点描述</span><textarea class="tv-textarea" id="dtPrompt" rows="3" placeholder="例如：为某某公司起草一份装修施工合同，总价 50 万元，分 3 期付款">'+esc(dt.prompt||'')+'</textarea></label></div>'
     +'<div class="tv-row" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:8px">'
     +'<button type="button" class="tv-btn tv-btn-primary" id="dtDraftBtn">生成草稿</button>'
     +'<button type="button" class="tv-btn tv-btn-ghost" id="dtSyncBtn"'+(canSync()?'':' disabled')+'>合规自检并同步草稿</button>'
-    +'<button type="button" class="tv-btn tv-btn-ghost" id="dtRenderBtn">下载 .docx</button></div>'
+    +(canDl()?'<button type="button" class="tv-btn tv-btn-ghost" id="dtRenderBtn">下载 .docx</button>':'')+'</div>'
     +'<div id="dtQuestions" style="margin-top:8px"></div>'
     +'<div id="dtVarsBox" style="margin-top:8px"></div>'
     +'<div id="dtLintBox" style="margin-top:8px"></div></div>';

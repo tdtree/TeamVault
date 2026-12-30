@@ -104,6 +104,7 @@ function publicUser(row: UserRow | SessionUserRow | Record<string, any>): Record
   const { password_hash: _passwordHash, __default_member: _defaultMember, ...rest } = row as any
   if (rest.primary_department_id === undefined) rest.primary_department_id = null
   rest.pending_approval = Number(rest.pending_approval ?? 0)
+  rest.can_download = Number(rest.can_download ?? 0)
   return rest
 }
 
@@ -265,6 +266,7 @@ function buildMePayload(ctx: ApiContext): Record<string, any> {
       can_view_all_quotes: Number(row.can_view_all_quotes) === 1,
       can_edit_ledger: Number(row.can_edit_ledger) === 1,
       can_manage_kb: Number(row.can_manage_kb) === 1,
+      can_download: Number(row.can_download) === 1,
     },
     spaceIds,
     spaces: spaceRows,
@@ -425,9 +427,9 @@ export function registerAuthRoutes(router: Router, _appCtx: AppContext): void {
           .prepare(
             `INSERT INTO users (
                username, display_name, password_hash, is_admin, can_view_finance,
-               can_view_all_quotes, can_edit_ledger, can_manage_kb, active, must_change_pwd,
+               can_view_all_quotes, can_edit_ledger, can_manage_kb, can_download, active, must_change_pwd,
                pending_approval, primary_department_id, created_at
-             ) VALUES (?, ?, ?, 0, 0, 0, 0, 0, ?, 0, ?, ?, ?)`,
+             ) VALUES (?, ?, ?, 0, 0, 0, 0, 0, 0, ?, 0, ?, ?, ?)`,
           )
           .run(
             username,
@@ -538,6 +540,7 @@ export function registerAuthRoutes(router: Router, _appCtx: AppContext): void {
           can_view_all_quotes: Number(user.can_view_all_quotes) === 1,
           can_edit_ledger: Number(user.can_edit_ledger) === 1,
           can_manage_kb: Number(user.can_manage_kb) === 1,
+          can_download: Number(user.can_download) === 1,
         },
         must_change_pwd: Number(user.must_change_pwd) === 1,
         spaceIds: getUserSpaceIds(ctx.db, Number(user.id)),
@@ -705,6 +708,7 @@ export function registerAuthRoutes(router: Router, _appCtx: AppContext): void {
     const canViewAllQuotes = asFlag(body?.can_view_all_quotes ?? body?.canViewAllQuotes, 0)
     const canEditLedger = asFlag(body?.can_edit_ledger ?? body?.canEditLedger, 1)
     const canManageKb = asFlag(body?.can_manage_kb ?? body?.canManageKb, 1)
+    const canDownload = asFlag(body?.can_download ?? body?.canDownload, 0)
     const mustChange = asFlag(body?.must_change_pwd ?? body?.mustChangePwd, 1)
 
     const primaryField = pickBodyField(body, 'primary_department_id', 'primaryDepartmentId')
@@ -729,9 +733,9 @@ export function registerAuthRoutes(router: Router, _appCtx: AppContext): void {
       const info = ctx.db
         .prepare(
           `INSERT INTO users (username, display_name, password_hash, is_admin, can_view_finance,
-             can_view_all_quotes, can_edit_ledger, can_manage_kb, active, must_change_pwd,
+             can_view_all_quotes, can_edit_ledger, can_manage_kb, can_download, active, must_change_pwd,
              primary_department_id, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           username,
@@ -742,6 +746,7 @@ export function registerAuthRoutes(router: Router, _appCtx: AppContext): void {
           canViewAllQuotes,
           canEditLedger,
           canManageKb,
+          canDownload,
           active,
           mustChange,
           primaryDeptId,
@@ -767,6 +772,7 @@ export function registerAuthRoutes(router: Router, _appCtx: AppContext): void {
             can_view_all_quotes: canViewAllQuotes,
             can_edit_ledger: canEditLedger,
             can_manage_kb: canManageKb,
+            can_download: canDownload,
             primary_department_id: primaryDeptId,
             department_roles: deptRoleEntries
               ? Object.fromEntries(deptRoleEntries.map((e) => [String(e.deptId), e.role]))
@@ -815,6 +821,10 @@ export function registerAuthRoutes(router: Router, _appCtx: AppContext): void {
       Number(row.can_edit_ledger),
     )
     const canManageKb = asFlag(body?.can_manage_kb ?? body?.canManageKb, Number(row.can_manage_kb))
+    const canDownload = asFlag(
+      body?.can_download ?? body?.canDownload,
+      Number((row as any).can_download ?? 0),
+    )
 
     const newPasswordRaw = body?.password ?? body?.new_password ?? body?.newPassword
     const resetPassword = typeof newPasswordRaw === 'string' && newPasswordRaw.length > 0
@@ -858,7 +868,7 @@ export function registerAuthRoutes(router: Router, _appCtx: AppContext): void {
         .prepare(
           `UPDATE users SET
              display_name = ?, password_hash = ?, is_admin = ?, can_view_finance = ?,
-             can_view_all_quotes = ?, can_edit_ledger = ?, can_manage_kb = ?, active = ?,
+             can_view_all_quotes = ?, can_edit_ledger = ?, can_manage_kb = ?, can_download = ?, active = ?,
              must_change_pwd = ?, pending_approval = ?, primary_department_id = ?
            WHERE id = ?`,
         )
@@ -870,6 +880,7 @@ export function registerAuthRoutes(router: Router, _appCtx: AppContext): void {
           canViewAllQuotes,
           canEditLedger,
           canManageKb,
+          canDownload,
           active,
           mustChangePwd,
           nextPendingApproval,
@@ -900,6 +911,7 @@ export function registerAuthRoutes(router: Router, _appCtx: AppContext): void {
               can_view_all_quotes: row.can_view_all_quotes,
               can_edit_ledger: row.can_edit_ledger,
               can_manage_kb: row.can_manage_kb,
+              can_download: Number((row as any).can_download ?? 0),
               display_name: row.display_name,
               primary_department_id: primaryBefore,
               department_roles: rolesBefore,
@@ -911,6 +923,7 @@ export function registerAuthRoutes(router: Router, _appCtx: AppContext): void {
               can_view_all_quotes: canViewAllQuotes,
               can_edit_ledger: canEditLedger,
               can_manage_kb: canManageKb,
+              can_download: canDownload,
               display_name: displayName,
               password_reset: resetPassword,
               primary_department_id: primaryAfter,

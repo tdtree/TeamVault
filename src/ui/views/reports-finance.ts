@@ -13,6 +13,7 @@ var RP_DEP_ST = {
 };
 var RP_CT_ST = { active:['blue','履约中'], completed:['green','已完工'], terminated:['red','已终止'] };
 
+function rpIsPreviewableRef(ref){ var s = String(ref || ''); return (TV.fpExt && TV.fpExt.isPreviewableRef) ? TV.fpExt.isPreviewableRef(s) : /^(nas:|blob:|output:)/.test(s); }
 function rpDepPaid(d){ return Number(d && (d.paid_amount != null ? d.paid_amount : d.amount) || 0); }
 function rpDepUnret(d){
   if(d && d.status === 'forfeited') return 0;
@@ -153,7 +154,7 @@ function rpFinContractsHtml(rows, filter, activeId, deposits){
       + '<td class="num">' + (subAmt > 0 ? (rpMoney(subInv) + (missFlag ? (' <span class="tv-badge amber">缺' + rpCompactMoney(subMiss) + '</span>') : ' <span class="tv-badge green">齐</span>')) : '<span class="tv-muted">-</span>') + '</td>'
       + '<td class="num tv-col-sep">' + (depUnret > 0.01 ? ('<b style="color:var(--amber)">' + rpMoney(depUnret) + '</b>') : '<span class="tv-muted">-</span>') + '</td>'
       + '<td class="tv-col-sep" style="white-space:nowrap"><span class="tv-badge ' + st[0] + '">' + esc(st[1]) + '</span> '
-      + (c.source_ref ? ('<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-preview-open="' + esc(c.source_ref) + '" data-preview-title="合同原件">原件</button>') : '')
+      + (rpIsPreviewableRef(c.source_ref) ? ('<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-preview-open="' + esc(c.source_ref) + '" data-preview-title="合同原件">原件</button>') : '')
       + '</td></tr>';
   });
   return h + '</tbody></table>';
@@ -186,14 +187,14 @@ function rpFinDepositsHtml(rows, filter, canEdit){
     + th('returned', '已退金额', 'num tv-col-sep') + th('unret', '未退余额', 'num') + th('status', '是否退回')
     + '<th class="tv-col-sep">凭证 / 操作</th></tr></thead><tbody>';
   if(!list.length){
-    return h + '<tr><td colspan="10" class="tv-muted" style="text-align:center;padding:18px">暂无保证金记录，可点击上方「+ 登记保证金」录入或从知识库同步提取。</td></tr></tbody></table>';
+    return h + '<tr><td colspan="10" class="tv-muted" style="text-align:center;padding:18px">暂无保证金记录，可点击上方「+ 登记保证金」录入，扫描或上传相关资料后也会自动提取同步。</td></tr></tbody></table>';
   }
   list.forEach(function(d){
     var unret = rpDepUnret(d);
     var st = rpDepStatusInfo(d);
     var projLabel = (d.project_name || d.contract_no || '未关联项目') + (d.contract_no && d.project_name ? (' [' + d.contract_no + ']') : '');
     var condText = [d.expected_return_date || '', d.return_condition || ''].filter(Boolean).join(' · ') || '-';
-    var vref = d.paid_source_ref || d.return_source_ref || '';
+    var vref = rpIsPreviewableRef(d.paid_source_ref) ? d.paid_source_ref : (rpIsPreviewableRef(d.return_source_ref) ? d.return_source_ref : '');
     h += '<tr>'
       + '<td class="tv-sticky-col">' + (d.contract_id ? ('<a href="javascript:void(0)" data-rp-cid="' + esc(d.contract_id) + '">' + TV.fitTextHtml(projLabel, { bold:true, maxW:230 }) + '</a>') : TV.fitTextHtml(projLabel, { bold:true, maxW:230 })) + '</td>'
       + '<td><span class="tv-badge">' + esc(d.deposit_type || '保证金') + '</span></td>'

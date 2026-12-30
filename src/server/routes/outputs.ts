@@ -1,5 +1,5 @@
 import { readFileSync } from 'node:fs'
-import { PERMISSION_DENIED_ERROR } from '../../auth/permissions.js'
+import { hasFeature, PERMISSION_DENIED_ERROR } from '../../auth/permissions.js'
 import { canWriteDepartment } from '../../departments/service.js'
 import type { Db } from '../../ledger/db.js'
 import {
@@ -114,6 +114,7 @@ export function registerOutputsRoutes(router: Router, _ctx: AppContext): void {
 
   router.add('GET', '/api/outputs/:id/download', async (ctx) => {
     const user = ctx.requireUser()
+    if (!hasFeature(user, 'can_download')) throw ctx.fail(403, PERMISSION_DENIED_ERROR)
     const id = parseId(ctx)
     let row: ReturnType<typeof getOutputFile>
     try {

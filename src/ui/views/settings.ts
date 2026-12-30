@@ -22,7 +22,7 @@ function can(k){var m=me();var p=m.permissions||m;if(p&&p[k]!==undefined)return 
 function isAdmin(){return can('is_admin')}
 
 var stState={users:[],spaces:[],settings:null,feedback:[],audit:[]};
-var ST_FLAGS=[['is_admin','管理员'],['can_view_all_quotes','查看全部报价'],['can_view_finance','查看财务台账'],['can_edit_ledger','审核确认台账'],['can_manage_kb','管理知识资料']];
+var ST_FLAGS=[['is_admin','管理员'],['can_view_all_quotes','查看全部报价'],['can_view_finance','查看财务台账'],['can_edit_ledger','审核确认台账'],['can_manage_kb','管理知识资料'],['can_download','允许下载/导出']];
 
 var ST_HTML='<div class="tv-card" id="stNotice" hidden style="margin-bottom:10px"><b>仅管理员可查看系统设置</b>'
  +'<p class="tv-muted">成员权限、接口密钥、提醒推送与操作审计仅管理员可见；你可以在下方修改自己的登录密码。</p></div>'
@@ -31,7 +31,7 @@ var ST_HTML='<div class="tv-card" id="stNotice" hidden style="margin-bottom:10px
  +'<button type="button" class="tv-tab" data-sttab="dept">部门板块</button></div>'
  +'<div class="tv-card st-admin" id="stUsersCard" style="margin-bottom:10px">'
  +'<div class="tv-row" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><b>成员与权限</b>'
- +'<span class="tv-muted">一屏勾选每个账号可访问的资料空间与 5 项功能开关，保存后立即生效</span><span style="flex:1"></span>'
+ +'<span class="tv-muted">一屏勾选每个账号可访问的资料空间与 6 项功能开关，保存后立即生效</span><span style="flex:1"></span>'
  +'<button type="button" class="tv-btn tv-btn-primary" id="stUserAdd">+ 新增成员</button></div>'
  +'<div id="stRegPolicyBox" style="margin-top:8px"></div>'
  +'<div style="overflow-x:auto;margin-top:8px"><table class="tv-table"><thead><tr>'

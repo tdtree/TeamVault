@@ -218,9 +218,8 @@ function rpMount(root, opts){
   root.innerHTML = '<div class="tv-workbook" id="rpWb"><div class="tv-wb-bar">'
     + '<input class="tv-input" id="rpSearch" placeholder="检索…" style="min-width:110px;max-width:150px;height:26px">'
     + aiBar + '<span id="rpCtxActs" style="display:inline-flex;gap:5px"></span><span style="flex:1"></span>'
-    + '<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" id="rpSyncBtn">同步内置台账</button>'
-    + '<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" id="rpRefreshBtn">刷新</button>'
-    + '<span class="tv-live-pill" id="rpLivePill"><span class="tv-live-dot"></span><span>实时 · --:--:--</span></span></div>'
+    + '<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" id="rpRefreshBtn" title="扫描或上传资料后自动同步提取台账，点击可立即刷新">刷新</button>'
+    + '<span class="tv-live-pill" id="rpLivePill" title="扫描或上传资料后自动同步提取台账"><span class="tv-live-dot"></span><span>实时 · --:--:--</span></span></div>'
     + '<div class="tv-wb-kpis" id="rpKpis"></div><div class="tv-wb-grid" id="rpGrid"></div><div class="tv-wb-sheets" id="rpSheets"></div></div>';
   var si = $('#rpSearch', root), timer = null;
   if(si) si.oninput = function(){ clearTimeout(timer); timer = setTimeout(function(){ rpState.search = String(si.value||'').trim(); rpLoadData(root); }, 260); };
@@ -236,8 +235,6 @@ function rpMount(root, opts){
   var sk = $('#rpAiSkillBtn', root); if(sk) sk.onclick = function(){ rpOpenSkillsCenter('skills', function(){ rpLoadData(root, true); }); };
   var tl = $('#rpAiTelBtn', root); if(tl) tl.onclick = rpOpenTelemetryModal;
   var rf = $('#rpRefreshBtn', root); if(rf) rf.onclick = function(){ rpLoadData(root); };
-  var sy = $('#rpSyncBtn', root);
-  if(sy) sy.onclick = function(){ sy.disabled = true; rpSyncKb(rpState.deptId).finally(function(){ sy.disabled = false; rpLoadData(root); }); };
   root.onclick = function(ev){
     var t = ev.target; if(!t || !t.closest || t.closest('[data-preview-open]')) return;
     if(TV.tableSort && TV.tableSort.handleClick(ev, function(){ rpRenderBody(root); })) return;

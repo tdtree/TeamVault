@@ -55,6 +55,7 @@ import { registerDeptBoardRoutes } from './routes/dept-board.js'
 import { registerFileTagsRoutes } from './routes/file-tags.js'
 import { registerSectorReportsRoutes } from './routes/sector-reports.js'
 import { registerAiReportsRoutes } from './routes/ai-reports.js'
+import { registerProjectTreeRoutes } from './routes/project-tree.js'
 
 export interface AppContext {
   db: Database.Database
@@ -642,6 +643,9 @@ async function handleFilePreview(ctx: ApiContext): Promise<void> {
   const sourceRef = (ctx.query.get('source_ref') ?? ctx.query.get('ref') ?? '').trim()
   if (!sourceRef) throw ctx.fail(400, '缺少 source_ref 参数')
   const download = ctx.query.get('download') === '1' || ctx.query.get('download') === 'true'
+  if (download && !hasFeature(user, 'can_download')) {
+    throw ctx.fail(403, PERMISSION_DENIED_ERROR)
+  }
   const disposition: 'inline' | 'attachment' = download ? 'attachment' : 'inline'
 
   if (sourceRef.startsWith('blob:')) {
@@ -842,6 +846,7 @@ export function createApp(ctx: AppContext): { server: Server; handler: (req: Inc
   registerFileTagsRoutes(router, appCtx)
   registerSectorReportsRoutes(router, appCtx)
   registerAiReportsRoutes(router, appCtx)
+  registerProjectTreeRoutes(router, appCtx)
   registerSearchRoutes(router, appCtx)
   registerSpacesRoutes(router, appCtx)
   registerSystemRoutes(router, appCtx)

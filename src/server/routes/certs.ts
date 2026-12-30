@@ -357,6 +357,7 @@ export function registerCertsRoutes(router: Router, _ctx: AppContext): void {
 
   router.add('POST', '/api/certs/pack-zip', async (ctx) => {
     const user = ctx.requireUser()
+    if (!hasFeature(user, 'can_download')) throw ctx.fail(403, PERMISSION_DENIED_ERROR)
     const body = await ctx.readJson<any>()
     let companyCertIds: number[] | undefined
     let registeredStaffIds: number[] | undefined

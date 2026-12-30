@@ -12,6 +12,7 @@ function icon(n,fb){try{return (typeof TV.icon==='function'&&TV.icon(n))||fb||''
 function pad2(n){return (n<10?'0':'')+n}
 function fmtTime(ms){if(!ms)return '-';var d=new Date(Number(ms));if(isNaN(d.getTime()))return '-';return d.getFullYear()+'-'+pad2(d.getMonth()+1)+'-'+pad2(d.getDate())+' '+pad2(d.getHours())+':'+pad2(d.getMinutes())}
 function canWrite(){return Boolean(TV.can&&(TV.can('is_admin')||TV.can('can_edit_ledger')))}
+function canDl(){return Boolean(TV.canDownload?TV.canDownload():(TV.can&&(TV.can('is_admin')||TV.can('can_download'))))}
 function extOf(row){var e=String(row&&row.file_ext||'').replace(/^\./,'').toLowerCase();if(e)return e;var m=/\.([a-z0-9]+)$/i.exec(String(row&&row.file_name||''));return m?m[1].toLowerCase():'xlsx'}
 function isLatest(r){return Number(r&&r.is_latest!==undefined?r.is_latest:1)===1}
 var st={dept:null,rows:[],loading:false};
@@ -25,7 +26,7 @@ function rowHtml(r){
   html+='<td><b>'+esc(r.file_name||('成果 #'+r.id))+'</b><div class="tv-muted">'+esc(r.description||'')+'</div></td>';
   html+='<td><span class="tv-badge '+(latest?'green':'amber')+'">'+(latest?'现行最新版':'历史归档')+' '+esc(vLabel)+'</span></td>';
   html+='<td class="num">'+esc(fmtTime(r.updated_at))+'</td>';
-  html+='<td style="white-space:nowrap"><a class="tv-btn tv-btn-ghost" href="/api/outputs/'+esc(r.id)+'/download" download>下载 .'+esc(ext)+'</a> '
+  html+='<td style="white-space:nowrap">'+(canDl()?('<a class="tv-btn tv-btn-ghost" href="/api/outputs/'+esc(r.id)+'/download" download>下载 .'+esc(ext)+'</a> '):'')
     +'<button type="button" class="tv-btn tv-btn-ghost" data-out-preview="'+esc(r.id)+'">预览表格</button> '
     +'<button type="button" class="tv-btn tv-btn-ghost" data-out-ver="'+esc(r.id)+'">历史版本</button>';
   if(canWrite())html+=' <button type="button" class="tv-btn tv-btn-ghost" data-out-del="'+esc(r.id)+'">删除</button>';
