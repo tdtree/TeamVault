@@ -683,6 +683,7 @@ export function listProjectTracksEnriched(
     .all() as ProjectTrackRow[]
   const trackIdToKey = new Map<number, string>()
   for (const t of tracks) {
+    if (Number((t as any).merged_into_project_id ?? 0) > 0) continue
     if (!isAccessibleDeptId(allowedDeptIds, t.department_id, isAdmin)) continue
     const key = normalizeName(t.project_name)
     if (!key) continue
