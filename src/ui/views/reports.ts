@@ -43,6 +43,7 @@ function rpCanFinance(){
   if(rpState.hub && rpState.hub.permissions && rpState.hub.permissions.canViewFinance !== undefined) return Boolean(rpState.hub.permissions.canViewFinance);
   return Boolean(TV.can && TV.can('can_view_finance'));
 }
+function rpCanAdmin(){ return Boolean(TV.can && TV.can('is_admin')); }
 function rpCanEdit(){ return Boolean(TV.can && (TV.can('is_admin') || TV.can('can_edit_ledger'))); }
 function rpIsAiTab(t){ return t === 'ai_briefing' || String(t || '').indexOf('ai:') === 0; }
 function rpFindAiBoard(t){
@@ -211,11 +212,11 @@ function rpMount(root, opts){
   if(opts.defaultTab) rpState.tab = opts.defaultTab;
   else if(rpState.allowedTabs && rpState.allowedTabs.length) rpState.tab = rpState.allowedTabs[0];
   else rpState.tab = 'ai_briefing';
+  var isAdm = rpCanAdmin();
   var aiBar = opts.embed ? '' : (
-    '<input class="tv-input" id="rpAiPrompt" placeholder="告诉 AI 想规划什么报表（留空全自动发现）" style="min-width:210px;max-width:300px;height:26px">'
-    + '<button type="button" class="tv-btn tv-btn-primary tv-btn-sm" id="rpAiGoBtn">AI 规划生成</button>'
-    + '<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" id="rpAiSkillBtn">技能与纠偏</button>'
-    + '<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" id="rpAiTelBtn">调用观测</button>'
+    (isAdm ? '<input class="tv-input" id="rpAiPrompt" placeholder="告诉 AI 想规划什么报表（留空全自动发现）" style="min-width:210px;max-width:300px;height:26px"><button type="button" class="tv-btn tv-btn-primary tv-btn-sm" id="rpAiGoBtn">AI 规划生成</button>' : '')
+    + '<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" id="rpAiSkillBtn">' + (isAdm ? '技能与纠偏' : '查看技能') + '</button>'
+    + (isAdm ? '<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" id="rpAiTelBtn">调用观测</button>' : '')
   );
   root.innerHTML = '<div class="tv-workbook" id="rpWb"><div class="tv-wb-bar">'
     + '<input class="tv-input" id="rpSearch" placeholder="检索…" style="min-width:110px;max-width:150px;height:26px">'
@@ -242,16 +243,11 @@ function rpMount(root, opts){
   root.onclick = function(ev){
     var t = ev.target; if(!t || !t.closest || t.closest('[data-preview-open]')) return;
     if(TV.tableSort && TV.tableSort.handleClick(ev, function(){ rpRenderBody(root); })) return;
-    var rRun = t.closest('[data-rp-ai-run]'); if(rRun){ rpRunAiPipeline(rRun.getAttribute('data-rp-ai-run'), {}, root); return; }
+    var rRun = t.closest('[data-rp-ai-run]'); if(rRun){ if(rpCanAdmin()) rpRunAiPipeline(rRun.getAttribute('data-rp-ai-run'), {}, root); return; }
     var rSk = t.closest('[data-rp-open-skills]'); if(rSk){ rpOpenSkillsCenter(rSk.getAttribute('data-rp-open-skills'), function(){ rpLoadData(root, true); }); return; }
-    var bRun = t.closest('[data-rp-aiboard-run]'); if(bRun){ rpRunAiPipeline('extract', { boardId:Number(bRun.getAttribute('data-rp-aiboard-run')), forceExtract:true }, root); return; }
+    var bRun = t.closest('[data-rp-aiboard-run]'); if(bRun){ if(rpCanAdmin()) rpRunAiPipeline('extract', { boardId:Number(bRun.getAttribute('data-rp-aiboard-run')), forceExtract:true }, root); return; }
     var bEd = t.closest('[data-rp-aiboard-edit]');
-    if(bEd){
-      var brd = rpFindAiBoard('ai:' + bEd.getAttribute('data-rp-aiboard-edit'));
-      TV.api('GET', '/api/ai-reports/skills').then(function(sks){
-        rpOpenAiBoardEditModal(brd, sks, function(flag){ if(flag === 'deleted') rpState.tab = 'ai_briefing'; rpLoadData(root, true); });
-      }); return;
-    }
+    if(bEd){ if(!rpCanAdmin()) return; var brd = rpFindAiBoard('ai:' + bEd.getAttribute('data-rp-aiboard-edit')); TV.api('GET', '/api/ai-reports/skills').then(function(sks){ rpOpenAiBoardEditModal(brd, sks, function(flag){ if(flag === 'deleted') rpState.tab = 'ai_briefing'; rpLoadData(root, true); }); }); return; }
     var ar = t.closest('[data-rp-airow]');
     if(ar){ var br = rpFindAiBoard('ai:' + ar.getAttribute('data-rp-aibid')); var rw = br && (br.rows || []).filter(function(x){ return Number(x.id) === Number(ar.getAttribute('data-rp-airow')); })[0]; if(br && rw) rpOpenAiRowDrawer(br, rw, function(){ rpLoadData(root, true); }); return; }
     var od = t.closest('[data-rp-open-dept]'); if(od){ rpState.deptId = Number(od.getAttribute('data-rp-open-dept') || 0); rpState.tab = od.getAttribute('data-rp-open-tab') || 'proj_tracks'; rpState.filter = ''; rpLoadData(root); return; }

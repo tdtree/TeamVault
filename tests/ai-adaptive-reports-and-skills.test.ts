@@ -1,4 +1,5 @@
 import { afterAll, describe, expect, it } from 'vitest'
+import vm from 'node:vm'
 import { mkdtempSync, readdirSync, rmdirSync, unlinkSync, existsSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -7,8 +8,13 @@ import { hashPassword } from '../src/auth/password.js'
 import { createSession, SESSION_COOKIE_NAME } from '../src/auth/session.js'
 import { createLlmClient, type LlmCallMeta, type LlmClient } from '../src/ai/llm-client.js'
 import { sliceDocForExtraction, verifyExtractedEvidence } from '../src/ai/report-digest.js'
+import { createReportSkill } from '../src/ledger/ai-report-skills.js'
+import { upsertAiReportBoard, upsertReportRowWithTimeline } from '../src/ledger/ai-reports.js'
 import { openDatabase, type Db } from '../src/ledger/db.js'
 import { createApp } from '../src/server/http.js'
+import { reportsAiJs } from '../src/ui/views/reports-ai.js'
+import { reportsAiDrawerJs } from '../src/ui/views/reports-ai-drawer.js'
+import { reportsSkillsJs } from '../src/ui/views/reports-skills.js'
 
 const tempDirs: string[] = []
 const openDbs: Db[] = []
@@ -447,5 +453,240 @@ describe('adaptive AI-planned reports, precision node routing & evolvable skills
     expect(tel.json.data.totals.repairCalls).toBeGreaterThanOrEqual(1)
     expect(tel.json.data.totals.cacheHits).toBeGreaterThanOrEqual(6)
     expect(tel.json.data.byNode.length).toBeGreaterThanOrEqual(4)
+  })
+
+  it('权限收口：普通成员与非管理员编辑者不可越权读写技能/纠偏/编排/观测，且无跨部门泄密', async () => {
+    const { db, dataDir, spacePub, spaceSec, adminToken, viewerToken, req } = await setupEnv()
+    const pwdHash = await hashPassword('Passw0rd!Test')
+    const now = Date.now()
+    const deptPub = Number(
+      db.prepare(`INSERT INTO departments (code, name, memory_file_path, sort_order, enabled, updated_at) VALUES ('d_pub', '公开部', 'depts/d_pub.md', 1, 1, ?)`).run(now).lastInsertRowid,
+    )
+    const deptSec = Number(
+      db.prepare(`INSERT INTO departments (code, name, memory_file_path, sort_order, enabled, updated_at) VALUES ('d_sec', '机密财务部', 'depts/d_sec.md', 2, 1, ?)`).run(now).lastInsertRowid,
+    )
+    const editorId = Number(
+      db.prepare(
+        `INSERT INTO users (username, display_name, password_hash, is_admin, can_view_finance, can_view_all_quotes, can_edit_ledger, can_manage_kb, active, must_change_pwd, created_at)
+         VALUES ('editor', '常规成员(默认双开)', ?, 0, 0, 0, 1, 1, 1, 0, ?)`,
+      ).run(pwdHash, now).lastInsertRowid,
+    )
+    db.prepare(`INSERT INTO user_spaces (user_id, space_id) VALUES (?, ?)`).run(editorId, spacePub)
+    db.prepare(`INSERT INTO user_departments (user_id, department_id, can_edit_memory, role) VALUES (?, ?, 0, 'write')`).run(editorId, deptPub)
+    const viewerRow = db.prepare(`SELECT id FROM users WHERE username = 'viewer'`).get() as { id: number }
+    db.prepare(`INSERT INTO user_departments (user_id, department_id, can_edit_memory, role) VALUES (?, ?, 0, 'read')`).run(viewerRow.id, deptPub)
+    const editorToken = createSession(db, editorId).token
+
+    const pubBoard = upsertAiReportBoard(db, {
+      code: 'pub_board',
+      name: '公开项目表',
+      department_id: deptPub,
+      extract_prompt: '机密内部提示词-公开',
+      mounted_skill_codes: ['adaptive_table_discovery', 'sec_disabled_skill', 'sec_dept_skill'],
+      columns: [{ key: 'title', label: '名称', type: 'text', primary: true }],
+    }, 'admin', now).board
+    const secBoard = upsertAiReportBoard(db, {
+      code: 'sec_board',
+      name: '机密预算表',
+      department_id: deptSec,
+      extract_prompt: '机密内部提示词-财务',
+      columns: [{ key: 'title', label: '名称', type: 'text', primary: true }],
+    }, 'admin', now).board
+
+    const docPub = Number(db.prepare(`INSERT INTO kb_documents (space_id, department_id, doc_source, title, category, source_path, file_mtime_date, content_md, content_hash, chunk_count, enabled, created_by, updated_at) VALUES (?, ?, 'nas', '公开纪要', '综合', 'nas:1:pub.md', '2026-07-01', '公开内容超过十个字用于统计测试', 'hp1', 1, 1, 'admin', ?)`).run(spacePub, deptPub, now).lastInsertRowid)
+    const docPubOtherDept = Number(db.prepare(`INSERT INTO kb_documents (space_id, department_id, doc_source, title, category, source_path, file_mtime_date, content_md, content_hash, chunk_count, enabled, created_by, updated_at) VALUES (?, ?, 'nas', '同空间跨部门机密', '财务', 'nas:1:sec.md', '2026-07-01', '同空间内其他部门的机密文档内容', 'hp2', 1, 1, 'admin', ?)`).run(spacePub, deptSec, now).lastInsertRowid)
+    db.prepare(`INSERT INTO ai_doc_classifications (doc_id, content_hash, catalog_hash, space_id, department_id, matched_board_codes_json, matched_skill_codes_json, doc_type, source, classified_at) VALUES (?, 'hp1', 'c1', ?, ?, ?, ?, '纪要', 'ai', ?)`).run(docPub, spacePub, deptPub, JSON.stringify(['pub_board', 'sec_board']), JSON.stringify(['adaptive_table_discovery', 'sec_dept_skill']), now)
+    db.prepare(`INSERT INTO ai_doc_classifications (doc_id, content_hash, catalog_hash, space_id, department_id, matched_board_codes_json, matched_skill_codes_json, doc_type, source, classified_at) VALUES (?, 'hp2', 'c1', ?, ?, ?, '[]', '预算', 'ai', ?)`).run(docPubOtherDept, spacePub, deptSec, JSON.stringify(['sec_board']), now)
+
+    const pubRow = upsertReportRowWithTimeline(db, {
+      boardId: pubBoard.id, entityKeyRaw: '公开项A', data: { title: '公开项A' }, sourceDocId: docPub,
+      sourceRef: 'nas:1:pub.md', spaceId: spacePub, departmentId: deptPub, evidence: [],
+      verificationStatus: 'verified', unverifiedFields: [], confidence: 0.9, schemaHash: 's1', contentHash: 'c1',
+    }, now).row
+    const secRow = upsertReportRowWithTimeline(db, {
+      boardId: pubBoard.id, entityKeyRaw: '机密项B', data: { title: '机密项B' }, sourceDocId: docPubOtherDept,
+      sourceRef: 'nas:2:sec.md', spaceId: spaceSec, departmentId: deptSec, evidence: [],
+      verificationStatus: 'verified', unverifiedFields: [], confidence: 0.9, schemaHash: 's1', contentHash: 'c2',
+    }, now).row
+    const secBoardRow = upsertReportRowWithTimeline(db, {
+      boardId: secBoard.id, entityKeyRaw: '预算项C', data: { title: '预算项C' }, sourceDocId: docPub,
+      sourceRef: 'nas:1:pub.md', spaceId: spacePub, departmentId: null, evidence: [],
+      verificationStatus: 'verified', unverifiedFields: [], confidence: 0.9, schemaHash: 's1', contentHash: 'c3',
+    }, now).row
+
+    // 插入敏感全局简报、运行错误、纠偏样本与不同 scope 技能
+    db.prepare(`INSERT INTO ai_report_briefings (scope_key, title, briefing_md, priorities_json, risks_json, input_hash, generated_by, model_used, created_at, updated_at) VALUES ('global', '机密简报', '含机密财务金额 999 万', '[]', '[]', 'h', 'admin', 'm', ?, ?)`).run(now, now)
+    db.prepare(`INSERT INTO ai_report_runs (mode, instruction, status, stage, stats_json, plan_notes, error_msg, started_by, started_at, finished_at) VALUES ('full', '整理机密薪酬表', 'skipped_no_llm', 'init', '{}', '机密规划笔记', 'http://internal:8788/v1 apiKey missing', 'admin', ?, ?)`).run(now, now)
+    const fbRes = db.prepare(`INSERT INTO ai_report_feedback (target_type, board_id, row_id, before_json, after_json, note, status, created_by, created_at, resolved_at) VALUES ('row', ?, ?, '{"amount":100}', '{"amount":999000}', '机密财务修正', 'open', 'admin', ?, 0)`).run(secBoard.id, secBoardRow.id, now)
+    const fbId = Number(fbRes.lastInsertRowid)
+    db.prepare(`INSERT INTO ai_call_logs (node_key, purpose, model, prompt_tokens, completion_tokens, latency_ms, status, error_msg, created_at) VALUES ('report_planner', 'plan', 'secret-model', 50, 20, 10, 'error', 'internal error', ?)`).run(now)
+
+    const skPubDept = createReportSkill(db, { code: 'pub_dept_skill', name: '公开部技能', scope: `dept:${deptPub}`, skill_md: '# 公开部技能\n内容', enabled: true }, 'admin', { dataDir, now })
+    const skSecDept = createReportSkill(db, { code: 'sec_dept_skill', name: '机密财务技能', scope: `dept:${deptSec}`, skill_md: '# 机密\n内容', enabled: true }, 'admin', { dataDir, now })
+    const skSecBoard = createReportSkill(db, { code: 'sec_board_skill', name: '机密表技能', scope: 'board:sec_board', skill_md: '# 机密\n内容', enabled: true }, 'admin', { dataDir, now })
+    const skDisabled = createReportSkill(db, { code: 'sec_disabled_skill', name: '停用草稿技能', scope: 'global', skill_md: '# 草稿\n内容', enabled: false }, 'admin', { dataDir, now })
+    const skUnknown = createReportSkill(db, { code: 'unknown_scope_skill', name: '未知范围技能', scope: 'custom:vip', skill_md: '# VIP\n内容', enabled: true }, 'admin', { dataDir, now })
+
+    // 1) 管理员可完整读取全部
+    expect((await req('GET', '/api/ai-reports/feedback', adminToken)).json.data.length).toBe(1)
+    expect((await req('GET', '/api/ai-reports/telemetry', adminToken)).status).toBe(200)
+    expect((await req('GET', `/api/ai-reports/skills/${skPubDept.id}/versions`, adminToken)).status).toBe(200)
+
+    // 2) 普通成员与拥有 can_edit_ledger+can_manage_kb 的非管理员均不可访问/修改全局治理与敏感接口
+    for (const [label, tok] of [['viewer', viewerToken], ['editor', editorToken]] as const) {
+      const hub = await req('GET', '/api/ai-reports/hub', tok)
+      expect(hub.status, label).toBe(200)
+      expect(hub.json.data.permissions.isAdmin, label).toBe(false)
+      expect(hub.json.data.briefing, `${label} 不得看到含隐藏板块的全局简报`).toBeNull()
+      expect(hub.json.data.openFeedbackCount, label).toBe(0)
+      expect(hub.json.data.openFeedbackPreview, label).toEqual([])
+      expect(hub.json.data.telemetry.totalCalls, label).toBe(0)
+      expect(hub.json.data.latestRun.instruction, label).toBe('')
+      expect(hub.json.data.latestRun.plan_notes, label).toBe('')
+      expect(hub.json.data.latestRun.error_msg, label).not.toContain('internal:8788')
+      expect(hub.json.data.boards.map((b: any) => b.code), label).toEqual(['pub_board'])
+      expect(hub.json.data.boards[0].extract_prompt, label).toBe('')
+      expect(hub.json.data.boards[0].mounted_skill_codes, label).toEqual(['adaptive_table_discovery'])
+      expect(hub.json.data.corpus.totalKbDocs, `${label} 统计不得计入同空间跨部门文档`).toBe(1)
+      expect(hub.json.data.corpus.classifiedDocs, label).toBe(1)
+
+      expect((await req('GET', `/api/ai-reports/hub?deptId=${deptSec}`, tok)).status, label).toBe(403)
+      expect((await req('GET', `/api/ai-reports/boards/${secBoard.id}`, tok)).status, label).toBe(403)
+
+      const skList = await req('GET', '/api/ai-reports/skills', tok)
+      expect(skList.status, label).toBe(200)
+      const codes = skList.json.data.map((s: any) => s.code)
+      expect(codes, label).toContain('adaptive_table_discovery')
+      expect(codes, label).toContain(skPubDept.code)
+      expect(codes, label).not.toContain(skSecDept.code)
+      expect(codes, label).not.toContain(skSecBoard.code)
+      expect(codes, label).not.toContain(skDisabled.code)
+      expect(codes, label).not.toContain(skUnknown.code)
+
+      const cls = await req('GET', '/api/ai-reports/docs/classifications', tok)
+      expect(cls.status, label).toBe(200)
+      expect(cls.json.data.map((d: any) => d.doc_id), label).toEqual([docPub])
+      expect(cls.json.data[0].matched_board_codes, label).toEqual(['pub_board'])
+      expect(cls.json.data[0].matched_skill_codes, label).toEqual(['adaptive_table_discovery'])
+
+      // 全局治理、写操作与敏感队列一律 403
+      expect((await req('POST', '/api/ai-reports/run', tok, { mode: 'full' })).status, label).toBe(403)
+      expect((await req('PUT', `/api/ai-reports/boards/${pubBoard.id}`, tok, { name: '篡改' })).status, label).toBe(403)
+      expect((await req('DELETE', `/api/ai-reports/boards/${pubBoard.id}`, tok)).status, label).toBe(403)
+      expect((await req('POST', `/api/ai-reports/docs/${docPub}/reclassify`, tok, { boards: [] })).status, label).toBe(403)
+      expect((await req('POST', '/api/ai-reports/skills', tok, { name: '私建', skill_md: '# x' })).status, label).toBe(403)
+      expect((await req('PUT', `/api/ai-reports/skills/${skPubDept.id}`, tok, { enabled: false })).status, label).toBe(403)
+      expect((await req('GET', `/api/ai-reports/skills/${skPubDept.id}/versions`, tok)).status, label).toBe(403)
+      expect((await req('POST', `/api/ai-reports/skills/${skPubDept.id}/rollback`, tok, { version: 1 })).status, label).toBe(403)
+      expect((await req('POST', '/api/ai-reports/skills/evolve', tok, { skillId: skPubDept.id })).status, label).toBe(403)
+      expect((await req('GET', '/api/ai-reports/feedback', tok)).status, label).toBe(403)
+      expect((await req('POST', `/api/ai-reports/feedback/${fbId}/dismiss`, tok, {})).status, label).toBe(403)
+      expect((await req('GET', '/api/ai-reports/telemetry', tok)).status, label).toBe(403)
+    }
+
+    // 3) 行级纠偏：viewer 403；editor 仅可改授权空间+部门的行，跨空间/跨部门板块 403
+    expect((await req('PUT', `/api/ai-reports/rows/${pubRow.id}`, viewerToken, { data: { title: '越权' } })).status).toBe(403)
+    expect((await req('PUT', `/api/ai-reports/rows/${secRow.id}`, editorToken, { data: { title: '越权' } })).status).toBe(403)
+    expect((await req('PUT', `/api/ai-reports/rows/${secBoardRow.id}`, editorToken, { data: { title: '越权' } })).status).toBe(403)
+    expect((await req('PUT', `/api/ai-reports/rows/${pubRow.id}`, editorToken, { data: { title: '公开项A-修正' } })).status).toBe(200)
+  })
+
+  it('前端只读模式：普通用户隐藏管理链接/编辑按钮且不请求 /feedback 与 /telemetry', async () => {
+    const flush = () => new Promise<void>((r) => setImmediate(r))
+    const escHtml = (v: unknown) => String(v ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
+
+    // 1) reports-ai.ts：普通用户不得看到「前往配置模型」或运维指标
+    const aiCtxViewer: any = {
+      Set, Array, Number, String, Boolean, Object, JSON, RegExp, Math,
+      esc: escHtml,
+      rpMoney: (v: unknown) => String(v),
+      rpCompactMoney: (v: unknown) => String(v),
+      TV: { can: () => false, fitTextHtml: (t: string) => escHtml(t) },
+    }
+    vm.runInNewContext(reportsAiJs, aiCtxViewer)
+    const briefViewer = aiCtxViewer.rpAiBriefingHtml({ boards: [], latestRun: { status: 'skipped_no_llm', error_msg: 'raw err' } })
+    expect(briefViewer).not.toContain('前往配置模型')
+    expect(briefViewer).not.toContain('href="#/settings"')
+    expect(briefViewer).toContain('请联系管理员配置模型')
+    expect(briefViewer).not.toContain('立即全自动规划生成')
+    const kpiViewer = aiCtxViewer.rpAiBriefingKpisHtml({ corpus: { totalKbDocs: 1, classifiedDocs: 1 }, boards: [], openFeedbackCount: 5, telemetry: { cacheHitRate: 90 } })
+    expect(kpiViewer).not.toContain('缓存命中')
+    expect(kpiViewer).not.toContain('待提炼纠偏')
+    const brdKpiViewer = aiCtxViewer.rpAiBoardKpisHtml({ id: 1, stats: { rowCount: 1 } }, '')
+    expect(brdKpiViewer).not.toContain('重抽本表')
+    expect(brdKpiViewer).not.toContain('调结构与技能')
+
+    const aiCtxAdmin: any = { ...aiCtxViewer, TV: { can: () => true, fitTextHtml: (t: string) => escHtml(t) } }
+    vm.runInNewContext(reportsAiJs, aiCtxAdmin)
+    expect(aiCtxAdmin.rpAiBriefingHtml({ boards: [], latestRun: { status: 'skipped_no_llm', error_msg: '未配key' } })).toContain('前往配置模型')
+
+    // 2) reports-ai-drawer.ts：普通用户严格 fail-closed 只读
+    const apiUrls: string[] = []
+    const toasts: string[] = []
+    const modalHtmls: string[] = []
+    const drBody = { innerHTML: '', querySelector: () => null }
+    const drCtx: any = {
+      Set, Array, Number, String, Boolean, Object, JSON, RegExp,
+      rpState: { activeAiRowId: 0 },
+      rpEnsureDrawer: () => ({ querySelector: (s: string) => (s === '#rpDrBody' ? drBody : { textContent: '', innerHTML: '' }) }),
+      rpCloseDrawer: () => {},
+      rpAiVerBadge: () => '',
+      esc: escHtml,
+      $$: () => [],
+      TV: {
+        can: () => false,
+        fitTextHtml: (t: string) => escHtml(t),
+        modal: (_t: string, h: string) => { modalHtmls.push(h); return { querySelector: () => null } },
+        closeModal: () => {},
+        toast: (m: string) => toasts.push(m),
+        api: async (_m: string, u: string) => { apiUrls.push(u); return {} },
+      },
+    }
+    vm.runInNewContext(reportsAiDrawerJs, drCtx)
+    drCtx.rpOpenAiRowDrawer({ id: 1, columns: [{ key: 'title', label: '名称', primary: true }] }, { id: 1, row_data: { title: '只读记录' } })
+    expect(drBody.innerHTML).toContain('只读')
+    expect(drBody.innerHTML).not.toContain('rpAiRowSave')
+    expect(drBody.innerHTML).not.toContain('rpAiRowArchive')
+    expect(drBody.innerHTML).not.toContain('data-aif=')
+    drCtx.rpOpenAiBoardEditModal({ id: 1, name: '表', columns: [], mounted_skill_codes: [] }, [])
+    expect(modalHtmls[0]).not.toContain('rpBeSave')
+    expect(modalHtmls[0]).not.toContain('rpBeDel')
+    drCtx.rpOpenTelemetryModal()
+    expect(apiUrls).toEqual([])
+    expect(toasts[0]).toContain('权限不足')
+
+    // 3) reports-skills.ts：普通用户打开技能中心不请求 /feedback 且无编辑/改判控件
+    const skApiUrls: string[] = []
+    const skModal = { innerHTML: '', onclick: null as any, closest: () => null, querySelector: () => null }
+    const skCtx: any = {
+      Set, Array, Number, String, Boolean, Object, JSON, RegExp, Promise,
+      esc: escHtml,
+      $$: () => [],
+      TV: {
+        can: () => false,
+        fitTextHtml: (t: string) => escHtml(t),
+        modal: () => skModal,
+        toast: () => {},
+        api: async (_m: string, u: string) => {
+          skApiUrls.push(u)
+          if (u === '/api/ai-reports/skills') return [{ id: 1, code: 'g1', name: '通用技能', version: 1, origin: 'builtin', enabled: true, hit_count: 1, correction_count: 0, trigger_hints: '通用', skill_md: '# 规则' }]
+          if (u.startsWith('/api/ai-reports/docs/classifications')) return [{ doc_id: 1, title: '公开文档', doc_type: '纪要', matched_board_codes: ['pub_board'], source: 'ai' }]
+          if (u === '/api/ai-reports/hub') return { boards: [{ code: 'pub_board', name: '公开表' }] }
+          return []
+        },
+      },
+    }
+    vm.runInNewContext(reportsSkillsJs, skCtx)
+    skCtx.rpOpenSkillsCenter('feedback')
+    await flush()
+    await flush()
+    expect(skApiUrls.some((u) => u.includes('/feedback'))).toBe(false)
+    expect(skModal.innerHTML).toContain('只读查看模式')
+    expect(skModal.innerHTML).not.toContain('人工纠偏队列')
+    expect(skModal.innerHTML).not.toContain('skNewBtn')
+    expect(skModal.innerHTML).not.toContain('data-sk-toggle')
+    expect(skModal.innerHTML).not.toContain('data-sk-edit')
+    expect(skModal.innerHTML).not.toContain('data-sk-ver')
+    expect(skModal.innerHTML).toContain('data-sk-view')
   })
 })

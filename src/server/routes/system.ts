@@ -26,6 +26,7 @@ import {
   publicModelConfigV2,
   sanitizeModelConfigV2ForSave,
   saveModelConfigV2,
+  suggestFullEndpointUrl,
   type RuntimeModelConfigV2,
   type RuntimeProviderEntry,
 } from '../../ai/model-config.js'
@@ -975,6 +976,7 @@ async function probeV2SingleProvider(
     model: string
     apiKey: string
     keySource: ProbeKeySource
+    keyDecryptFailed?: boolean
     dimensions?: number
     asymmetric?: boolean
     supportsThinking?: boolean
@@ -1011,7 +1013,10 @@ async function probeV2SingleProvider(
     return finish({ errorDetail: clampText(scrubSecrets('未配置模型名称', secrets), PROBE_DETAIL_MAX) })
   }
   if (!provider.apiKey && kind !== 'embed') {
-    return finish({ errorDetail: clampText(scrubSecrets('未配置 API Key', secrets), PROBE_DETAIL_MAX) })
+    const msg = provider.keyDecryptFailed
+      ? '已保存的 API Key 解密失败（请检查 APP_SECRET 或 data/.secret.key，或重新填写密钥）'
+      : '未配置 API Key'
+    return finish({ errorDetail: clampText(scrubSecrets(msg, secrets), PROBE_DETAIL_MAX) })
   }
 
   const timeoutMs =
@@ -1125,7 +1130,14 @@ async function probeV2SingleProvider(
       scrubSecrets(body.text || failMessage, secrets),
       PROBE_DETAIL_MAX,
     )
-    return finish({ ok: false, httpStatus, errorDetail: detail })
+    const suggestedEndpointUrl =
+      httpStatus === 404 ? suggestFullEndpointUrl(kind, provider.endpointUrl) : null
+    const patch: Record<string, unknown> = { ok: false, httpStatus, errorDetail: detail }
+    if (suggestedEndpointUrl) {
+      patch.suggestedEndpointUrl = suggestedEndpointUrl
+      patch.hint = `当前地址疑似为基础地址（缺少完整接口路径），建议改为 ${suggestedEndpointUrl} 后重新保存并测试（系统不会自动补全路径）。`
+    }
+    return finish(patch)
   } catch (err: any) {
     const rawMsg = timedOut ? `请求超时（${timeoutMs}ms）` : String(err?.message ?? '网络异常')
     return finish({
@@ -1234,6 +1246,33 @@ export function registerSystemRoutes(router: Router, _appCtx: AppContext): void 
       try {
         const existingV2 = loadModelConfigV2(ctx.db, key)
         const clean = sanitizeModelConfigV2ForSave(rawCfg, existingV2, key)
+        const warnings: string[] = []
+        const originOf = (u: string): string => {
+          try {
+            return new URL(u).origin.toLowerCase()
+          } catch {
+            return ''
+          }
+        }
+        for (const kind of ['chat', 'vision', 'embed', 'rerank'] as ProbeTarget[]) {
+          const prevList =
+            kind === 'rerank' ? existingV2.rerank?.providers ?? [] : (existingV2 as any)[kind] ?? []
+          const nextList =
+            kind === 'rerank' ? clean.rerank.providers : (clean as any)[kind] ?? []
+          for (const nextItem of nextList) {
+            const prevItem = prevList.find((p: any) => p && p.id === nextItem.id)
+            if (
+              prevItem &&
+              String(prevItem.apiKeyEnc ?? '').trim() &&
+              !String(nextItem.apiKeyEnc ?? '').trim() &&
+              originOf(prevItem.endpointUrl) !== originOf(nextItem.endpointUrl)
+            ) {
+              warnings.push(
+                `通道「${nextItem.name || nextItem.id}」变更了域名/端口，出于安全考虑已清空原保存密钥，请重新填写 API Key。`,
+              )
+            }
+          }
+        }
         saveModelConfigV2(ctx.db, clean)
         const now = ctx.nowMs()
         writeAuditLog(
@@ -1249,7 +1288,8 @@ export function registerSystemRoutes(router: Router, _appCtx: AppContext): void 
           now,
         )
         const updatedV2 = loadSettings(ctx)
-        ctx.ok(serializeSettings(ctx, updatedV2))
+        const serialized = serializeSettings(ctx, updatedV2)
+        ctx.ok(warnings.length > 0 ? { ...serialized, warnings } : serialized)
       } catch (err: any) {
         throw ctx.fail(400, String(err?.message ?? '更新模型配置失败'))
       }
@@ -1888,12 +1928,15 @@ export function registerSystemRoutes(router: Router, _appCtx: AppContext): void 
       const rawKey = typeof rawKeyRaw === 'string' ? rawKeyRaw.trim() : ''
       let apiKey = ''
       let keySource: ProbeKeySource = 'missing'
+      let keyDecryptFailed = false
       if (rawKey && !isMaskedApiKey(rawKey)) {
         apiKey = rawKey
         keySource = 'request'
       } else if (saved?.apiKey) {
         apiKey = String(saved.apiKey).trim()
         keySource = apiKey ? 'stored' : 'missing'
+      } else if (saved && String(saved.apiKeyEnc ?? '').trim()) {
+        keyDecryptFailed = true
       }
       const pickVal = (names: string[]): unknown => {
         for (const n of names) {
@@ -1951,6 +1994,7 @@ export function registerSystemRoutes(router: Router, _appCtx: AppContext): void 
           model,
           apiKey,
           keySource,
+          ...(keyDecryptFailed ? { keyDecryptFailed: true } : {}),
           dimensions: numOrSaved(['dimensions'], saved?.dimensions),
           asymmetric: boolOrSaved(['asymmetric'], saved?.asymmetric),
           supportsThinking: boolOrSaved(['supportsThinking'], saved?.supportsThinking),

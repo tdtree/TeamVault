@@ -3394,6 +3394,8 @@ export function registerSpacesRoutes(router: Router, _appCtx: AppContext): void 
     }
     const rawLimit = Number(ctx.query.get('limit') ?? '')
     const rawOffset = Number(ctx.query.get('offset') ?? '')
+    const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(500, Math.floor(rawLimit)) : 200
+    const offset = Number.isFinite(rawOffset) && rawOffset > 0 ? Math.floor(rawOffset) : 0
     const docs = listDocuments(ctx.db, {
       allowedSpaceIds,
       allowedDeptIds,
@@ -3403,9 +3405,9 @@ export function registerSpacesRoutes(router: Router, _appCtx: AppContext): void 
       category: categoryRaw || undefined,
       enabled: enabledFilter,
       search: ctx.query.get('search') ?? undefined,
+      limit,
+      offset,
     })
-    const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(500, Math.floor(rawLimit)) : docs.length
-    const offset = Number.isFinite(rawOffset) && rawOffset > 0 ? Math.floor(rawOffset) : 0
     const withFlags = docs.map((d: any) => {
       const isNas = d.indexed_file_id !== null && d.indexed_file_id !== undefined
       return {
@@ -3415,7 +3417,7 @@ export function registerSpacesRoutes(router: Router, _appCtx: AppContext): void 
         editable: !isNas,
       }
     })
-    ctx.ok(withFlags.slice(offset, offset + limit))
+    ctx.ok(withFlags)
   })
 
   router.add('POST', '/api/kb/docs', async (ctx) => {

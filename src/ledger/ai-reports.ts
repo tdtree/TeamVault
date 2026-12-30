@@ -2,14 +2,15 @@
 import {
   getAccessibleDepartmentIds,
   getSpaceScope,
+  hasFeature,
   isDefaultMemberUser,
   type AuthUser,
 } from '../auth/permissions.js'
 import { normalizeEntityKey, sha1Short } from '../ai/report-digest.js'
 import { getAiCallTelemetry } from '../ai/llm-json.js'
 import {
+  listAuthorizedReportSkills,
   listReportFeedback,
-  listReportSkills,
   type ReportSkillRow,
 } from './ai-report-skills.js'
 import type { Db } from './db.js'
@@ -245,6 +246,20 @@ export function getAiReportBoardById(db: Db, id: number): AiReportBoardRow | nul
 export function getAiReportBoardByCode(db: Db, code: string): AiReportBoardRow | null {
   const row = db.prepare(`SELECT * FROM ai_report_boards WHERE code = ?`).get(code) as any
   return row ? hydrateBoard(row) : null
+}
+
+export function canAccessAiReportBoard(
+  db: Db,
+  user: AuthUser,
+  board: Pick<AiReportBoardRow, 'department_id' | 'status'>,
+): boolean {
+  const isAdmin = Number(user.is_admin) === 1 && !isDefaultMemberUser(user)
+  if (isAdmin) return true
+  if (board.status !== 'active') return false
+  if (board.department_id && !getAccessibleDepartmentIds(db, user).includes(board.department_id)) {
+    return false
+  }
+  return true
 }
 
 export function upsertAiReportBoard(
@@ -706,6 +721,8 @@ export function getAiReportsHub(
     return true
   })
 
+  const authorizedSkills = listAuthorizedReportSkills(db, user)
+  const authorizedSkillCodes = new Set(authorizedSkills.map((s) => s.code))
   const boards = visibleBoards.map((b) => {
     const { rows, hiddenByRbac } = listRowsForBoard(db, user, b.id, { search: opts.search })
     const aggs = computeBoardAggregations(b, rows)
@@ -713,6 +730,11 @@ export function getAiReportsHub(
     const summarySafe = hiddenByRbac === 0 ? b.summary : { headline: `基于您有权限的 ${rows.length} 条记录实时汇总`, based_on_count: rows.length }
     return {
       ...b,
+      extract_prompt: isAdmin ? b.extract_prompt : '',
+      mounted_skill_codes: isAdmin
+        ? b.mounted_skill_codes
+        : b.mounted_skill_codes.filter((c) => authorizedSkillCodes.has(c)),
+      created_by: isAdmin ? b.created_by : '',
       summary: summarySafe,
       stats: aggs,
       rows,
@@ -724,21 +746,35 @@ export function getAiReportsHub(
   let classifiedDocs = 0
   if (allowedSpaces.length > 0) {
     const ph = allowedSpaces.map(() => '?').join(',')
+    const deptIds = Array.from(allowedDepts)
+    const docDeptSql = isAdmin
+      ? ''
+      : deptIds.length === 0
+        ? ` AND department_id IS NULL`
+        : ` AND (department_id IS NULL OR department_id IN (${deptIds.map(() => '?').join(',')}))`
+    const clsDeptSql = isAdmin
+      ? ''
+      : deptIds.length === 0
+        ? ` AND c.department_id IS NULL AND d.department_id IS NULL`
+        : ` AND (c.department_id IS NULL OR c.department_id IN (${deptIds.map(() => '?').join(',')})) AND (d.department_id IS NULL OR d.department_id IN (${deptIds.map(() => '?').join(',')}))`
     totalKbDocs = Number(
-      (db.prepare(`SELECT COUNT(*) AS c FROM kb_documents WHERE enabled = 1 AND length(content_md) > 10 AND space_id IN (${ph})`).get(...allowedSpaces) as any)?.c ?? 0,
+      (db.prepare(`SELECT COUNT(*) AS c FROM kb_documents WHERE enabled = 1 AND length(content_md) > 10 AND space_id IN (${ph})${docDeptSql}`).get(...allowedSpaces, ...(isAdmin ? [] : deptIds)) as any)?.c ?? 0,
     )
     classifiedDocs = Number(
-      (db.prepare(`SELECT COUNT(*) AS c FROM ai_doc_classifications WHERE space_id IN (${ph})`).get(...allowedSpaces) as any)?.c ?? 0,
+      (db.prepare(`SELECT COUNT(*) AS c FROM ai_doc_classifications c JOIN kb_documents d ON d.id = c.doc_id WHERE d.enabled = 1 AND c.space_id IN (${ph}) AND d.space_id IN (${ph})${clsDeptSql}`).get(...allowedSpaces, ...allowedSpaces, ...(isAdmin ? [] : [...deptIds, ...deptIds])) as any)?.c ?? 0,
     )
   }
 
   const briefingRow = db
     .prepare(`SELECT * FROM ai_report_briefings WHERE scope_key = 'global' LIMIT 1`)
     .get() as any
-  const anyHidden = boards.some((b) => {
-    const rawCnt = Number((db.prepare(`SELECT COUNT(*) AS c FROM ai_report_rows WHERE board_id = ? AND status != 'archived'`).get(b.id) as any)?.c ?? 0)
-    return rawCnt > b.rows.length
-  })
+  // 若存在被部门隔离隐藏的板块，或可见板块内存在被空间/部门隔离隐藏的行，一律屏蔽全局简报防泄密
+  const anyHidden =
+    visibleBoards.length < allBoards.length ||
+    boards.some((b) => {
+      const rawCnt = Number((db.prepare(`SELECT COUNT(*) AS c FROM ai_report_rows WHERE board_id = ? AND status != 'archived'`).get(b.id) as any)?.c ?? 0)
+      return rawCnt > b.rows.length
+    })
   const briefing = briefingRow && !anyHidden
     ? {
         title: briefingRow.title,
@@ -750,72 +786,125 @@ export function getAiReportsHub(
       }
     : null
 
-  const skills = listReportSkills(db)
-  const openFeedbackCount = Number(
-    (db.prepare(`SELECT COUNT(*) AS c FROM ai_report_feedback WHERE status = 'open'`).get() as any)?.c ?? 0,
-  )
+  const openFeedbackCount = isAdmin
+    ? Number((db.prepare(`SELECT COUNT(*) AS c FROM ai_report_feedback WHERE status = 'open'`).get() as any)?.c ?? 0)
+    : 0
   const latestRun = db
     .prepare(`SELECT * FROM ai_report_runs ORDER BY id DESC LIMIT 1`)
     .get() as any
-  const telemetry = getAiCallTelemetry(db, 10).totals
+  const telemetry = isAdmin
+    ? getAiCallTelemetry(db, 10).totals
+    : {
+        totalCalls: 0,
+        cacheHits: 0,
+        cacheHitRate: 0,
+        repairCalls: 0,
+        errorCalls: 0,
+        promptTokens: 0,
+        completionTokens: 0,
+        avgLatencyMs: 0,
+      }
 
   return {
     generatedAt: Date.now(),
+    permissions: {
+      isAdmin,
+      canEditRows: hasFeature(user, 'can_edit_ledger'),
+      canManageSkills: isAdmin,
+      canViewFeedback: isAdmin,
+      canRunPipeline: isAdmin,
+      canReclassify: isAdmin,
+      canViewTelemetry: isAdmin,
+    },
     corpus: { totalKbDocs, classifiedDocs, unclassifiedDocs: Math.max(0, totalKbDocs - classifiedDocs) },
     boards,
     briefing,
-    skillsCount: skills.length,
-    enabledSkillsCount: skills.filter((s) => s.enabled).length,
+    skillsCount: authorizedSkills.length,
+    enabledSkillsCount: authorizedSkills.filter((s) => s.enabled).length,
     openFeedbackCount,
     latestRun: latestRun
       ? {
           id: Number(latestRun.id),
           mode: latestRun.mode,
-          instruction: latestRun.instruction,
+          instruction: isAdmin ? latestRun.instruction : '',
           status: latestRun.status,
           stage: latestRun.stage,
-          stats: safeJson<Record<string, unknown>>(latestRun.stats_json, {}),
-          plan_notes: latestRun.plan_notes,
-          error_msg: latestRun.error_msg,
+          stats: isAdmin ? safeJson<Record<string, unknown>>(latestRun.stats_json, {}) : {},
+          plan_notes: isAdmin ? latestRun.plan_notes : '',
+          error_msg: isAdmin
+            ? latestRun.error_msg
+            : latestRun.status === 'skipped_no_llm'
+              ? '在线大模型尚未就绪，请联系管理员配置模型'
+              : latestRun.status === 'failed'
+                ? '最近一次分析更新未完成，请联系管理员排查'
+                : '',
           started_at: Number(latestRun.started_at ?? 0),
           finished_at: Number(latestRun.finished_at ?? 0),
         }
       : null,
     telemetry,
-    openFeedbackPreview: listReportFeedback(db, { status: 'open', limit: 5 }),
+    openFeedbackPreview: isAdmin ? listReportFeedback(db, { status: 'open', limit: 5 }) : [],
   }
 }
 
 export function listAiDocClassifications(db: Db, user: AuthUser, limit = 120) {
+  const isAdmin = Number(user.is_admin) === 1 && !isDefaultMemberUser(user)
   const allowedSpaces = getSpaceScope(db, user)
   if (allowedSpaces.length === 0) return []
+  const allowedDepts = getAccessibleDepartmentIds(db, user)
   const ph = allowedSpaces.map(() => '?').join(',')
   const cap = Math.max(1, Math.min(300, Math.floor(limit)))
+  let deptSql = ''
+  const deptParams: number[] = []
+  if (!isAdmin) {
+    if (allowedDepts.length === 0) {
+      deptSql = ` AND c.department_id IS NULL AND d.department_id IS NULL`
+    } else {
+      const dph = allowedDepts.map(() => '?').join(',')
+      deptSql = ` AND (c.department_id IS NULL OR c.department_id IN (${dph})) AND (d.department_id IS NULL OR d.department_id IN (${dph}))`
+      deptParams.push(...allowedDepts, ...allowedDepts)
+    }
+  }
   const rows = db
     .prepare(
       `SELECT c.*, d.title, d.source_path, d.file_mtime_date
        FROM ai_doc_classifications c
        JOIN kb_documents d ON d.id = c.doc_id
-       WHERE c.space_id IN (${ph})
+       WHERE d.enabled = 1 AND c.space_id IN (${ph}) AND d.space_id IN (${ph})${deptSql}
        ORDER BY c.classified_at DESC, c.doc_id DESC LIMIT ?`,
     )
-    .all(...allowedSpaces, cap) as any[]
-  return rows.map((r) => ({
-    doc_id: Number(r.doc_id),
-    title: String(r.title || ''),
-    source_path: String(r.source_path || ''),
-    file_mtime_date: String(r.file_mtime_date || ''),
-    space_id: Number(r.space_id),
-    department_id: r.department_id === null || r.department_id === undefined ? null : Number(r.department_id),
-    matched_board_codes: safeJson<string[]>(r.matched_board_codes_json, []),
-    matched_skill_codes: safeJson<string[]>(r.matched_skill_codes_json, []),
-    suggested_dept_name: String(r.suggested_dept_name || ''),
-    doc_type: String(r.doc_type || ''),
-    importance: String(r.importance || 'normal'),
-    needs_deep_extract: Number(r.needs_deep_extract ?? 1) === 1,
-    digest_md: String(r.digest_md || ''),
-    reason: String(r.reason || ''),
-    source: String(r.source || 'ai'),
-    classified_at: Number(r.classified_at ?? 0),
-  }))
+    .all(...allowedSpaces, ...allowedSpaces, ...deptParams, cap) as any[]
+  const allowedDeptSet = new Set(allowedDepts)
+  const visibleBoardCodes = isAdmin
+    ? null
+    : new Set(
+        listAiReportBoards(db)
+          .filter((b) => !b.department_id || allowedDeptSet.has(b.department_id))
+          .map((b) => b.code),
+      )
+  const visibleSkillCodes = isAdmin
+    ? null
+    : new Set(listAuthorizedReportSkills(db, user).map((s) => s.code))
+  return rows.map((r) => {
+    const rawBoards = safeJson<string[]>(r.matched_board_codes_json, [])
+    const rawSkills = safeJson<string[]>(r.matched_skill_codes_json, [])
+    return {
+      doc_id: Number(r.doc_id),
+      title: String(r.title || ''),
+      source_path: String(r.source_path || ''),
+      file_mtime_date: String(r.file_mtime_date || ''),
+      space_id: Number(r.space_id),
+      department_id: r.department_id === null || r.department_id === undefined ? null : Number(r.department_id),
+      matched_board_codes: visibleBoardCodes ? rawBoards.filter((c) => visibleBoardCodes.has(c)) : rawBoards,
+      matched_skill_codes: visibleSkillCodes ? rawSkills.filter((c) => visibleSkillCodes.has(c)) : rawSkills,
+      suggested_dept_name: String(r.suggested_dept_name || ''),
+      doc_type: String(r.doc_type || ''),
+      importance: String(r.importance || 'normal'),
+      needs_deep_extract: Number(r.needs_deep_extract ?? 1) === 1,
+      digest_md: String(r.digest_md || ''),
+      reason: String(r.reason || ''),
+      source: String(r.source || 'ai'),
+      classified_at: Number(r.classified_at ?? 0),
+    }
+  })
 }

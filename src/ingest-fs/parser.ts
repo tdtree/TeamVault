@@ -15,6 +15,7 @@ import {
   processPdf,
 } from '@firecrawl/pdf-inspector'
 import { createSemaphore } from '../perf/concurrency.js'
+import { cachedStatement } from '../perf/sqlite-stmt.js'
 import { sha256Buffer, sha256File } from '../perf/stream-blob.js'
 import { LruCache } from '../perf/lru-cache.js'
 import { runExternalCli } from '../perf/worker-bridge.js'
@@ -262,14 +263,13 @@ let parseCacheWritesSincePrune = 0
 
 // 拆列读取：先验元数据（embed_model + chunks_json 字节长度），超大存量 JSON 跳过反序列化并改为按上限重切
 function readCacheRow(db: Database.Database, contentHash: string, opts: ParseOptions): ParseCacheRow | null {
-  const meta = db
-    .prepare(
-      `SELECT content_hash, ocr_pages, embed_model, updated_at,
-              (chunks_json IS NOT NULL AND chunks_json != '' AND chunks_json != '[]') AS has_chunks,
-              COALESCE(LENGTH(CAST(chunks_json AS BLOB)), 0) AS chunks_len
-       FROM parse_cache WHERE content_hash = ?`,
-    )
-    .get(contentHash) as
+  const meta = cachedStatement(
+    db,
+    `SELECT content_hash, ocr_pages, embed_model, updated_at,
+            (chunks_json IS NOT NULL AND chunks_json != '' AND chunks_json != '[]') AS has_chunks,
+            COALESCE(LENGTH(CAST(chunks_json AS BLOB)), 0) AS chunks_len
+     FROM parse_cache WHERE content_hash = ?`,
+  ).get(contentHash) as
     | {
         content_hash: string
         ocr_pages: number
@@ -287,12 +287,12 @@ function readCacheRow(db: Database.Database, contentHash: string, opts: ParseOpt
   }
   const oversized = Number(meta.chunks_len ?? 0) > MAX_PARSE_CACHE_JSON_BYTES
   const row = oversized
-    ? (db.prepare(`SELECT parsed_md FROM parse_cache WHERE content_hash = ?`).get(contentHash) as
+    ? (cachedStatement(db, `SELECT parsed_md FROM parse_cache WHERE content_hash = ?`).get(contentHash) as
         | { parsed_md: string }
         | undefined)
-    : (db
-        .prepare(`SELECT parsed_md, chunks_json FROM parse_cache WHERE content_hash = ?`)
-        .get(contentHash) as { parsed_md: string; chunks_json: string } | undefined)
+    : (cachedStatement(db, `SELECT parsed_md, chunks_json FROM parse_cache WHERE content_hash = ?`).get(contentHash) as
+        | { parsed_md: string; chunks_json: string }
+        | undefined)
   if (!row || typeof row.parsed_md !== 'string') return null
   return {
     content_hash: meta.content_hash,
@@ -457,7 +457,7 @@ function loadOcrSettings(opts: ParseOptions): OcrSettings {
 
   if (opts.db) {
     try {
-      const row = opts.db.prepare(`SELECT * FROM app_settings WHERE id = 1`).get() as
+      const row = cachedStatement(opts.db, `SELECT * FROM app_settings WHERE id = 1`).get() as
         | {
             max_ocr_pages_per_file?: number
             daily_ocr_page_budget?: number

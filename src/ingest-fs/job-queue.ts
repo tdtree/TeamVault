@@ -15,6 +15,7 @@ import { getManualPublicSpace } from '../ledger/db.js'
 import { autoSyncSectorReportsAfterScan } from '../ledger/sector-reports.js'
 import type { IngestJobRow, IngestJobStatus, IngestJobType, MountSpaceRow } from '../ledger/types.js'
 import { resolveBlobPath, sha256Buffer } from '../perf/stream-blob.js'
+import { cachedStatement } from '../perf/sqlite-stmt.js'
 import { runExternalCli } from '../perf/worker-bridge.js'
 import { parseFileToMarkdown, type ParseOptions } from './parser.js'
 import {
@@ -163,13 +164,12 @@ export function getPoisonFileRecord(
   const rel = asText(relPath)
   if (sid === null || !rel) return null
   try {
-    const row = db
-      .prepare(
-        `SELECT * FROM ingest_jobs
-          WHERE job_type = 'file_reindex' AND space_id = ? AND rel_path = ? AND status = 'skipped_poison'
-          ORDER BY id DESC LIMIT 1`,
-      )
-      .get(sid, rel) as IngestJobRow | undefined
+    const row = cachedStatement(
+      db,
+      `SELECT * FROM ingest_jobs
+        WHERE job_type = 'file_reindex' AND space_id = ? AND rel_path = ? AND status = 'skipped_poison'
+        ORDER BY id DESC LIMIT 1`,
+    ).get(sid, rel) as IngestJobRow | undefined
     return row ?? null
   } catch {
     return null
@@ -360,7 +360,7 @@ function cleanVersionLabel(raw: unknown): string {
 }
 
 export function getIngestJobRow(db: any, jobId: number): IngestJobRow | null {
-  const row = db.prepare(`SELECT * FROM ingest_jobs WHERE id = ?`).get(jobId) as IngestJobRow | undefined
+  const row = cachedStatement(db, `SELECT * FROM ingest_jobs WHERE id = ?`).get(jobId) as IngestJobRow | undefined
   return row ?? null
 }
 
@@ -608,16 +608,19 @@ function restorePreviousLatest(db: any, snapshot: JobSnapshot): void {
   }
 }
 
+const JOB_TARGET_KEY_COLS = `id, job_type, space_id, rel_path, original_name, blob_hash, version_group_id`
+
 function findQueuedReplacement(
   db: any,
   targetKey: string,
   jobId: number,
   currentBlobHash: string,
-): IngestJobRow | null {
+): Partial<IngestJobRow> | null {
   try {
-    const rows = db
-      .prepare(`SELECT * FROM ingest_jobs WHERE status = 'queued' AND id != ? ORDER BY id ASC`)
-      .all(jobId) as IngestJobRow[]
+    const rows = cachedStatement(
+      db,
+      `SELECT ${JOB_TARGET_KEY_COLS} FROM ingest_jobs WHERE status = 'queued' AND id != ? ORDER BY id ASC`,
+    ).all(jobId) as Array<Partial<IngestJobRow>>
     for (const row of rows) {
       if (jobTargetKey(row) !== targetKey) continue
       if (Number(row.id) > jobId || asText(row.blob_hash) !== currentBlobHash) return row
@@ -630,16 +633,19 @@ function findQueuedReplacement(
 
 function cancelSupersededQueuedJobs(db: any, targetKey: string, doneJobId: number): void {
   try {
-    const rows = db
-      .prepare(`SELECT * FROM ingest_jobs WHERE status = 'queued' AND id < ? ORDER BY id ASC`)
-      .all(doneJobId) as IngestJobRow[]
+    const rows = cachedStatement(
+      db,
+      `SELECT ${JOB_TARGET_KEY_COLS} FROM ingest_jobs WHERE status = 'queued' AND id < ? ORDER BY id ASC`,
+    ).all(doneJobId) as Array<Partial<IngestJobRow>>
     const now = Date.now()
+    const upd = cachedStatement(
+      db,
+      `UPDATE ingest_jobs SET status = 'cancelled', error_msg = ?, updated_at = ? WHERE id = ?`,
+    )
     for (const row of rows) {
       if (jobTargetKey(row) !== targetKey) continue
       try {
-        db.prepare(
-          `UPDATE ingest_jobs SET status = 'cancelled', error_msg = ?, updated_at = ? WHERE id = ?`,
-        ).run('已被更新任务替代', now, Number(row.id))
+        upd.run('已被更新任务替代', now, Number(row.id))
       } catch {
         /* ignore */
       }
@@ -723,9 +729,10 @@ export function enqueueIngestJob(db: any, input: EnqueueIngestJobInput): IngestJ
   let sameTargetActive = state.processingTargetKey === targetKey
   if (!sameTargetActive) {
     try {
-      const activeRows = db
-        .prepare(`SELECT * FROM ingest_jobs WHERE status IN ('queued','running') AND id != ?`)
-        .all(Number(row.id)) as IngestJobRow[]
+      const activeRows = cachedStatement(
+        db,
+        `SELECT ${JOB_TARGET_KEY_COLS} FROM ingest_jobs WHERE status IN ('queued','running') AND id != ?`,
+      ).all(Number(row.id)) as Array<Partial<IngestJobRow>>
       sameTargetActive = activeRows.some((item) => jobTargetKey(item) === targetKey)
     } catch {
       /* ignore */
@@ -952,6 +959,10 @@ async function inspectPdfFile(pdfPath: string): Promise<{ pageCount: number; nee
   }
   let buf: Buffer | null = null
   try {
+    const st = await stat(pdfPath)
+    if (st.size > maxPdfScanBytes()) {
+      return { pageCount: 0, needOcr: 0 }
+    }
     buf = await readFile(pdfPath)
     return inspectPdfBuffer(buf)
   } catch {
@@ -975,7 +986,7 @@ function inspectPdfBuffer(buffer: Buffer): { pageCount: number; needOcr: number 
 function resolveJobSpace(db: any, job: IngestJobRow): MountSpaceRow {
   const spaceId = asId(job.space_id)
   if (spaceId !== null) {
-    const row = db.prepare(`SELECT * FROM mount_spaces WHERE id = ?`).get(spaceId) as
+    const row = cachedStatement(db, `SELECT * FROM mount_spaces WHERE id = ?`).get(spaceId) as
       | MountSpaceRow
       | undefined
     if (row) return row
@@ -1592,9 +1603,10 @@ export async function processNextIngestJob(
   // 仅当本任务不是同目标中较旧的任务时，清除入队阶段产生的历史 dirty 标记；
   // 若存在更新的同目标排队/运行任务，则保留标记让本任务在检查点自动让位。
   try {
-    const peers = db
-      .prepare(`SELECT * FROM ingest_jobs WHERE status IN ('queued','running') AND id != ?`)
-      .all(jobId) as IngestJobRow[]
+    const peers = cachedStatement(
+      db,
+      `SELECT ${JOB_TARGET_KEY_COLS} FROM ingest_jobs WHERE status IN ('queued','running') AND id != ?`,
+    ).all(jobId) as Array<Partial<IngestJobRow>>
     const hasNewerPeer = peers.some(
       (peer) => Number(peer.id) > jobId && jobTargetKey(peer) === targetKey,
     )

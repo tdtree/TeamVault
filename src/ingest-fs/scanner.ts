@@ -1598,13 +1598,10 @@ async function runScanSpace(
     const archiveExtractSlots = createSemaphore(1)
     const regularFileLimit = maxScanFileBytes()
 
-    interface ScanJob {
-      item: ScanItem
-      runParse: () => Promise<ParseResult>
-      finish: (parseResult: ParseResult) => Promise<void>
-    }
-    const jobs: ScanJob[] = []
+    // 有界在途解析池：边遍历边派发，彻底避免大目录树下 jobs[] 持有全量闭包与 ParseResult
+    const activeTasks = new Set<Promise<void>>()
     let ledgerIngestCount = 0
+    let finishedJobs = 0
 
     const recordItemError = (item: ScanItem, err: any): void => {
       result.errors++
@@ -1635,7 +1632,10 @@ async function runScanSpace(
       })
     }
 
-    for (const item of scopedItems) {
+    for (let itemIdx = 0; itemIdx < scopedItems.length; itemIdx++) {
+      const item = scopedItems[itemIdx]
+      // 提前释放数组槽位，便于 GC 及时回收已分派项的元数据引用
+      scopedItems[itemIdx] = undefined as unknown as ScanItem
       localProcessed++
       if (currentProgressOwner === myOwner) {
         progressState.processed = Math.min(localProcessed, scopedItems.length)
@@ -2002,47 +2002,47 @@ async function runScanSpace(
           nowMs,
         }
 
-        jobs.push({
-          item,
-          runParse: () =>
-            parseSlots.run(async (): Promise<ParseResult> => {
-              try {
-                if (item.isArchiveInner && typeof item.extract === 'function') {
-                  const extractFn = item.extract
-                  item.extract = undefined
-                  return await archiveExtractSlots.run(async () => {
-                    const buffer = await extractFn()
-                    const res = await parseBufferToMarkdown(buffer, parseOpts)
-                    return res
-                  })
-                }
-                if (item.physicalPath) {
-                  return await parseFileToMarkdown(item.physicalPath, parseOpts)
-                }
-                return {
-                  contentHash: '',
-                  markdown: '',
-                  ocrPagesUsed: 0,
-                  pagesNeedingOcr: [],
-                  fromCache: false,
-                  status: 'error',
-                  chunks: [],
-                  errorMsg: '文件源缺失',
-                }
-              } catch (err: any) {
-                return {
-                  contentHash: '',
-                  markdown: '',
-                  ocrPagesUsed: 0,
-                  pagesNeedingOcr: [],
-                  fromCache: false,
-                  status: 'error',
-                  chunks: [],
-                  errorMsg: String(err?.message ?? err),
-                }
+        let ledgerReserved = false
+        let task!: Promise<void>
+        task = (async (): Promise<void> => {
+          const parseResult = await parseSlots.run(async (): Promise<ParseResult> => {
+            try {
+              if (item.isArchiveInner && typeof item.extract === 'function') {
+                const extractFn = item.extract
+                item.extract = undefined
+                return await archiveExtractSlots.run(async () => {
+                  const buffer = await extractFn()
+                  return await parseBufferToMarkdown(buffer, parseOpts)
+                })
               }
-            }),
-          finish: async (parseResult: ParseResult) => {
+              if (item.physicalPath) {
+                return await parseFileToMarkdown(item.physicalPath, parseOpts)
+              }
+              return {
+                contentHash: '',
+                markdown: '',
+                ocrPagesUsed: 0,
+                pagesNeedingOcr: [],
+                fromCache: false,
+                status: 'error',
+                chunks: [],
+                errorMsg: '文件源缺失',
+              }
+            } catch (err: any) {
+              return {
+                contentHash: '',
+                markdown: '',
+                ocrPagesUsed: 0,
+                pagesNeedingOcr: [],
+                fromCache: false,
+                status: 'error',
+                chunks: [],
+                errorMsg: String(err?.message ?? err),
+              }
+            }
+          })
+
+          try {
             const { status, parseStatus, errorMsg } = resolveScannedFileOutcome(parseResult, policy.level)
 
             const indexedFileId = upsertIndexedFile(db, {
@@ -2138,69 +2138,68 @@ async function runScanSpace(
             // 台账收件箱回调：ledger_inbox / both（部门成果库不回灌台账，避免自生成草稿循环）
             // 单次同步入账识别数上限：0 表示不限制，达到上限后仅停回调，知识库索引照常完成
             let skippedByLedger = false
-            const ledgerQuotaReached =
-              limits.maxLedgerIngestPerScan > 0 &&
-              ledgerIngestCount >= limits.maxLedgerIngestPerScan
-            if (
+            const canReserveLedger =
               policy.allowLedgerExtract &&
               String(space.source_type ?? 'local') !== 'output_workspace' &&
               typeof opts.onLedgerCandidate === 'function' &&
-              !ledgerQuotaReached
-            ) {
-              const cbResult = await opts.onLedgerCandidate({
-                spaceId: Number(space.id),
-                spaceName: space.name,
-                relPath: item.relPath,
-                virtualPath: item.relPath,
-                sourceRef: normalizeNasSourceRef(Number(space.id), item.relPath),
-                markdown: parseResult.markdown,
-                contentHash: parseResult.contentHash,
-                fileHash: parseResult.contentHash,
-                mtimeMs: item.mtimeMs,
-                fileExt: item.fileExt,
-                ingestMode: mode,
-              })
-              if (cbResult && cbResult.skipped) skippedByLedger = true
-              else ledgerIngestCount++
+              (limits.maxLedgerIngestPerScan === 0 || ledgerIngestCount < limits.maxLedgerIngestPerScan)
+            if (canReserveLedger) {
+              // 同步预占名额，避免并发 task 同时越过 maxLedgerIngestPerScan
+              ledgerReserved = true
+              ledgerIngestCount++
+              try {
+                const cbResult = await opts.onLedgerCandidate!({
+                  spaceId: Number(space.id),
+                  spaceName: space.name,
+                  relPath: item.relPath,
+                  virtualPath: item.relPath,
+                  sourceRef: normalizeNasSourceRef(Number(space.id), item.relPath),
+                  markdown: parseResult.markdown,
+                  contentHash: parseResult.contentHash,
+                  fileHash: parseResult.contentHash,
+                  mtimeMs: item.mtimeMs,
+                  fileExt: item.fileExt,
+                  ingestMode: mode,
+                })
+                if (cbResult && cbResult.skipped) {
+                  skippedByLedger = true
+                  ledgerIngestCount--
+                }
+                ledgerReserved = false
+              } catch (cbErr) {
+                ledgerIngestCount--
+                ledgerReserved = false
+                throw cbErr
+              }
             }
 
             if (skippedByLedger) result.skipped++
             else result.indexed++
-          },
-        })
+          } catch (err: any) {
+            if (ledgerReserved) {
+              ledgerIngestCount--
+              ledgerReserved = false
+            }
+            recordItemError(item, err)
+          } finally {
+            finishedJobs++
+            activeTasks.delete(task)
+          }
+        })()
+        activeTasks.add(task)
+        if (activeTasks.size >= limits.ocrConcurrency) {
+          await Promise.race(activeTasks)
+          if (finishedJobs % 20 === 0) {
+            await new Promise<void>((resolve) => setImmediate(resolve))
+          }
+        }
       } catch (err: any) {
         recordItemError(item, err)
       }
     }
 
-    // 解析调度：并发度来自 app_settings.ocr_concurrency（1..10），压缩包内条目单并发；
-    // 完成后立刻释放 job 引用并定期让出事件循环，让 GC 及时回收 Buffer
-    const inFlight = new Map<number, Promise<ParseResult>>()
-    let nextToStart = 0
-    let nextToFinish = 0
-    const pump = (): void => {
-      while (inFlight.size < limits.ocrConcurrency && nextToStart < jobs.length) {
-        const idx = nextToStart
-        nextToStart++
-        inFlight.set(idx, jobs[idx].runParse())
-      }
-    }
-    pump()
-    while (nextToFinish < jobs.length) {
-      const job = jobs[nextToFinish]
-      const parsed = await (inFlight.get(nextToFinish) as Promise<ParseResult>)
-      inFlight.delete(nextToFinish)
-      jobs[nextToFinish] = undefined as unknown as ScanJob
-      try {
-        await job.finish(parsed)
-      } catch (err: any) {
-        recordItemError(job.item, err)
-      }
-      nextToFinish++
-      pump()
-      if (nextToFinish % 20 === 0) {
-        await new Promise<void>((resolve) => setImmediate(resolve))
-      }
+    if (activeTasks.size > 0) {
+      await Promise.all(activeTasks)
     }
 
     // 清理已消失文件：仅全量扫描时删除 kb 文档（含 FTS）与索引行

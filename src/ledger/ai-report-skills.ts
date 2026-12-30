@@ -1,7 +1,7 @@
 // 可挂载、可版本化、可由人工纠偏自适应迭代的 AI 分析技能（SKILL.md 形态）与纠偏反馈 DAO
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { resolveRealInsideRoot } from '../auth/permissions.js'
+import { getAccessibleDepartmentIds, isDefaultMemberUser, resolveRealInsideRoot, type AuthUser } from '../auth/permissions.js'
 import { sha1Short } from '../ai/report-digest.js'
 import type { Db } from './db.js'
 import { writeAuditLog } from './db.js'
@@ -245,6 +245,69 @@ export function listReportSkills(db: Db, opts: { onlyEnabled?: boolean } = {}): 
     ? `SELECT * FROM ai_report_skills WHERE enabled = 1 ORDER BY origin ASC, updated_at DESC, id ASC`
     : `SELECT * FROM ai_report_skills ORDER BY enabled DESC, origin ASC, updated_at DESC, id ASC`
   return (db.prepare(sql).all() as any[]).map(hydrateSkill)
+}
+
+export function canAccessReportSkill(
+  db: Db,
+  user: AuthUser,
+  skill: ReportSkillRow,
+  opts?: { allowedDepts?: Set<number>; boardDeptMap?: Map<string, number | null> },
+): boolean {
+  const isAdmin = Number(user.is_admin) === 1 && !isDefaultMemberUser(user)
+  if (isAdmin) return true
+  if (!skill.enabled) return false
+  const scope = String(skill.scope || 'global').trim() || 'global'
+  if (scope === 'global') return true
+  const allowedDepts = opts?.allowedDepts ?? new Set<number>(getAccessibleDepartmentIds(db, user))
+  if (scope.startsWith('dept:')) {
+    const deptId = Number(scope.slice(5).trim())
+    return Number.isInteger(deptId) && deptId > 0 && allowedDepts.has(deptId)
+  }
+  if (scope.startsWith('board:')) {
+    const code = scope.slice(6).trim()
+    if (!code) return false
+    let deptId: number | null | undefined
+    if (opts?.boardDeptMap) {
+      if (!opts.boardDeptMap.has(code)) return false
+      deptId = opts.boardDeptMap.get(code)
+    } else {
+      const b = db
+        .prepare(`SELECT department_id FROM ai_report_boards WHERE code = ? AND status = 'active' LIMIT 1`)
+        .get(code) as { department_id?: number | null } | undefined
+      if (!b) return false
+      deptId = b.department_id === null || b.department_id === undefined ? null : Number(b.department_id)
+    }
+    return !deptId || allowedDepts.has(deptId)
+  }
+  // 未知自定义范围默认拒绝（最小权限）
+  return false
+}
+
+export function listAuthorizedReportSkills(
+  db: Db,
+  user: AuthUser,
+  opts: { onlyEnabled?: boolean } = {},
+): ReportSkillRow[] {
+  const isAdmin = Number(user.is_admin) === 1 && !isDefaultMemberUser(user)
+  if (isAdmin) return listReportSkills(db, opts)
+  const skills = listReportSkills(db, { onlyEnabled: true })
+  const allowedDepts = new Set<number>(getAccessibleDepartmentIds(db, user))
+  const activeBoards = db
+    .prepare(`SELECT code, department_id FROM ai_report_boards WHERE status = 'active'`)
+    .all() as Array<{ code: string; department_id: number | null }>
+  const boardDeptMap = new Map<string, number | null>()
+  for (const b of activeBoards) {
+    boardDeptMap.set(
+      String(b.code),
+      b.department_id === null || b.department_id === undefined ? null : Number(b.department_id),
+    )
+  }
+  return skills
+    .filter((s) => canAccessReportSkill(db, user, s, { allowedDepts, boardDeptMap }))
+    .map((s) => ({
+      ...s,
+      updated_by: s.origin === 'builtin' ? 'system' : '管理员',
+    }))
 }
 
 export function getReportSkillById(db: Db, id: number): ReportSkillRow | null {

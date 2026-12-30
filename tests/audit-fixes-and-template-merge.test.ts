@@ -356,6 +356,7 @@ describe('reports-ai-drawer confirmDialog Promise 回归测试', () => {
       esc: escHtml,
       $$: () => [],
       TV: {
+        can: () => true,
         fitTextHtml: (t: string) => escHtml(t),
         modal: () => modal,
         closeModal: () => {},
