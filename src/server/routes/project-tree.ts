@@ -129,6 +129,9 @@ export function registerProjectTreeRoutes(router: Router, _appCtx: AppContext): 
       .get(entryId) as { side: string; created_by: string; department_id: number | null } | undefined
     if (!existing) throw ctx.fail(404, `报价记录 #${entryId} 不存在`)
     const user = requireEntryWriter(ctx, existing.side, existing.department_id)
+    if (existing.department_id && Number(user.is_admin) !== 1 && !canAccessDepartment(ctx.db, user, existing.department_id)) {
+      throw ctx.fail(403, PERMISSION_DENIED_ERROR)
+    }
     if (
       existing.side === 'client' &&
       Number(user.is_admin) !== 1 &&
@@ -167,6 +170,9 @@ export function registerProjectTreeRoutes(router: Router, _appCtx: AppContext): 
       .get(entryId) as { side: string; created_by: string; department_id: number | null } | undefined
     if (!existing) throw ctx.fail(404, `报价记录 #${entryId} 不存在`)
     const user = requireEntryWriter(ctx, existing.side, existing.department_id)
+    if (existing.department_id && Number(user.is_admin) !== 1 && !canAccessDepartment(ctx.db, user, existing.department_id)) {
+      throw ctx.fail(403, PERMISSION_DENIED_ERROR)
+    }
     if (
       existing.side === 'client' &&
       Number(user.is_admin) !== 1 &&
