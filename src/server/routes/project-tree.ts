@@ -1,5 +1,5 @@
 // 项目报价与分包树 HTTP 路由（行级报价隔离 + 财务权限门控 + 审计留痕）
-import { hasFeature, isDefaultMemberUser, PERMISSION_DENIED_ERROR } from '../../auth/permissions.js'
+import { canAccessKbDocument, canAccessSpace, hasFeature, isDefaultMemberUser, PERMISSION_DENIED_ERROR } from '../../auth/permissions.js'
 import type { SessionUserRow } from '../../auth/session.js'
 import { canAccessDepartment, canWriteDepartment } from '../../departments/service.js'
 import { clearPendingDraft } from '../../ai/pending-draft-state.js'
@@ -15,10 +15,166 @@ import {
   listProjectTrees,
   listUnlinkedFinanceRecords,
   mergeSubprojectIntoParent,
+  resolveActiveProjectId,
   suggestProjectsForText,
   updateProjectQuoteEntry,
 } from '../../ledger/project-tree.js'
 import type { ApiContext, AppContext, Router } from '../http.js'
+
+const HISTORY_ORIGINS = new Set(['entry', 'quote', 'contract', 'subcontract', 'invoice'])
+
+function round2(n: number): number {
+  return Number.isFinite(n) ? Math.round(n * 100) / 100 : 0
+}
+
+function safeParseJsonArray(raw: unknown): unknown[] {
+  try {
+    const parsed = JSON.parse(String(raw ?? '[]'))
+    return Array.isArray(parsed) ? parsed : []
+  } catch {
+    return []
+  }
+}
+
+function safeParseJsonObject(raw: unknown): Record<string, string> {
+  try {
+    const parsed = JSON.parse(String(raw ?? '{}'))
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {}
+    const out: Record<string, string> = {}
+    for (const [k, v] of Object.entries(parsed)) out[String(k)] = v === null || v === undefined ? '' : String(v)
+    return out
+  } catch {
+    return {}
+  }
+}
+
+function inspectSourceRef(
+  db: ApiContext['db'],
+  user: SessionUserRow,
+  rawRef: unknown,
+): {
+  raw: string
+  kind: 'none' | 'nas' | 'upload' | 'output' | 'chat' | 'quote' | 'other'
+  label: string
+  previewable: boolean
+  space_allowed: boolean
+  lan_path?: string
+  doc_id?: number
+  doc_title?: string
+  chat_session?: { id: number; title: string; updated_at: number; messages: Array<{ role: string; content: string; created_at: number }> }
+} {
+  const ref = String(rawRef ?? '').trim()
+  if (!ref) return { raw: '', kind: 'none', label: '无来源附件', previewable: false, space_allowed: false }
+  const isAdmin = Number(user.is_admin) === 1
+  if (ref.startsWith('nas:')) {
+    const rest = ref.slice(4)
+    const sep = rest.indexOf(':')
+    const spaceId = sep > 0 ? Number(rest.slice(0, sep)) : 0
+    const relFull = sep > 0 ? rest.slice(sep + 1) : ''
+    const relMain = relFull.split('::')[0] ?? ''
+    const innerName = relFull.includes('::') ? (relFull.split('::').pop() ?? '') : ''
+    const allowed = Number.isInteger(spaceId) && spaceId > 0 && canAccessSpace(db, user, spaceId)
+    if (!allowed) {
+      return { raw: '', kind: 'nas', label: '原件位于未授权资料空间', previewable: false, space_allowed: false }
+    }
+    const fileName = (innerName || relMain).split(/[\\/]/).pop() || relMain || ref
+    const sp = db.prepare(`SELECT lan_path_prefix FROM mount_spaces WHERE id = ?`).get(spaceId) as
+      | { lan_path_prefix?: string }
+      | undefined
+    const prefix = String(sp?.lan_path_prefix ?? '').trim()
+    const lanPath = prefix
+      ? `${prefix.replace(/[\\/]+$/, '')}/${relMain.replace(/^[\\/]+/, '')}`
+      : ''
+    let docId: number | undefined
+    let docTitle: string | undefined
+    try {
+      const doc = db
+        .prepare(`SELECT id, space_id, title, department_id FROM kb_documents WHERE space_id = ? AND source_path = ? LIMIT 1`)
+        .get(spaceId, ref) as { id: number; space_id: number; title: string; department_id?: number | null } | undefined
+      if (doc && canAccessKbDocument(db, user, doc)) {
+        docId = Number(doc.id)
+        docTitle = String(doc.title || '')
+      }
+    } catch {
+      try {
+        const doc = db
+          .prepare(`SELECT id, space_id, title FROM kb_documents WHERE space_id = ? AND source_path = ? LIMIT 1`)
+          .get(spaceId, ref) as { id: number; space_id: number; title: string } | undefined
+        if (doc && canAccessKbDocument(db, user, doc)) {
+          docId = Number(doc.id)
+          docTitle = String(doc.title || '')
+        }
+      } catch { /* ignore */ }
+    }
+    return {
+      raw: ref,
+      kind: 'nas',
+      label: docTitle || fileName,
+      previewable: true,
+      space_allowed: true,
+      ...(lanPath ? { lan_path: lanPath } : {}),
+      ...(docId ? { doc_id: docId, doc_title: docTitle } : {}),
+    }
+  }
+  if (/^blob:/i.test(ref)) {
+    return { raw: ref, kind: 'upload', label: '上传附件原件', previewable: true, space_allowed: true }
+  }
+  if (ref.startsWith('output:')) {
+    return { raw: ref, kind: 'output', label: '导出结果文件', previewable: true, space_allowed: true }
+  }
+  if (ref.startsWith('chat:')) {
+    const sid = Number(ref.slice(5).trim())
+    if (Number.isInteger(sid) && sid > 0) {
+      const sess = db
+        .prepare(`SELECT id, user_id, title, updated_at FROM chat_sessions WHERE id = ?`)
+        .get(sid) as { id: number; user_id: number; title: string; updated_at: number } | undefined
+      if (sess && (isAdmin || Number(sess.user_id) === Number(user.id))) {
+        const msgs = db
+          .prepare(
+            `SELECT role, content, created_at FROM chat_messages
+             WHERE session_id = ? ORDER BY id DESC LIMIT 6`,
+          )
+          .all(sid) as Array<{ role: string; content: string; created_at: number }>
+        return {
+          raw: ref,
+          kind: 'chat',
+          label: `对话录入 · ${String(sess.title || '会话 #' + sid)}`,
+          previewable: false,
+          space_allowed: true,
+          chat_session: {
+            id: Number(sess.id),
+            title: String(sess.title || `会话 #${sid}`),
+            updated_at: Number(sess.updated_at || 0),
+            messages: msgs.reverse().map((m) => ({
+              role: String(m.role || 'user'),
+              content: String(m.content || '').slice(0, 400),
+              created_at: Number(m.created_at || 0),
+            })),
+          },
+        }
+      }
+      return { raw: ref, kind: 'chat', label: '对话录入（仅发起人或管理员可查看原对话）', previewable: false, space_allowed: false }
+    }
+    return { raw: ref, kind: 'chat', label: '对话录入', previewable: false, space_allowed: false }
+  }
+  if (ref.startsWith('quote:')) {
+    return { raw: ref, kind: 'quote', label: '关联报价记录', previewable: false, space_allowed: true }
+  }
+  return { raw: ref, kind: 'other', label: ref, previewable: false, space_allowed: false }
+}
+
+function formatCycleLabel(cycleDays: number | null, periodText: string): string {
+  const p = String(periodText ?? '').trim()
+  if (p) return p
+  if (cycleDays !== null && Number.isFinite(cycleDays) && cycleDays > 0) return `${cycleDays}天`
+  return ''
+}
+
+function formatDateLocal(ms: number): string {
+  if (!Number.isFinite(ms) || ms <= 0) return ''
+  const d = new Date(ms)
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+}
 
 function requireActiveReader(ctx: ApiContext): SessionUserRow {
   const user = ctx.requireUser()
@@ -264,6 +420,308 @@ export function registerProjectTreeRoutes(router: Router, _appCtx: AppContext): 
     const res = archiveProjectTrack(ctx.db, user, projectId, reason, ctx.nowMs())
     if (!res) throw ctx.fail(404, `项目 #${projectId} 不存在`)
     ctx.ok(res)
+  })
+
+  // 1i) 单条历史记录 / 关联合同发票详情（行级报价隔离 + 财务权限门控 + 空间/会话归属校验）
+  router.add('GET', '/api/projects/history-detail', async (ctx) => {
+    ensureProjectTreeSchema(ctx.db)
+    const user = requireActiveReader(ctx)
+    const origin = (ctx.query.get('origin') ?? '').trim().toLowerCase()
+    if (!HISTORY_ORIGINS.has(origin)) throw ctx.fail(400, '不支持的历史记录类型')
+    let id: number
+    try {
+      id = parsePositiveId(ctx.query.get('id') ?? undefined, '记录编号')
+    } catch (err: any) {
+      throw ctx.fail(400, String(err?.message ?? '无效的记录编号'))
+    }
+    const isAdmin = Number(user.is_admin) === 1
+    const canFin = isAdmin || hasFeature(user, 'can_view_finance')
+    const canAllQuotes = isAdmin || hasFeature(user, 'can_view_all_quotes')
+    const checkDept = (deptId: number | null | undefined) => {
+      if (deptId && Number(deptId) > 0 && !isAdmin && !canAccessDepartment(ctx.db, user, Number(deptId))) {
+        throw ctx.fail(403, PERMISSION_DENIED_ERROR)
+      }
+    }
+    const resolveProj = (rawPid: number | null | undefined) => {
+      if (!rawPid || Number(rawPid) <= 0) return { project_id: 0, project_name: '', department_id: null as number | null }
+      const activeId = resolveActiveProjectId(ctx.db, Number(rawPid))
+      const pid = activeId ?? Number(rawPid)
+      const p = ctx.db
+        .prepare(`SELECT id, project_name, department_id FROM project_tracks WHERE id = ?`)
+        .get(pid) as { id: number; project_name: string; department_id: number | null } | undefined
+      return p
+        ? { project_id: Number(p.id), project_name: String(p.project_name || ''), department_id: p.department_id }
+        : { project_id: 0, project_name: '', department_id: null }
+    }
+
+    if (origin === 'entry') {
+      const row = ctx.db
+        .prepare(
+          `SELECT e.*, p.project_name, p.department_id
+           FROM project_quote_entries e
+           JOIN project_tracks p ON p.id = e.project_id
+           WHERE e.id = ?`,
+        )
+        .get(id) as any
+      if (!row) throw ctx.fail(404, `报价记录 #${id} 不存在`)
+      checkDept(row.department_id)
+      if (row.side === 'subcontract' && !canFin) throw ctx.fail(403, PERMISSION_DENIED_ERROR)
+      if (row.side === 'client' && !canAllQuotes && row.created_by !== user.username) {
+        throw ctx.fail(403, PERMISSION_DENIED_ERROR)
+      }
+      let parentEntry: Record<string, any> | null = null
+      if (row.parent_entry_id) {
+        const pr = ctx.db
+          .prepare(
+            `SELECT id, round_no, kind, party_name, amount, created_at, created_by
+             FROM project_quote_entries
+             WHERE id = ? AND project_id = ? AND side = ?`,
+          )
+          .get(Number(row.parent_entry_id), Number(row.project_id), String(row.side)) as any
+        const allowParent = pr && (row.side === 'subcontract' ? canFin : (canAllQuotes || pr.created_by === user.username))
+        if (allowParent) {
+          parentEntry = {
+            id: Number(pr.id),
+            round_no: Number(pr.round_no || 1),
+            kind: String(pr.kind || 'quote'),
+            party_name: String(pr.party_name || ''),
+            amount: round2(Number(pr.amount || 0)),
+            date: formatDateLocal(Number(pr.created_at || 0)),
+          }
+        }
+      }
+      let originQuote: Record<string, any> | null = null
+      if (row.origin_quote_id) {
+        const oq = ctx.db.prepare(`SELECT * FROM quotes WHERE id = ?`).get(Number(row.origin_quote_id)) as any
+        const allowOq =
+          oq &&
+          (oq.quote_side !== 'subcontract' || canFin) &&
+          (canAllQuotes || oq.created_by === user.username)
+        if (allowOq) {
+          const oqSrcInfo = inspectSourceRef(ctx.db, user, oq.source_ref)
+          originQuote = {
+            id: Number(oq.id),
+            customer_name: String(oq.customer_name || ''),
+            project_or_product: String(oq.project_or_product || ''),
+            amount: round2(Number(oq.amount || 0)),
+            tax_note: String(oq.tax_note || ''),
+            quoted_date: String(oq.quoted_date || ''),
+            owner_name: String(oq.owner_name || ''),
+            category: String(oq.category || ''),
+            line_items: safeParseJsonArray(oq.line_items_json),
+            extra_fields: safeParseJsonObject(oq.extra_fields_json),
+            note: String(oq.note || ''),
+            source_ref: oqSrcInfo.raw,
+          }
+        }
+      }
+      const createdAt = Number(row.created_at || 0)
+      const entrySrcInfo = inspectSourceRef(ctx.db, user, row.source_ref)
+      ctx.ok({
+        origin: 'entry',
+        id: Number(row.id),
+        project_id: Number(row.project_id),
+        project_name: String(row.project_name || ''),
+        side: String(row.side || 'client'),
+        kind: String(row.kind || 'quote'),
+        party_name: String(row.party_name || ''),
+        specialty: String(row.specialty || ''),
+        subcontract_type: String(row.subcontract_type || 'company'),
+        agreement_type: String(row.agreement_type || 'none'),
+        round_no: Number(row.round_no || 1),
+        display_round: `R${Number(row.round_no || 1)}`,
+        amount: round2(Number(row.amount || 0)),
+        cycle_days: row.cycle_days === null || row.cycle_days === undefined ? null : Number(row.cycle_days),
+        period_text: String(row.period_text || ''),
+        cycle_label: formatCycleLabel(row.cycle_days ?? null, String(row.period_text || '')),
+        tax_note: String(row.tax_note || ''),
+        is_final: Boolean(row.is_final),
+        parent_entry: parentEntry,
+        origin_quote: originQuote,
+        source_ref: entrySrcInfo.raw,
+        source_info: entrySrcInfo,
+        date: formatDateLocal(createdAt),
+        note: String(row.note || ''),
+        created_by: String(row.created_by || ''),
+        created_at: createdAt,
+        editable: true,
+      })
+      return
+    }
+
+    if (origin === 'quote') {
+      const row = ctx.db.prepare(`SELECT * FROM quotes WHERE id = ?`).get(id) as any
+      if (!row) throw ctx.fail(404, `报价台账记录 #${id} 不存在`)
+      const side = row.quote_side === 'subcontract' ? 'subcontract' : 'client'
+      if (side === 'subcontract' && !canFin) throw ctx.fail(403, PERMISSION_DENIED_ERROR)
+      if (!canAllQuotes && row.created_by !== user.username) throw ctx.fail(403, PERMISSION_DENIED_ERROR)
+      const proj = resolveProj(row.project_id)
+      checkDept(proj.department_id)
+      const canEditInLedger =
+        isAdmin || (hasFeature(user, 'can_edit_ledger') && (canAllQuotes || row.created_by === user.username))
+      const quoteSrcInfo = inspectSourceRef(ctx.db, user, row.source_ref)
+      ctx.ok({
+        origin: 'quote',
+        id: Number(row.id),
+        project_id: proj.project_id,
+        project_name: proj.project_name || String(row.project_or_product || ''),
+        side,
+        kind: 'quote',
+        party_name: String(row.customer_name || ''),
+        customer_name: String(row.customer_name || ''),
+        project_or_product: String(row.project_or_product || ''),
+        amount: round2(Number(row.amount || 0)),
+        tax_note: String(row.tax_note || ''),
+        date: String(row.quoted_date || ''),
+        quoted_date: String(row.quoted_date || ''),
+        owner_name: String(row.owner_name || ''),
+        category: String(row.category || ''),
+        line_items: safeParseJsonArray(row.line_items_json),
+        extra_fields: safeParseJsonObject(row.extra_fields_json),
+        business_fp: String(row.business_fp || ''),
+        source_ref: quoteSrcInfo.raw,
+        source_info: quoteSrcInfo,
+        note: String(row.note || ''),
+        created_by: String(row.created_by || ''),
+        created_at: Number(row.created_at || 0),
+        editable: false,
+        can_edit_in_ledger: canEditInLedger,
+      })
+      return
+    }
+
+    if (origin === 'contract') {
+      if (!canFin) throw ctx.fail(403, PERMISSION_DENIED_ERROR)
+      const row = ctx.db.prepare(`SELECT * FROM contracts WHERE id = ?`).get(id) as any
+      if (!row) throw ctx.fail(404, `合同 #${id} 不存在`)
+      const proj = resolveProj(row.project_id)
+      checkDept(proj.department_id)
+      const msCnt = Number((ctx.db.prepare(`SELECT COUNT(*) AS c FROM contract_milestones WHERE contract_id = ?`).get(id) as any)?.c ?? 0)
+      const invCnt = Number((ctx.db.prepare(`SELECT COUNT(*) AS c FROM invoices WHERE contract_id = ?`).get(id) as any)?.c ?? 0)
+      const paySum = Number((ctx.db.prepare(`SELECT COALESCE(SUM(amount), 0) AS s FROM payments WHERE contract_id = ?`).get(id) as any)?.s ?? 0)
+      const subCnt = Number((ctx.db.prepare(`SELECT COUNT(*) AS c FROM contract_subcontracts WHERE contract_id = ?`).get(id) as any)?.c ?? 0)
+      const contractSrcInfo = inspectSourceRef(ctx.db, user, row.source_ref)
+      ctx.ok({
+        origin: 'contract',
+        id: Number(row.id),
+        project_id: proj.project_id,
+        project_name: String(row.project_name || proj.project_name || ''),
+        side: row.contract_side === 'subcontract' ? 'subcontract' : 'client',
+        contract_no: String(row.contract_no || ''),
+        customer_name: String(row.customer_name || ''),
+        party_name: String(row.customer_name || ''),
+        signing_entity: String(row.signing_entity || ''),
+        amount: round2(Number(row.total_amount || 0)),
+        total_amount: round2(Number(row.total_amount || 0)),
+        date: String(row.sign_date || ''),
+        sign_date: String(row.sign_date || ''),
+        status: String(row.status || 'active'),
+        source_ref: contractSrcInfo.raw,
+        source_info: contractSrcInfo,
+        note: String(row.note || ''),
+        created_by: String(row.created_by || ''),
+        created_at: Number(row.created_at || 0),
+        summary: {
+          milestone_count: msCnt,
+          invoice_count: invCnt,
+          paid_sum: round2(paySum),
+          subcontract_count: subCnt,
+        },
+        editable: false,
+      })
+      return
+    }
+
+    if (origin === 'subcontract') {
+      if (!canFin) throw ctx.fail(403, PERMISSION_DENIED_ERROR)
+      const row = ctx.db
+        .prepare(
+          `SELECT s.*, c.contract_no, c.project_name AS contract_project_name,
+                  c.customer_name AS contract_customer_name, c.project_id AS contract_project_id
+           FROM contract_subcontracts s
+           JOIN contracts c ON c.id = s.contract_id
+           WHERE s.id = ?`,
+        )
+        .get(id) as any
+      if (!row) throw ctx.fail(404, `分包记录 #${id} 不存在`)
+      const proj = resolveProj(row.project_id || row.contract_project_id)
+      checkDept(proj.department_id)
+      const subAmt = round2(Number(row.subcontract_amount || 0))
+      const invAmt = round2(Number(row.invoiced_amount || 0))
+      const createdAt = Number(row.created_at || 0)
+      const subConSrcInfo = inspectSourceRef(ctx.db, user, row.contract_source_ref)
+      const subInvSrcInfo = inspectSourceRef(ctx.db, user, row.invoice_source_ref)
+      ctx.ok({
+        origin: 'subcontract',
+        id: Number(row.id),
+        project_id: proj.project_id,
+        contract_id: Number(row.contract_id),
+        contract_no: String(row.contract_no || ''),
+        contract_project_name: String(row.contract_project_name || ''),
+        contract_customer_name: String(row.contract_customer_name || ''),
+        vendor_name: String(row.vendor_name || ''),
+        party_name: String(row.vendor_name || ''),
+        specialty: String(row.specialty || ''),
+        amount: subAmt,
+        subcontract_amount: subAmt,
+        paid_amount: round2(Number(row.paid_amount || 0)),
+        invoiced_amount: invAmt,
+        missing_invoice_amount: Math.max(0, round2(subAmt - invAmt)),
+        status: String(row.status || 'active'),
+        contract_source_ref: subConSrcInfo.raw,
+        contract_source_info: subConSrcInfo,
+        invoice_source_ref: subInvSrcInfo.raw,
+        invoice_source_info: subInvSrcInfo,
+        source_ref: subConSrcInfo.raw || subInvSrcInfo.raw,
+        date: formatDateLocal(createdAt),
+        note: String(row.note || ''),
+        created_by: String(row.created_by || ''),
+        created_at: createdAt,
+        updated_at: Number(row.updated_at || 0),
+        editable: false,
+      })
+      return
+    }
+
+    // origin === 'invoice'
+    if (!canFin) throw ctx.fail(403, PERMISSION_DENIED_ERROR)
+    const row = ctx.db
+      .prepare(
+        `SELECT i.*, c.contract_no, c.project_name AS contract_project_name, c.project_id AS contract_project_id
+         FROM invoices i
+         LEFT JOIN contracts c ON c.id = i.contract_id
+         WHERE i.id = ?`,
+      )
+      .get(id) as any
+    if (!row) throw ctx.fail(404, `发票 #${id} 不存在`)
+    const proj = resolveProj(row.project_id || row.contract_project_id)
+    checkDept(proj.department_id)
+    const invSrcInfo = inspectSourceRef(ctx.db, user, row.source_ref)
+    ctx.ok({
+      origin: 'invoice',
+      id: Number(row.id),
+      project_id: proj.project_id,
+      contract_id: row.contract_id ? Number(row.contract_id) : null,
+      contract_no: String(row.contract_no || ''),
+      contract_project_name: String(row.contract_project_name || ''),
+      subcontract_id: row.subcontract_id ? Number(row.subcontract_id) : null,
+      invoice_no: String(row.invoice_no || ''),
+      issuer_entity: String(row.issuer_entity || ''),
+      buyer_name: String(row.buyer_name || ''),
+      amount: round2(Number(row.amount || 0)),
+      date: String(row.issue_date || ''),
+      issue_date: String(row.issue_date || ''),
+      invoice_type: String(row.invoice_type || ''),
+      tax_rate: String(row.tax_rate || ''),
+      status: String(row.status || 'valid'),
+      invoice_side: row.invoice_side === 'input' ? 'input' : 'output',
+      source_ref: invSrcInfo.raw,
+      source_info: invSrcInfo,
+      note: String(row.note || ''),
+      created_by: String(row.created_by || ''),
+      created_at: Number(row.created_at || 0),
+      editable: false,
+    })
   })
 
   // 2) 单项目完整 3 级报价树（支持 id 或 projectName 查询）

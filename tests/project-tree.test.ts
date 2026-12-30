@@ -508,3 +508,305 @@ describe('project-tree · HTTP 接口与权限隔离', () => {
     expect(htmlNas).toContain('data-preview-open="nas:2:a.pdf"')
   })
 })
+
+describe('project-tree · 历史记录详情接口与点击查看 UI', () => {
+  it('GET /api/projects/history-detail 返回报价/报价树/合同/分包/发票完整详情并严守权限隔离与来源脱敏', async () => {
+    const { db, adminToken, salesToken, viewerToken, adminUser, salesUser, req } = await setupEnv()
+    const now = Date.now()
+
+    // 创建受限空间（仅 admin 可访问）与公开空间（sales_a 可访问）
+    const spPublic = Number(
+      db.prepare(`SELECT id FROM mount_spaces ORDER BY id ASC LIMIT 1`).get()
+        ? (db.prepare(`SELECT id FROM mount_spaces ORDER BY id ASC LIMIT 1`).get() as any).id
+        : 0,
+    )
+    const spSecret = Number(
+      db
+        .prepare(
+          `INSERT INTO mount_spaces (code, name, host_mount_path, lan_path_prefix, ingest_mode, enabled, created_at)
+           VALUES ('secret_space', '机密空间', '', '\\\\nas\\secret', 'kb_only', 1, ?)`,
+        )
+        .run(now).lastInsertRowid,
+    )
+    db.prepare(`INSERT OR IGNORE INTO user_spaces (user_id, space_id) VALUES (?, ?)`).run(salesUser.id, spPublic)
+    db.prepare(
+      `INSERT INTO kb_documents (space_id, indexed_file_id, title, category, source_path, file_mtime_date, content_md, content_hash, chunk_count, enabled, created_by, updated_at)
+       VALUES (?, NULL, '机密报价原件.pdf', '报价', ?, '2026-12-18', 'secret', 'h-sec', 0, 1, 'admin', ?)`,
+    ).run(spSecret, `nas:${spSecret}:secret/quote.pdf`, now)
+
+    // 1) 用户原话示例：报价台账 quote 记录（含税率、完整占位符说明、明细与扩展字段、NAS 来源）
+    const noteText =
+      '建设单位与报价单位名称在原文中均为占位符【建设单位名称】【报价单位名称】，未填写实际名称；落款处盖章、签字、联系人及日期均为空白，未签章。'
+    const quoteId = Number(
+      db
+        .prepare(
+          `INSERT INTO quotes (customer_name, project_or_product, amount, tax_note, quoted_date, owner_name, source_ref, business_fp, note, category, line_items_json, extra_fields_json, created_by, created_at)
+           VALUES ('姜哥-谢总', '某项目工程报价', 136000, '本报价含税，税率1%', '2026-12-18', 'admin', ?, 'fp-jg', ?, '工程报价', ?, ?, 'admin', ?)`,
+        )
+        .run(
+          `nas:${spSecret}:secret/quote.pdf`,
+          noteText,
+          JSON.stringify([{ name: '建筑设计', qty: 1, unit_price: 136000, amount: 136000 }]),
+          JSON.stringify({ 签章状态: '未签章' }),
+          now,
+        ).lastInsertRowid,
+    )
+    // admin 可看到 NAS 详情与 doc_title、明细、扩展字段
+    const qAdmin = await req('GET', `/api/projects/history-detail?origin=quote&id=${quoteId}`, adminToken)
+    expect(qAdmin.status).toBe(200)
+    expect(qAdmin.json.data.amount).toBe(136000)
+    expect(qAdmin.json.data.date).toBe('2026-12-18')
+    expect(qAdmin.json.data.tax_note).toBe('本报价含税，税率1%')
+    expect(qAdmin.json.data.party_name).toBe('姜哥-谢总')
+    expect(qAdmin.json.data.note).toBe(noteText)
+    expect(qAdmin.json.data.line_items).toHaveLength(1)
+    expect(qAdmin.json.data.extra_fields['签章状态']).toBe('未签章')
+    expect(qAdmin.json.data.source_info.previewable).toBe(true)
+    expect(qAdmin.json.data.source_info.doc_title).toBe('机密报价原件.pdf')
+    expect(qAdmin.json.data.source_info.lan_path).toContain('\\\\nas\\secret')
+
+    // viewer（有 can_view_all_quotes 但无 secret_space 权限）可看报价，但不可泄漏未授权空间路径与文档名
+    const qViewer = await req('GET', `/api/projects/history-detail?origin=quote&id=${quoteId}`, viewerToken)
+    expect(qViewer.status).toBe(200)
+    expect(qViewer.json.data.source_ref).toBe('')
+    expect(qViewer.json.data.source_info.previewable).toBe(false)
+    expect(qViewer.json.data.source_info.space_allowed).toBe(false)
+    expect(qViewer.json.data.source_info.doc_title).toBeUndefined()
+    expect(JSON.stringify(qViewer.json.data)).not.toContain('机密报价原件')
+    expect(JSON.stringify(qViewer.json.data)).not.toContain('secret/quote.pdf')
+
+    // sales_a（无 can_view_all_quotes）不可读取 admin 的报价
+    const qSalesDeny = await req('GET', `/api/projects/history-detail?origin=quote&id=${quoteId}`, salesToken)
+    expect(qSalesDeny.status).toBe(403)
+
+    // 2) chat:<sessionId> 私密会话隔离
+    const adminSessId = Number(
+      db
+        .prepare(`INSERT INTO chat_sessions (user_id, title, updated_at, created_at) VALUES (?, '机密报价会话', ?, ?)`)
+        .run(adminUser.id, now, now).lastInsertRowid,
+    )
+    db.prepare(`INSERT INTO chat_messages (session_id, role, content, created_at) VALUES (?, 'user', '内部底价12万', ?)`).run(
+      adminSessId,
+      now,
+    )
+    const chatQuoteId = Number(
+      db
+        .prepare(
+          `INSERT INTO quotes (customer_name, project_or_product, amount, tax_note, quoted_date, owner_name, source_ref, business_fp, note, created_by, created_at)
+           VALUES ('客户甲', '对话报价项目', 120000, '', '2026-12-19', 'admin', ?, 'fp-chat', '对话录入', 'admin', ?)`,
+        )
+        .run(`chat:${adminSessId}`, now).lastInsertRowid,
+    )
+    const qcAdmin = await req('GET', `/api/projects/history-detail?origin=quote&id=${chatQuoteId}`, adminToken)
+    expect(qcAdmin.status).toBe(200)
+    expect(qcAdmin.json.data.source_info.chat_session?.messages?.[0]?.content).toContain('内部底价12万')
+    const qcViewer = await req('GET', `/api/projects/history-detail?origin=quote&id=${chatQuoteId}`, viewerToken)
+    expect(qcViewer.status).toBe(200)
+    expect(qcViewer.json.data.source_info.chat_session).toBeUndefined()
+    expect(JSON.stringify(qcViewer.json.data)).not.toContain('内部底价12万')
+
+    // 3) entry / contract / subcontract / invoice 详情与权限门控
+    const e1 = addProjectQuoteEntry(
+      db,
+      { project_name: '详情测试项目', side: 'client', kind: 'quote', party_name: '甲方乙', amount: 200000, cycle_days: 30 },
+      'admin',
+      now,
+    )
+    const eSub = addProjectQuoteEntry(
+      db,
+      { project_id: e1.project_id, side: 'subcontract', kind: 'quote', party_name: '分包丙', amount: 80000, specialty: '结构' },
+      'admin',
+      now + 1000,
+    )
+    const e2 = addProjectQuoteEntry(
+      db,
+      { project_id: e1.project_id, side: 'client', kind: 'revision', party_name: '甲方乙', amount: 190000, parent_entry_id: eSub.id },
+      'sales_a',
+      now + 2000,
+    )
+    // sales_a 的 client entry 即使被伪造 parent_entry_id 指向分包记录也不应泄漏 parent_entry
+    const eSalesSelf = await req('GET', `/api/projects/history-detail?origin=entry&id=${e2.id}`, salesToken)
+    expect(eSalesSelf.status).toBe(200)
+    expect(eSalesSelf.json.data.parent_entry).toBeNull()
+    const eSubDeny = await req('GET', `/api/projects/history-detail?origin=entry&id=${eSub.id}`, salesToken)
+    expect(eSubDeny.status).toBe(403)
+
+    const cid = Number(
+      db
+        .prepare(
+          `INSERT INTO contracts (contract_no, customer_name, project_name, signing_entity, total_amount, sign_date, status, source_ref, file_hash, note, project_id, created_by, created_at)
+           VALUES ('HT-DET-01', '甲方乙', '详情测试项目', '我司', 190000, '2026-12-20', 'active', '', '', '正式合同备注', ?, 'admin', ?)`,
+        )
+        .run(e1.project_id, now).lastInsertRowid,
+    )
+    const subId = Number(
+      db
+        .prepare(
+          `INSERT INTO contract_subcontracts (contract_id, vendor_name, specialty, subcontract_amount, paid_amount, invoiced_amount, status, contract_source_ref, invoice_source_ref, note, project_id, created_by, created_at, updated_at)
+           VALUES (?, '分包丙', '结构', 80000, 30000, 50000, 'active', ?, '', '分包备注', ?, 'admin', ?, ?)`,
+        )
+        .run(cid, `nas:${spSecret}:secret/sub.pdf`, e1.project_id, now, now).lastInsertRowid,
+    )
+    const invId = Number(
+      db
+        .prepare(
+          `INSERT INTO invoices (contract_id, invoice_no, issuer_entity, buyer_name, amount, issue_date, invoice_type, tax_rate, status, source_ref, file_hash, note, project_id, invoice_side, created_by, created_at)
+           VALUES (?, 'FP-DET-01', '我司', '甲方乙', 100000, '2026-12-21', '专用发票', '6%', 'valid', '', '', '首期发票', ?, 'output', 'admin', ?)`,
+        )
+        .run(cid, e1.project_id, now).lastInsertRowid,
+    )
+
+    expect((await req('GET', `/api/projects/history-detail?origin=contract&id=${cid}`, salesToken)).status).toBe(403)
+    expect((await req('GET', `/api/projects/history-detail?origin=subcontract&id=${subId}`, salesToken)).status).toBe(403)
+    expect((await req('GET', `/api/projects/history-detail?origin=invoice&id=${invId}`, salesToken)).status).toBe(403)
+
+    const cDet = await req('GET', `/api/projects/history-detail?origin=contract&id=${cid}`, adminToken)
+    expect(cDet.status).toBe(200)
+    expect(cDet.json.data.summary.subcontract_count).toBe(1)
+    expect(cDet.json.data.summary.invoice_count).toBe(1)
+
+    const sDet = await req('GET', `/api/projects/history-detail?origin=subcontract&id=${subId}`, adminToken)
+    expect(sDet.status).toBe(200)
+    expect(sDet.json.data.missing_invoice_amount).toBe(30000)
+
+    const iDet = await req('GET', `/api/projects/history-detail?origin=invoice&id=${invId}`, adminToken)
+    expect(iDet.status).toBe(200)
+    expect(iDet.json.data.invoice_no).toBe('FP-DET-01')
+    expect(iDet.json.data.tax_rate).toBe('6%')
+
+    // 参数与不存在校验
+    expect((await req('GET', '/api/projects/history-detail?origin=unknown&id=1', adminToken)).status).toBe(400)
+    expect((await req('GET', '/api/projects/history-detail?origin=quote&id=abc', adminToken)).status).toBe(400)
+    expect((await req('GET', '/api/projects/history-detail?origin=quote&id=999999', adminToken)).status).toBe(404)
+  })
+
+  it('project-tree UI 文件满足 ≤300 行红线，时间线历史记录与关联单据均支持点击与键盘查看详情', async () => {
+    const uiFiles = ['project-tree.ts', 'project-tree-detail.ts', 'project-tree-link.ts']
+    for (const f of uiFiles) {
+      const content = readFileSync(join(process.cwd(), 'src', 'ui', 'views', f), 'utf8')
+      expect(content.split(/\r?\n/).length, `${f} 超过 300 行`).toBeLessThanOrEqual(300)
+    }
+
+    const ptMod = await import('../src/ui/views/project-tree.js')
+    const ptlMod = await import('../src/ui/views/project-tree-link.js')
+
+    let modalTitle = ''
+    let modalEl: any = null
+    const apiCalls: string[] = []
+    const styleEls: Record<string, any> = {}
+    const fakeDoc: any = {
+      getElementById: (id: string) => styleEls[id] || null,
+      createElement: () => ({ id: '', textContent: '', setAttribute: () => {} }),
+      head: { appendChild: (el: any) => { if (el.id) styleEls[el.id] = el } },
+      body: { contains: (el: any) => el === modalEl },
+      addEventListener: () => {},
+    }
+    const sandbox: any = {
+      window: {},
+      document: fakeDoc,
+      encodeURIComponent,
+      JSON,
+      Object,
+      Array,
+      Number,
+      String,
+      Boolean,
+      Math,
+      Date,
+      isFinite,
+      setTimeout,
+      clearTimeout,
+    }
+    sandbox.window.TV = {
+      esc: (v: any) =>
+        String(v ?? '')
+          .replace(/&/g, '&amp;')
+          .replace(/</g, '&lt;')
+          .replace(/>/g, '&gt;')
+          .replace(/"/g, '&quot;'),
+      can: (k: string) => k === 'is_admin' || k === 'can_edit_ledger' || k === 'can_view_finance',
+      canDownload: () => true,
+      state: { spaces: [] },
+      fpExt: {
+        isPreviewableRef: (ref: string) => /^(nas:|blob:|output:)/.test(String(ref || '').trim()),
+        previewUrl: (ref: string, dl: boolean) => `/api/files/preview?source_ref=${encodeURIComponent(ref)}${dl ? '&download=1' : ''}`,
+      },
+      modal: (title: string, html: string) => {
+        modalTitle = title
+        modalEl = { innerHTML: html, onclick: null }
+        return modalEl
+      },
+      closeModal: () => { modalEl = null },
+      toast: () => {},
+      api: async (method: string, url: string) => {
+        apiCalls.push(`${method} ${url}`)
+        return {
+          origin: 'quote',
+          id: 42,
+          party_name: '姜哥-谢总',
+          project_or_product: '某项目工程报价',
+          amount: 136000,
+          date: '2026-12-18',
+          tax_note: '本报价含税，税率1%',
+          note: '建设单位与报价单位名称在原文中均为占位符【建设单位名称】【报价单位名称】，未填写实际名称；落款处盖章、签字、联系人及日期均为空白，未签章。',
+          source_ref: '',
+          source_info: { raw: '', kind: 'none', label: '无来源附件', previewable: false, space_allowed: false },
+          can_edit_in_ledger: true,
+        }
+      },
+    }
+    vm.createContext(sandbox)
+    vm.runInContext(ptMod.projectTreeJs, sandbox)
+    vm.runInContext(ptlMod.projectTreeLinkJs, sandbox)
+
+    const TV = sandbox.window.TV
+    expect(TV.projectTreeDetail).toBeTruthy()
+
+    // 渲染关联单据 HTML：合同与发票均可点击且带键盘可访问属性
+    const linkedHtml = TV.projectTreeLink.linkedFinanceHtml({
+      can_view_finance: true,
+      linked_contracts: [{ id: 7, contract_no: 'HT-07', project_name: '测试', customer_name: '甲方', contract_side: 'client', total_amount: 50000 }],
+      linked_invoices: [{ id: 9, invoice_no: 'FP-09', issuer_entity: '我司', buyer_name: '甲方', amount: 10000, status: 'valid', invoice_side: 'output' }],
+    })
+    expect(linkedHtml).toContain('data-pt-item-origin="contract" data-pt-item-id="7"')
+    expect(linkedHtml).toContain('data-pt-item-origin="invoice" data-pt-item-id="9"')
+    expect(linkedHtml).toContain('role="button" tabindex="0"')
+
+    // 点击 R1 报价台账记录打开详情弹层并拉取 /api/projects/history-detail
+    const quoteSnap = {
+      id: 42,
+      origin: 'quote',
+      side: 'client',
+      kind: 'quote',
+      display_round: 'R1',
+      amount: 136000,
+      date: '2026-12-18',
+      tax_note: '本报价含税，税率1%',
+      party_name: '姜哥-谢总',
+      note: '建设单位与报价单位名称在原文中均为占位符【建设单位名称】【报价单位名称】，未填写实际名称；落款处盖章、签字、联系人及日期均为空白，未签章。',
+    }
+    TV.projectTreeDetail.remember('quote', 42, quoteSnap)
+    const fakeContainer: any = { onkeydown: null }
+    TV.projectTreeDetail.bindContainer(fakeContainer)
+    expect(typeof fakeContainer.onkeydown).toBe('function')
+
+    let prevented = false
+    fakeContainer.onkeydown({
+      key: 'Enter',
+      preventDefault: () => { prevented = true },
+      target: { getAttribute: (n: string) => (n === 'data-pt-item-origin' ? 'quote' : n === 'data-pt-item-id' ? '42' : null) },
+    })
+    expect(prevented).toBe(true)
+    expect(modalTitle).toContain('R1')
+    expect(modalEl.innerHTML).toContain('¥136,000.00')
+    expect(modalEl.innerHTML).toContain('本报价含税，税率1%')
+    expect(modalEl.innerHTML).toContain('姜哥-谢总')
+    expect(modalEl.innerHTML).toContain('【建设单位名称】【报价单位名称】')
+
+    await new Promise((r) => setTimeout(r, 10))
+    expect(apiCalls).toEqual(['GET /api/projects/history-detail?origin=quote&id=42'])
+    expect(modalEl.innerHTML).toContain('某项目工程报价')
+    expect(modalEl.innerHTML).toContain('暂无关联原件或来源附件')
+    expect(modalEl.innerHTML).toContain('前往报价台账')
+  })
+})

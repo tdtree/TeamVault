@@ -275,9 +275,8 @@ function linkedFinanceHtml(tree){
     h += '<div class="tv-muted" style="font-size:11px;margin:2px 0">合同</div>'
       + cons.map(function(c){
           var isSub = c.contract_side === 'subcontract';
-          return '<div class="tv-row" style="gap:6px;padding:3px 0;font-size:12px"><span class="tv-badge ' + (isSub ? 'amber' : 'blue') + '">' + (isSub ? '分包合同' : '甲方合同') + '</span>'
-            + '<b>' + esc(c.contract_no || c.project_name || ('#' + c.id)) + '</b><span class="tv-muted">' + esc(c.customer_name || '') + '</span>'
-            + '<span style="flex:1"></span><span class="tv-num">' + ptlMoney(c.total_amount) + '</span></div>';
+          if(TV.projectTreeDetail && TV.projectTreeDetail.remember) TV.projectTreeDetail.remember('contract', c.id, c);
+          return '<div class="tv-row tv-pt-tl-click tv-pt-link-row" role="button" tabindex="0" data-pt-item-origin="contract" data-pt-item-id="' + esc(c.id) + '" style="gap:6px;font-size:12px" title="点击查看合同详情"><span class="tv-badge ' + (isSub ? 'amber' : 'blue') + '">' + (isSub ? '分包合同' : '甲方合同') + '</span><b>' + esc(c.contract_no || c.project_name || ('#' + c.id)) + '</b><span class="tv-muted">' + esc(c.customer_name || '') + '</span><span style="flex:1"></span><span class="tv-num">' + ptlMoney(c.total_amount) + '</span><span class="tv-pt-tl-hint">详情</span></div>';
         }).join('');
   }
   if(invs.length){
@@ -285,9 +284,8 @@ function linkedFinanceHtml(tree){
       + invs.map(function(inv){
           var isIn = inv.invoice_side === 'input';
           var stTxt = inv.status === 'voided' ? '（作废）' : (inv.status === 'red_offset' ? '（红冲）' : '');
-          return '<div class="tv-row" style="gap:6px;padding:3px 0;font-size:12px"><span class="tv-badge ' + (isIn ? 'amber' : 'green') + '">' + (isIn ? '进项分包' : '销项发票') + '</span>'
-            + '<b>' + esc(inv.invoice_no || ('#' + inv.id)) + esc(stTxt) + '</b><span class="tv-muted">' + esc(inv.issuer_entity || '') + ' → ' + esc(inv.buyer_name || '') + '</span>'
-            + '<span style="flex:1"></span><span class="tv-num">' + ptlMoney(inv.amount) + '</span></div>';
+          if(TV.projectTreeDetail && TV.projectTreeDetail.remember) TV.projectTreeDetail.remember('invoice', inv.id, inv);
+          return '<div class="tv-row tv-pt-tl-click tv-pt-link-row" role="button" tabindex="0" data-pt-item-origin="invoice" data-pt-item-id="' + esc(inv.id) + '" style="gap:6px;font-size:12px" title="点击查看发票详情"><span class="tv-badge ' + (isIn ? 'amber' : 'green') + '">' + (isIn ? '进项分包' : '销项发票') + '</span><b>' + esc(inv.invoice_no || ('#' + inv.id)) + esc(stTxt) + '</b><span class="tv-muted">' + esc(inv.issuer_entity || '') + ' → ' + esc(inv.buyer_name || '') + '</span><span style="flex:1"></span><span class="tv-num">' + ptlMoney(inv.amount) + '</span><span class="tv-pt-tl-hint">详情</span></div>';
         }).join('');
   }
   return h + '</div></details>';
