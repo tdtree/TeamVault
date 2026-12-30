@@ -100,6 +100,8 @@ export interface ChatSendInput {
   dataDir?: string
   /** 对话模式：strict_kb 严格知识库（默认）/ general_office 通用办公 / auto 自动 */
   chatMode?: ChatMode
+  /** 首页输入模式：auto 智能识别（默认）/ entry 记一笔（强约束入账草稿）/ query 查一下（硬禁止任何写入） */
+  inputMode?: InputMode
   /** 当前部门（用于注入部门记忆与记忆更新建议卡） */
   departmentId?: number | null
   /** 当前部门名称（用于 Draft 自动兜底补全，如 业务部） */
@@ -118,6 +120,17 @@ export interface ChatSendInput {
 export type ChatMode = 'strict_kb' | 'general_office' | 'auto'
 
 export const CHAT_MODES: ChatMode[] = ['strict_kb', 'general_office', 'auto']
+
+export type InputMode = 'auto' | 'entry' | 'query'
+
+export const INPUT_MODES: InputMode[] = ['auto', 'entry', 'query']
+
+export function normalizeInputMode(raw: unknown): InputMode {
+  const v = String(raw ?? '').trim().toLowerCase()
+  if (v === 'entry') return 'entry'
+  if (v === 'query') return 'query'
+  return 'auto'
+}
 
 /** 严格模式无依据时的确定性拒答（不让模型编造） */
 export const NO_EVIDENCE_REFUSAL = '未在已授权的知识库或台账中找到依据，为避免编造已拒绝作答。'
@@ -1648,6 +1661,10 @@ const FINAL_DEAL_INTENT_RE =
 const RECORD_INTO_RE =
   /(记录进去|记进去|录进去|写进去|填进去|补录进|更新进|更新到|记到.{0,8}里|记录一下|记一下|记下来|登记|录入|补录|追加|更新.{0,6}价)/
 const PROJECT_SUB_QUOTE_RE = /(分包[报单]?价|委外[报单]?价|外包[报单]?价|分包费用|分包给)/
+const SUBCONTRACT_INDIVIDUAL_RE = /(委外|个人分包|外请|画图人员)/
+const SUBCONTRACT_ENTRY_RE = /(分包|委外|外包|个人分包|外请|画图人员)/
+const PROJECT_ENTRY_NON_QUOTE_RE = /(发票|开票|进项票|销项票|回款|收款|付款|到账)/
+const SPECIALTY_RE = /(建筑|结构|机电|暖通|给排水|电气|幕墙|景观|预算|室内|照明|造价|施工图|方案)/
 const PROJECT_CLIENT_QUOTE_RE = /(报给甲方|给甲方的?报价|甲方报价|报给客户|客户报价)/
 const PROJECT_TREE_QUERY_RE =
   /(报价树|分包报价|分包多少钱|分包总价|分包费用|最终成交价|成交价是多少|毛利|多轮报价)/
@@ -1671,9 +1688,19 @@ interface ParsedProjectQuoteUpdate {
   tax_note: string
   party_name: string
   specialty: string
+  subcontract_type?: 'individual'
+  agreement_type?: 'agreement' | 'contract' | 'none'
 }
 
-function parseQuoteAmount(text: string): number | null {
+function parseAgreementType(text: string): 'agreement' | 'contract' | 'none' | '' {
+  const t = String(text ?? '')
+  if (/(协定|口头|协议)/.test(t)) return 'agreement'
+  if (/(无合同|没签合同|没有合同|未签合同)/.test(t)) return 'none'
+  if (/(签合同|有合同|已签合同|正式合同)/.test(t)) return 'contract'
+  return ''
+}
+
+function parseQuoteAmount(text: string, allowBareNumber = false): number | null {
   const s = String(text ?? '').replace(/[,，]/g, '')
   const wan = /(\d+(?:\.\d+)?)\s*万(?:元)?/.exec(s)
   if (wan) {
@@ -1689,6 +1716,13 @@ function parseQuoteAmount(text: string): number | null {
   if (bare) {
     const n = Number(bare[1])
     if (Number.isFinite(n) && n >= 0) return Math.round(n * 100) / 100
+  }
+  if (allowBareNumber) {
+    const stand = /(?:^|[\s，,；;])(\d{3,}(?:\.\d+)?)(?!\s*(?:年|天|日|周|月|号|期|轮|%|-|\/))(?=$|[\s，,。；;])/.exec(s)
+    if (stand) {
+      const n = Number(stand[1])
+      if (Number.isFinite(n) && n >= 0) return Math.round(n * 100) / 100
+    }
   }
   return null
 }
@@ -1709,34 +1743,56 @@ function parseQuoteTaxNote(text: string): string {
   return m ? m[1].replace(/\s+/g, '') : ''
 }
 
-function parseProjectQuoteUpdateIntent(text: string): ParsedProjectQuoteUpdate | null {
+function parseProjectQuoteUpdateIntent(text: string, forceEntry = false): ParsedProjectQuoteUpdate | null {
   const t = String(text ?? '').trim()
   if (!t) return null
   const isFinal = FINAL_DEAL_INTENT_RE.test(t)
   const isRecord = RECORD_INTO_RE.test(t)
   const isSub = PROJECT_SUB_QUOTE_RE.test(t)
+  const isSubEntry = SUBCONTRACT_ENTRY_RE.test(t)
   const isClient = PROJECT_CLIENT_QUOTE_RE.test(t)
-  const isPureQuery = /(多少|是多少|几轮|有哪些|哪些|查一下|查询|看一下|列出|汇总|统计|[？?]$)/.test(t) && !isRecord
-  if (isPureQuery) return null
-  if (!((isFinal && (isRecord || parseQuoteAmount(t) !== null || t.includes('把甲方'))) || (isRecord && (isSub || isClient)))) {
-    return null
+  if (forceEntry) {
+    const matchedEntry =
+      isFinal ||
+      isSub ||
+      isClient ||
+      (isSubEntry && !PROJECT_ENTRY_NON_QUOTE_RE.test(t))
+    if (!matchedEntry) return null
+  } else {
+    const isPureQuery = /(多少|是多少|几轮|有哪些|哪些|查一下|查询|看一下|列出|汇总|统计|[？?]$)/.test(t) && !isRecord
+    if (isPureQuery) return null
+    if (!((isFinal && (isRecord || parseQuoteAmount(t) !== null || t.includes('把甲方'))) || (isRecord && (isSub || isClient)))) {
+      return null
+    }
   }
-  const side: 'client' | 'subcontract' = isSub && !isFinal ? 'subcontract' : 'client'
+  const side: 'client' | 'subcontract' = (isSub || (forceEntry && isSubEntry)) && !isFinal ? 'subcontract' : 'client'
   const kind: 'quote' | 'revision' | 'final_deal' = isFinal
     ? 'final_deal'
     : /(修改|调整|改价|重新报价|修订|第[一二三四五六七八九十\d]+轮|[二三四五]轮)/.test(t)
       ? 'revision'
       : 'quote'
-  const amount = parseQuoteAmount(t)
+  const amount = parseQuoteAmount(t, forceEntry)
   const cycle = parseQuoteCycle(t)
   const tax_note = parseQuoteTaxNote(t)
   let party_name = ''
   if (side === 'subcontract') {
-    const pm = /(?:分包给|委外给|外包给)\s*([^\s，,。：:]+)/.exec(t)
-    if (pm) party_name = pm[1].trim()
+    const baseT = t.replace(/^(?:请|帮我|麻烦)\s*/, '').replace(/^(?:记一笔|记录一下|记一下|录入|登记)\s*[:：]?\s*/, '')
+    const pm = /(?:分包给|委外给|外包给|外请)\s*([^\s，,。：:]+)/.exec(baseT)
+    if (pm && !/^(画图人员|个人|设计人员|人员)/.test(pm[1].trim())) {
+      party_name = pm[1].trim()
+    } else {
+      const pBefore = /(?:^|[\s，,])([\u4e00-\u9fa5A-Za-z0-9]{2,12})(?=\s*(?:委外|个人分包|外请|画图人员|分包|外包))/.exec(baseT)
+      if (pBefore && !/(项目|工程|改造|园区|大厦|中心|医院|学校|广场|道路|桥梁)$/.test(pBefore[1])) {
+        party_name = pBefore[1].trim()
+      } else {
+        const pRole = /(?:^|[\s，,])([\u4e00-\u9fa5]{1,3}(?:工|总|师|师傅|老板|先生|女士))(?=[\s，,。]|$)/.exec(baseT)
+        if (pRole) party_name = pRole[1].trim()
+      }
+    }
   }
-  const specM = /(建筑|结构|机电|暖通|给排水|电气|幕墙|景观|室内|照明|造价|施工图|方案)/.exec(t)
-  return {
+  const specM = SPECIALTY_RE.exec(t)
+  const agreement = parseAgreementType(t)
+  const result: ParsedProjectQuoteUpdate = {
     side,
     kind,
     amount,
@@ -1746,6 +1802,13 @@ function parseProjectQuoteUpdateIntent(text: string): ParsedProjectQuoteUpdate |
     party_name,
     specialty: side === 'subcontract' && specM ? specM[1] : '',
   }
+  if (side === 'subcontract' && SUBCONTRACT_INDIVIDUAL_RE.test(t)) {
+    result.subcontract_type = 'individual'
+  }
+  if (agreement) {
+    result.agreement_type = agreement
+  }
+  return result
 }
 
 function buildProjectQuoteConfirmCard(payload: Record<string, any>): ChatCard {
@@ -1780,12 +1843,25 @@ function buildProjectQuoteConfirmCard(payload: Record<string, any>): ChatCard {
   }
 }
 
-function extractFallbackProjectName(text: string): string {
-  const cleaned = String(text ?? '')
+function extractFallbackProjectName(
+  text: string,
+  partyName = '',
+  side: 'client' | 'subcontract' = 'client',
+): string {
+  let cleaned = String(text ?? '')
     .replace(/^(?:请|帮我|麻烦)\s*/, '')
-    .replace(/\s*(?:把)?(?:甲方)?(?:最终[成报]?交?价|最终价格|成交价|定标价|中标价|分包报价|报给甲方).*$/i, '')
+    .replace(/^(?:记一笔|记录一下|记一下|录入|登记)\s*[:：]?\s*/, '')
+    .replace(/\s*(?:把)?(?:甲方)?(?:最终[成报]?交?价|最终价格|成交价|定标价|中标价|分包报价|委外报价|外包报价|分包给|委外给|外包给|报给甲方).*$/i, '')
     .replace(/[，,。：:\s]+$/g, '')
     .trim()
+  if (side === 'subcontract') {
+    cleaned = cleaned.replace(/\s*(?:委外|个人分包|外请|画图人员|分包|外包).*$/, '').trim()
+    if (partyName) {
+      if (cleaned === partyName) return ''
+      const escaped = partyName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+      cleaned = cleaned.replace(new RegExp(`\\s*${escaped}$`), '').trim()
+    }
+  }
   return cleaned.length >= 2 && cleaned.length <= 40 ? cleaned : ''
 }
 
@@ -1888,7 +1964,7 @@ function heuristicRoute(question: string): HeuristicRoute {
   // 4) 报价树 / 分包报价 / 最终成交价查询
   if (PROJECT_TREE_QUERY_RE.test(q)) {
     const cleaned = q
-      .replace(/(帮我|请|查一下|查询|看一下|看看|报价树|分包报价|分包多少钱|分包总价|分包费用|最终成交价|成交价是多少|毛利|多轮报价|是多少|多少钱|情况)/g, ' ')
+      .replace(/(帮我|请|记一笔|查一下|查询|看一下|看看|报价树|分包报价|分包多少钱|分包总价|分包费用|最终成交价|成交价是多少|毛利|多轮报价|是多少|多少钱|情况)/g, ' ')
       .replace(/\s+/g, ' ')
       .trim()
     return { tool: 'get_project_tree', args: cleaned ? { search: cleaned } : {} }
@@ -2120,6 +2196,7 @@ export async function handleChatSend(input: ChatSendInput): Promise<ChatSendResu
   const userContent = rawMessage || (file ? `上传文件：${file.filename}` : '')
 
   const chatMode = normalizeChatMode(input.chatMode)
+  const inputMode = normalizeInputMode(input.inputMode)
   const departmentId =
     typeof input.departmentId === 'number' && Number.isInteger(input.departmentId) && input.departmentId > 0
       ? input.departmentId
@@ -2379,6 +2456,12 @@ export async function handleChatSend(input: ChatSendInput): Promise<ChatSendResu
 
   // ---------- 分支 A：上传文件（聊天回形针） ----------
   if (file) {
+    if (inputMode === 'query') {
+      const reply = '当前为「查一下」模式，不会提取或写入台账草稿。如需识别并录入该附件，请切换为「记一笔」或「智能识别」后再发送。'
+      emit('meta', { sessionId, citations: [], cards: [] })
+      emit('delta', { text: reply })
+      return finish(reply, { citations: [], cards: [], draft: null })
+    }
     let ingestResult
     try {
       ingestResult = await ingestFileBuffer(
@@ -2454,7 +2537,7 @@ export async function handleChatSend(input: ChatSendInput): Promise<ChatSendResu
 
   // 部门记忆迭代建议（HITL：只出 Diff 卡，绝不自动写 MEMORY.md）
   const memoryIntent = detectMemoryUpdateIntent(userContent)
-  if (deptMemory && departmentId && memoryIntent.isUpdate) {
+  if (inputMode === 'auto' && deptMemory && departmentId && memoryIntent.isUpdate) {
     const proposal = proposeMemoryUpdate(deptMemory.contentMd, memoryIntent.fact)
     const diffLines = computeLineDiff(deptMemory.contentMd, proposal.proposedMd)
     const memoryCard = {
@@ -2474,8 +2557,8 @@ export async function handleChatSend(input: ChatSendInput): Promise<ChatSendResu
     return finish(reply, { citations: [], cards: [memoryCard] })
   }
 
-  // ---------- 活跃 Pending Draft 控制指令（确认入库 / 取消草稿） ----------
-  if (activePending) {
+  // ---------- 活跃 Pending Draft 控制指令（确认入库 / 取消草稿；「查一下」模式硬禁止） ----------
+  if (inputMode !== 'query' && activePending) {
     const ctrl = detectDraftControlAction(userContent)
     if (ctrl === 'cancel') {
       clearPendingDraft(db, sessionId)
@@ -2591,13 +2674,13 @@ export async function handleChatSend(input: ChatSendInput): Promise<ChatSendResu
     }
     const matches: MatchedRecordedProject[] = findMatchingRecordedProjects(db, userContent, user, { limit: 5 })
     const top = matches[0]
-    const fallbackName = extractFallbackProjectName(userContent)
+    const fallbackName = extractFallbackProjectName(userContent, parsed.party_name, parsed.side)
     const projectName = top?.project_name || fallbackName
     const projectId = top?.project_id || 0
     const existingTree = projectName
       ? getProjectTree(db, user, projectId > 0 ? { projectId } : { projectName })
       : null
-    const payload = {
+    const payload: Record<string, any> = {
       session_id: sessionId,
       project_id: projectId,
       project_name: projectName,
@@ -2605,6 +2688,8 @@ export async function handleChatSend(input: ChatSendInput): Promise<ChatSendResu
       kind: parsed.kind,
       party_name: parsed.party_name || top?.client_name || (parsed.side === 'client' ? '甲方' : ''),
       specialty: parsed.specialty,
+      ...(parsed.subcontract_type ? { subcontract_type: parsed.subcontract_type } : {}),
+      ...(parsed.agreement_type ? { agreement_type: parsed.agreement_type } : {}),
       amount: parsed.amount,
       cycle_days: parsed.cycle_days,
       period_text: parsed.period_text,
@@ -2659,14 +2744,21 @@ export async function handleChatSend(input: ChatSendInput): Promise<ChatSendResu
     } else {
       lines.push(`待写入：${parsed.side === 'subcontract' ? '分包' : '甲方'}${parsed.kind === 'final_deal' ? '最终成交价' : '报价'} ${fmtAmount(parsed.amount)} 元${parsed.period_text ? `（周期 ${parsed.period_text}）` : ''}。请点击卡片「确认写入报价树」或直接回复「确认」。`)
     }
+    const metaTags: string[] = []
+    if (parsed.subcontract_type === 'individual') metaTags.push('个人委外')
+    if (parsed.specialty) metaTags.push(`${parsed.specialty}专业`)
+    if (parsed.agreement_type === 'agreement') metaTags.push('口头/协定')
+    else if (parsed.agreement_type === 'contract') metaTags.push('有合同')
+    else if (parsed.agreement_type === 'none') metaTags.push('无合同')
+    if (metaTags.length > 0) lines.push(`已识别属性：${metaTags.join(' · ')}。`)
     const reply = lines.join('\n')
     emit('meta', { sessionId, citations: [], cards: [card] })
     emit('delta', { text: reply })
     return finish(reply, { citations: [], cards: [card], pending_draft: pendingState })
   }
 
-  // 若正在续填 project_quote_entry，优先合并金额/周期/税率/对象
-  if (activePending && activePending.draft_type === 'project_quote_entry' && looksLikeDraftSupplement(userContent, activePending)) {
+  // 若正在续填 project_quote_entry，优先合并金额/周期/税率/对象（「查一下」模式硬禁止）
+  if (inputMode !== 'query' && activePending && activePending.draft_type === 'project_quote_entry' && looksLikeDraftSupplement(userContent, activePending)) {
     const prev: Record<string, any> = activePending.fields || {}
     const parsedAmt = parseQuoteAmount(userContent) ?? (() => {
       const bare = /^\s*(\d+(?:\.\d+)?)\s*$/.exec(userContent)
@@ -2720,15 +2812,16 @@ export async function handleChatSend(input: ChatSendInput): Promise<ChatSendResu
     return finish(reply, { citations: [], cards: [card], pending_draft: nextPending })
   }
 
-  // 直接拦截「<项目名> 把甲方最终价格记录进去」等项目报价树更新，绝不误走 search_kb
-  const pqUpdateIntent = parseProjectQuoteUpdateIntent(userContent)
+  // 直接拦截「<项目名> 把甲方最终价格记录进去」等项目报价树更新，绝不误走 search_kb（「查一下」模式硬禁止）
+  const pqUpdateIntent =
+    inputMode === 'query' ? null : parseProjectQuoteUpdateIntent(userContent, inputMode === 'entry')
   if (pqUpdateIntent) {
     return handleProjectQuoteUpdateFlow(pqUpdateIntent)
   }
 
-  // 通用办公模式：若用户正在续填草稿则优先续填，否则直接调用通用助手
-  if (chatMode === 'general_office') {
-    if (activePending && looksLikeDraftSupplement(userContent, activePending)) {
+  // 通用办公模式：若用户正在续填草稿则优先续填，否则直接调用通用助手（「记一笔」模式强约束走录入草稿）
+  if (chatMode === 'general_office' && inputMode !== 'entry') {
+    if (inputMode !== 'query' && activePending && looksLikeDraftSupplement(userContent, activePending)) {
       const updated = await applyDraftSupplement(
         db,
         { pending: activePending, newMessage: userContent, department: departmentName },
@@ -2776,75 +2869,99 @@ export async function handleChatSend(input: ChatSendInput): Promise<ChatSendResu
   let routerReply = ''
   let routerUsed = false
 
-  if (llmReady) {
-    try {
-      const messages = buildRouterMessages({
-        question: userContent,
-        history,
-        today,
-        pendingDraft: activePending
-          ? {
-              draft_type: activePending.draft_type,
-              status: activePending.status,
-              missing_fields: activePending.missing_fields,
-              summary: activePending.summary,
-            }
-          : null,
-      })
-      // 路由决策步限制输出长度，适配慢响应网关（约 2s 延迟）并加速返回
-      const raw = await llm.chat(messages, { temperature: 0, maxTokens: 256 })
-      const parsed: any = parseJsonLoose(raw)
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        routerUsed = true
-        const it = String(parsed.intent ?? '').trim().toLowerCase()
-        if (
-          it === 'ingest' ||
-          it === 'draft_update' ||
-          it === 'agent_task' ||
-          it === 'query' ||
-          it === 'smalltalk' ||
-          it === 'reject'
-        ) {
-          intent = it
-        }
-        if (typeof parsed.tool === 'string') routerTool = parsed.tool.trim()
-        if (parsed.args && typeof parsed.args === 'object' && !Array.isArray(parsed.args)) {
-          routerArgs = parsed.args as Record<string, any>
-        }
-        if (typeof parsed.reply === 'string') routerReply = parsed.reply.trim()
-      }
-    } catch {
-      routerUsed = false
-    }
-  }
-
-  if (!routerUsed) {
-    if (activePending && looksLikeDraftSupplement(userContent, activePending)) {
-      intent = 'draft_update'
-    } else if (detectIngestIntent(userContent)) {
-      intent = 'ingest'
-    } else if (detectAgentTaskIntent(userContent)) {
-      intent = 'agent_task'
-    } else {
-      intent = 'query'
-      const route = heuristicRoute(userContent)
-      routerTool = route.tool
-      routerArgs = route.args
-    }
+  if (inputMode === 'entry') {
+    // 强约束「记一笔」：绝不走闲聊或知识库查询，有活跃草稿且像续填则更新，否则强制进录入抽取
+    intent = activePending && looksLikeDraftSupplement(userContent, activePending) ? 'draft_update' : 'ingest'
   } else {
-    if (activePending && intent !== 'draft_update' && intent !== 'ingest' && looksLikeDraftSupplement(userContent, activePending)) {
-      intent = 'draft_update'
-    } else if (intent !== 'ingest' && intent !== 'draft_update' && detectIngestIntent(userContent)) {
-      // 文本明显录入意图时，即使路由未标 ingest 也走录入
-      intent = 'ingest'
-    } else if (intent === 'reject' && !containsSql(userContent) && detectAgentTaskIntent(userContent)) {
-      // 安排工作/写作等通用任务不拒答，转为工作助手
-      intent = 'agent_task'
+    if (llmReady) {
+      try {
+        const messages = buildRouterMessages({
+          question: userContent,
+          history,
+          today,
+          pendingDraft: activePending
+            ? {
+                draft_type: activePending.draft_type,
+                status: activePending.status,
+                missing_fields: activePending.missing_fields,
+                summary: activePending.summary,
+              }
+            : null,
+        })
+        // 路由决策步限制输出长度，适配慢响应网关（约 2s 延迟）并加速返回
+        const raw = await llm.chat(messages, { temperature: 0, maxTokens: 256 })
+        const parsed: any = parseJsonLoose(raw)
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          routerUsed = true
+          const it = String(parsed.intent ?? '').trim().toLowerCase()
+          if (
+            it === 'ingest' ||
+            it === 'draft_update' ||
+            it === 'agent_task' ||
+            it === 'query' ||
+            it === 'smalltalk' ||
+            it === 'reject'
+          ) {
+            intent = it
+          }
+          if (typeof parsed.tool === 'string') routerTool = parsed.tool.trim()
+          if (parsed.args && typeof parsed.args === 'object' && !Array.isArray(parsed.args)) {
+            routerArgs = parsed.args as Record<string, any>
+          }
+          if (typeof parsed.reply === 'string') routerReply = parsed.reply.trim()
+        }
+      } catch {
+        routerUsed = false
+      }
+    }
+
+    if (inputMode === 'query') {
+      // 硬约束「查一下」：即使模型返回 ingest/draft_update 或消息含「记一笔」，一律强制改为只读查询
+      if (!routerUsed) {
+        intent = detectAgentTaskIntent(userContent) ? 'agent_task' : 'query'
+        if (intent === 'query') {
+          const route = heuristicRoute(userContent)
+          routerTool = route.tool
+          routerArgs = route.args
+        }
+      } else if (intent === 'ingest' || intent === 'draft_update') {
+        intent = 'query'
+        routerTool = undefined
+        routerArgs = {}
+      }
+    } else if (!routerUsed) {
+      if (activePending && looksLikeDraftSupplement(userContent, activePending)) {
+        intent = 'draft_update'
+      } else if (detectIngestIntent(userContent)) {
+        intent = 'ingest'
+      } else if (detectAgentTaskIntent(userContent)) {
+        intent = 'agent_task'
+      } else {
+        intent = 'query'
+        const route = heuristicRoute(userContent)
+        routerTool = route.tool
+        routerArgs = route.args
+      }
+    } else {
+      if (activePending && intent !== 'draft_update' && intent !== 'ingest' && looksLikeDraftSupplement(userContent, activePending)) {
+        intent = 'draft_update'
+      } else if (intent !== 'ingest' && intent !== 'draft_update' && detectIngestIntent(userContent)) {
+        // 文本明显录入意图时，即使路由未标 ingest 也走录入
+        intent = 'ingest'
+      } else if (intent === 'reject' && !containsSql(userContent) && detectAgentTaskIntent(userContent)) {
+        // 安排工作/写作等通用任务不拒答，转为工作助手
+        intent = 'agent_task'
+      }
     }
   }
 
   if (intent === 'draft_update' && !activePending) {
-    intent = detectIngestIntent(userContent) ? 'ingest' : 'agent_task'
+    intent =
+      inputMode === 'query'
+        ? 'query'
+        : inputMode === 'entry' || detectIngestIntent(userContent)
+          ? 'ingest'
+          : 'agent_task'
   }
 
   if (intent === 'query') {
@@ -2966,7 +3083,8 @@ export async function handleChatSend(input: ChatSendInput): Promise<ChatSendResu
     }
 
     const reason = extracted.reason || extracted.error || '未能识别出可入账的台账信息'
-    const reply = `暂时未能识别出明确的单据类型（${reason}）。您可以直接说明是报价、合同、发票还是收款，或告诉我客户和金额，我先帮您起草草稿。`
+    const reply = `暂时未能识别出明确的单据类型（${reason}）。您可以直接说明是报价、合同、发票、收款还是委外分包，或告诉我客户/项目和金额，我先帮您起草草稿。`
+    emit('meta', { sessionId, citations: [], cards: [] })
     emit('delta', { text: reply })
     return finish(reply, { citations: [], cards: [], draft: null })
   }

@@ -126,7 +126,7 @@ function hmRenderAttach(){
 }
 function hmChatPayload(file,text){
   var dept=hmDeptById();
-  var out={sessionId:hmState.sessionId,message:text,file:file||null,chatMode:hmState.chatMode};
+  var out={sessionId:hmState.sessionId,message:text,file:file||null,chatMode:hmState.chatMode,inputMode:hmState.mode||'auto'};
   out.departmentId=hmState.deptId?Number(hmState.deptId):null;
   out.department=dept?String(dept.name||dept.code||''):'';
   out.useDeptMemory=Boolean(hmState.deptId&&hmState.useMemory);

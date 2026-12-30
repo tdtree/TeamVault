@@ -186,23 +186,25 @@ function hmSseHandleBlock(block,h){
   hmDispatchEvent(evName,data,h);
 }
 
-/* opts={sessionId, message, file, chatMode, departmentId, useDeptMemory}; h={status,draft,meta,delta,done,error} */
+/* opts={sessionId, message, file, chatMode, inputMode, departmentId, useDeptMemory}; h={status,draft,meta,delta,done,error} */
 async function hmSendChat(opts,h){
   h=h||{};
   var headers={'Accept':'text/event-stream'};
+  var inputMode=(opts.inputMode==='entry'||opts.inputMode==='query')?opts.inputMode:'auto';
   var body;
   if(opts.file){
     var fd=new FormData();
     if(opts.sessionId)fd.append('sessionId',String(opts.sessionId));
     fd.append('message',opts.message||'请识别并解析该文件内容');
     fd.append('chatMode',String(opts.chatMode||'strict_kb'));
+    fd.append('inputMode',inputMode);
     fd.append('departmentId',opts.departmentId?String(opts.departmentId):'');
     if(opts.department)fd.append('department',String(opts.department));
     fd.append('useDeptMemory',opts.useDeptMemory?'1':'0');
     fd.append('file',opts.file,opts.file.name||'attachment');
     body=fd;
   }else{
-    var payload={message:opts.message||'',chatMode:String(opts.chatMode||'strict_kb')};
+    var payload={message:opts.message||'',chatMode:String(opts.chatMode||'strict_kb'),inputMode:inputMode};
     if(opts.sessionId)payload.sessionId=opts.sessionId;
     payload.departmentId=opts.departmentId?Number(opts.departmentId):null;
     if(opts.department)payload.department=String(opts.department);
