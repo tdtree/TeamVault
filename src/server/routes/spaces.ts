@@ -65,6 +65,7 @@ import {
 } from '../../ingest-fs/rag-retention.js'
 import type { ParseOptions } from '../../ingest-fs/parser.js'
 import { parseMultipartToFiles, type MultipartDiskFile } from '../multipart.js'
+import { cachedStatement } from '../../perf/sqlite-stmt.js'
 import { saveBlobStream } from '../../perf/stream-blob.js'
 import { chunkMarkdown } from '../../kb/chunker.js'
 import {
@@ -422,7 +423,7 @@ function sha256Text(text: string): string {
 }
 
 function loadSpace(ctx: ApiContext, id: number): MountSpaceRow {
-  const row = ctx.db.prepare(`SELECT * FROM mount_spaces WHERE id = ?`).get(id) as
+  const row = cachedStatement(ctx.db, `SELECT * FROM mount_spaces WHERE id = ?`).get(id) as
     | MountSpaceRow
     | undefined
   if (!row) throw ctx.fail(404, `挂载空间 #${id} 不存在`)
@@ -945,7 +946,7 @@ export function registerSpacesRoutes(router: Router, _appCtx: AppContext): void 
               }
             }
 
-            const row = ctx.db.prepare(`SELECT * FROM mount_spaces WHERE id = ?`).get(spaceId)
+            const row = cachedStatement(ctx.db, `SELECT * FROM mount_spaces WHERE id = ?`).get(spaceId)
             created.push(sanitizeSpace(row))
             writeAuditLog(
               ctx.db,
@@ -1244,7 +1245,7 @@ export function registerSpacesRoutes(router: Router, _appCtx: AppContext): void 
         },
         now,
       )
-      ctx.ok(sanitizeSpace(ctx.db.prepare(`SELECT * FROM mount_spaces WHERE id = ?`).get(id)))
+      ctx.ok(sanitizeSpace(cachedStatement(ctx.db, `SELECT * FROM mount_spaces WHERE id = ?`).get(id)))
     } catch (err: any) {
       if (err?.status) throw err
       throw ctx.fail(400, String(err?.message ?? '新建空间失败'))
@@ -1380,7 +1381,7 @@ export function registerSpacesRoutes(router: Router, _appCtx: AppContext): void 
           remotePassEnc,
           id,
         )
-      const updatedSpace = ctx.db.prepare(`SELECT * FROM mount_spaces WHERE id = ?`).get(id) as MountSpaceRow
+      const updatedSpace = cachedStatement(ctx.db, `SELECT * FROM mount_spaces WHERE id = ?`).get(id) as MountSpaceRow
       if (policyChanged) {
         applySpacePolicyChange(ctx.db, updatedSpace, user.username, now, {
           forceReeval: ingestOrOcrChanged,
@@ -1421,7 +1422,7 @@ export function registerSpacesRoutes(router: Router, _appCtx: AppContext): void 
         },
         now,
       )
-      ctx.ok(sanitizeSpace(ctx.db.prepare(`SELECT * FROM mount_spaces WHERE id = ?`).get(id)))
+      ctx.ok(sanitizeSpace(cachedStatement(ctx.db, `SELECT * FROM mount_spaces WHERE id = ?`).get(id)))
     } catch (err: any) {
       if (err?.status) throw err
       throw ctx.fail(400, String(err?.message ?? '更新空间失败'))
@@ -1503,7 +1504,7 @@ export function registerSpacesRoutes(router: Router, _appCtx: AppContext): void 
     )
     if (policyChanged) {
       for (const sid of spaceIds) {
-        const sRow = ctx.db.prepare(`SELECT * FROM mount_spaces WHERE id = ?`).get(sid) as
+        const sRow = cachedStatement(ctx.db, `SELECT * FROM mount_spaces WHERE id = ?`).get(sid) as
           | MountSpaceRow
           | undefined
         if (sRow) {
@@ -1921,7 +1922,7 @@ export function registerSpacesRoutes(router: Router, _appCtx: AppContext): void 
     const user = ctx.requireUser()
     const isAdm = Number(user.is_admin) === 1
     const spaceIdsAll = isAdm
-      ? (ctx.db.prepare(`SELECT id FROM mount_spaces ORDER BY id ASC`).all() as Array<{ id: number }>).map((r) => Number(r.id))
+      ? (cachedStatement(ctx.db, `SELECT id FROM mount_spaces ORDER BY id ASC`).all() as Array<{ id: number }>).map((r) => Number(r.id))
       : getSpaceScope(ctx.db, user)
     if (spaceIdsAll.length === 0) {
       ctx.ok({ total: 0, byStatus: { ocr_capped: 0, encrypted_skipped: 0 }, errorCount: 0, spaces: [], items: [] })
@@ -2020,7 +2021,7 @@ export function registerSpacesRoutes(router: Router, _appCtx: AppContext): void 
     }
 
     const allowedSpaces = isAdm
-      ? (ctx.db.prepare(`SELECT id FROM mount_spaces ORDER BY id ASC`).all() as Array<{ id: number }>).map((r) => Number(r.id))
+      ? (cachedStatement(ctx.db, `SELECT id FROM mount_spaces ORDER BY id ASC`).all() as Array<{ id: number }>).map((r) => Number(r.id))
       : getSpaceScope(ctx.db, user)
     if (allowedSpaces.length === 0) throw ctx.fail(403, PERMISSION_DENIED_ERROR)
 

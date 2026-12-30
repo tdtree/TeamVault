@@ -1632,7 +1632,7 @@ export function openDatabase(dbPath: string = ':memory:'): Db {
 }
 
 export function getManualPublicSpace(db: Db): MountSpaceRow {
-  const row = db.prepare(`SELECT * FROM mount_spaces WHERE code = ?`).get(MANUAL_SPACE_CODE) as
+  const row = cachedStatement(db, `SELECT * FROM mount_spaces WHERE code = ?`).get(MANUAL_SPACE_CODE) as
     | MountSpaceRow
     | undefined
   if (!row) throw new Error('内置空间 manual_public 缺失，请检查数据库初始化')
@@ -1711,9 +1711,9 @@ export function ensureInitialAdmin(
 }
 
 export function getUserByUsername(db: Db, username: string): UserRow | undefined {
-  return db.prepare(`SELECT * FROM users WHERE username = ?`).get(username) as UserRow | undefined
+  return cachedStatement(db, `SELECT * FROM users WHERE username = ?`).get(username) as UserRow | undefined
 }
 
 export function getUserById(db: Db, id: number): UserRow | undefined {
-  return db.prepare(`SELECT * FROM users WHERE id = ?`).get(id) as UserRow | undefined
+  return cachedStatement(db, `SELECT * FROM users WHERE id = ?`).get(id) as UserRow | undefined
 }

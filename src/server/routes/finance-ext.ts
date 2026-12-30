@@ -1,6 +1,7 @@
+import { readFile, stat } from 'node:fs/promises'
 import { hasDepartmentPlugin, hasFeature, PERMISSION_DENIED_ERROR } from '../../auth/permissions.js'
 import type { SessionUserRow } from '../../auth/session.js'
-import { parseMultipart } from '../multipart.js'
+import { parseMultipartToFiles } from '../multipart.js'
 import type { ApiContext, AppContext, Router } from '../http.js'
 import {
   findReconcileCandidates,
@@ -80,25 +81,41 @@ export function registerFinanceExtRoutes(router: Router, _ctx: AppContext): void
     const contentType = String(ctx.req.headers['content-type'] ?? '')
     try {
       if (/multipart\/form-data/i.test(contentType)) {
-        const parsed = await parseMultipart(ctx.req, {
-          maxFileBytes: 20 * 1024 * 1024,
+        const MAX_BANK_FILE_BYTES = 20 * 1024 * 1024
+        const parsed = await parseMultipartToFiles(ctx.req, {
+          maxFileBytes: MAX_BANK_FILE_BYTES,
           maxTotalBytes: 24 * 1024 * 1024,
         })
-        const file = parsed.files.find((f) => f.field === 'file') ?? parsed.files[0]
-        if (!file) throw new Error('缺少上传的银行流水文件')
-        const filename = file.filename || 'upload.csv'
-        const rows = await parseBankFlowFile(file.buffer, filename)
-        const accountName = asText(
-          parsed.fields.account_name ?? parsed.fields.accountName ?? ctx.query.get('account_name') ?? '',
-        )
-        const result = importBankFlows(
-          ctx.db,
-          rows,
-          { createdBy: user.username, accountName: accountName || undefined },
-          ctx.nowMs(),
-        )
-        ctx.ok(result)
-        return
+        try {
+          const file = parsed.files.find((f) => f.field === 'file') ?? parsed.files[0]
+          if (!file) throw new Error('缺少上传的银行流水文件')
+          const filename = file.filename || 'upload.csv'
+          const st = await stat(file.tmpPath)
+          if (st.size > MAX_BANK_FILE_BYTES) {
+            throw ctx.fail(413, `单个文件超过大小上限（${MAX_BANK_FILE_BYTES} 字节）`)
+          }
+          let fileBuf: Buffer | null = await readFile(file.tmpPath)
+          await parsed.cleanup()
+          let rows: Awaited<ReturnType<typeof parseBankFlowFile>>
+          try {
+            rows = await parseBankFlowFile(fileBuf, filename)
+          } finally {
+            fileBuf = null
+          }
+          const accountName = asText(
+            parsed.fields.account_name ?? parsed.fields.accountName ?? ctx.query.get('account_name') ?? '',
+          )
+          const result = importBankFlows(
+            ctx.db,
+            rows,
+            { createdBy: user.username, accountName: accountName || undefined },
+            ctx.nowMs(),
+          )
+          ctx.ok(result)
+          return
+        } finally {
+          await parsed.cleanup()
+        }
       }
       const body = await ctx.readJson<any>()
       let rawRows: unknown[] | null = null

@@ -3,6 +3,7 @@ import { pipeline } from 'node:stream/promises'
 import { hasFeature, PERMISSION_DENIED_ERROR } from '../../auth/permissions.js'
 import { canWriteDepartment } from '../../departments/service.js'
 import type { Db } from '../../ledger/db.js'
+import { cachedStatement } from '../../perf/sqlite-stmt.js'
 import {
   createOutputFile,
   deleteOutputFile,
@@ -161,7 +162,12 @@ export function registerOutputsRoutes(router: Router, _ctx: AppContext): void {
     try {
       await pipeline(createReadStream(physicalPath), res)
     } catch {
-      if (!res.writableEnded) res.end()
+      if (!res.headersSent && !res.writableEnded) {
+        res.removeHeader?.('Content-Length')
+        res.removeHeader?.('Content-Disposition')
+        throw ctx.fail(500, '读取成果文件失败')
+      }
+      if (!res.destroyed) res.destroy()
     }
   })
 
@@ -256,9 +262,10 @@ export function registerOutputsRoutes(router: Router, _ctx: AppContext): void {
         let group = existing.version_group_id
         if (!group) {
           group = `output-${existing.department_id}-${existing.id}`
-          ctx.db
-            .prepare(`UPDATE workspace_files SET version_group_id = ? WHERE id = ?`)
-            .run(group, existing.id)
+          cachedStatement(
+            ctx.db,
+            `UPDATE workspace_files SET version_group_id = ? WHERE id = ?`,
+          ).run(group, existing.id)
         }
         const newRow = createOutputFile(
           ctx.db,
