@@ -87,7 +87,8 @@ function rpOpenAiRowDrawer(board, row, onRefresh){
   };
   var ar = body.querySelector('#rpAiRowArchive');
   if(ar) ar.onclick = function(){
-    TV.confirmDialog('归档移除记录', '确认将本条记录归档移除？', function(){
+    TV.confirmDialog('归档移除记录', '确认将本条记录归档移除？').then(function(yes){
+      if(!yes) return;
       TV.api('PUT', '/api/ai-reports/rows/' + row.id, { status: 'archived', correction_note: '人工判断为无效/错误记录并归档移除' }).then(function(){
         TV.toast('已归档移除并记入纠偏记录', 'ok'); rpCloseDrawer(); if(onRefresh) onRefresh();
       }).catch(function(e){ TV.toast((e && e.message) || '操作失败', 'err'); });
@@ -139,7 +140,8 @@ function rpOpenAiBoardEditModal(board, skills, onDone){
   };
   var dl = c.querySelector('#rpBeDel');
   if(dl) dl.onclick = function(){
-    TV.confirmDialog('删除 AI 报表', '确认删除《' + board.name + '》及其提取记录？原知识库文档不受影响。', function(){
+    TV.confirmDialog('删除 AI 报表', '确认删除《' + board.name + '》及其提取记录？原知识库文档不受影响。').then(function(yes){
+      if(!yes) return;
       TV.api('DELETE', '/api/ai-reports/boards/' + board.id).then(function(){
         TV.toast('已删除报表', 'ok'); TV.closeModal(); if(onDone) onDone('deleted');
       }).catch(function(e){ TV.toast((e && e.message) || '删除失败', 'err'); });

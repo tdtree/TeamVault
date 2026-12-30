@@ -18,7 +18,7 @@ function me(){return (TV.state&&TV.state.me)||{}}
 function can(k){var m=me();var p=m.permissions||m;if(p&&p[k]!==undefined)return Boolean(p[k]);if(m[k]!==undefined)return Boolean(m[k]);if(m.user&&m.user[k]!==undefined)return Boolean(m.user[k]);return false}
 
 var KEY_INV_UNPAID='invoiced'+'_unpaid';
-var ctState={sheet:'summary',wb:{summary:[],milestones:[],invoices:[],payments:[],subcontracts:[],deposits:[],kpis:{}},details:{},expanded:{},overdue:{},msEdit:0,activeCid:0};
+var ctState={sheet:'summary',wb:{summary:[],milestones:[],invoices:[],payments:[],subcontracts:[],deposits:[],kpis:{}},details:{},msEdit:0,activeCid:0};
 
 var CT_HTML='<div class="tv-workbook" id="ctWb">'
  +'<div class="tv-wb-bar">'

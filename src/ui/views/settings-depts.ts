@@ -160,31 +160,29 @@ async function sdUsersModal(dept){
     var users=Array.isArray(res[0])?res[0]:[];
     var grants=Array.isArray(res[1])?res[1]:[];
     var map={};
-    grants.forEach(function(g){map[Number(g.userId)]=Boolean(g.canEditMemory)});
-    var html='<p class="tv-muted">勾选可进入「'+esc(dept.name||dept.code||'')+'」的成员；再勾选右列可允许其编辑部门记忆。</p>'
-      +'<div style="overflow-x:auto;margin-top:8px"><table class="tv-table"><thead><tr><th>成员</th><th>用户名</th><th>可进入部门</th><th>可编辑部门记忆</th></tr></thead><tbody>';
-    if(!users.length)html+='<tr><td colspan="4" class="tv-muted">还没有可分配的成员账号</td></tr>';
+    grants.forEach(function(g){
+      var r=String(g.role||'');
+      if(r!=='read'&&r!=='write'&&r!=='lead')r=g.canEditMemory?'lead':'write';
+      map[Number(g.userId)]=r;
+    });
+    var html='<p class="tv-muted">按成员选择在「'+esc(dept.name||dept.code||'')+'」的权限级别：无权限、只读、读写或负责人（可编辑部门记忆）。</p>'
+      +'<div style="overflow-x:auto;margin-top:8px"><table class="tv-table"><thead><tr><th>成员</th><th>用户名</th><th>部门权限</th></tr></thead><tbody>';
+    if(!users.length)html+='<tr><td colspan="3" class="tv-muted">还没有可分配的成员账号</td></tr>';
     users.forEach(function(u){
-      var uid=Number(u.id);var on=map[uid]!==undefined;
-      html+='<tr><td>'+esc(u.display_name||u.username||'')+'</td><td>'+esc(u.username||'')+'</td>'
-        +'<td><input type="checkbox" data-sdu-user="'+uid+'"'+(on?' checked':'')+'></td>'
-        +'<td><input type="checkbox" data-sdu-edit="'+uid+'"'+(on&&map[uid]?' checked':'')+'> <span class="tv-muted">可编辑部门记忆</span></td></tr>';
+      var uid=Number(u.id);var role=map[uid]||'none';
+      html+='<tr><td>'+esc(u.display_name||u.username||'')+(u.is_admin?' <span class="tv-muted">· 管理员</span>':'')+'</td><td>'+esc(u.username||'')+'</td>'
+        +'<td><select class="tv-select" data-sdu-role="'+uid+'">'+sdRoleOptions(role)+'</select></td></tr>';
     });
     html+='</tbody></table></div><div class="tv-row" style="margin-top:10px"><button type="button" class="tv-btn tv-btn-primary" id="sdUsersSave">保存成员授权</button></div>';
     var body=TV.modal('成员授权 · '+(dept.name||dept.code||''),html);if(!body)return;
-    body.addEventListener('change',function(ev){
-      var t=ev.target;if(!t||!t.getAttribute)return;
-      var eid=t.getAttribute('data-sdu-edit');
-      if(eid&&t.checked){var uEl=body.querySelector('[data-sdu-user="'+eid+'"]');if(uEl)uEl.checked=true}
-    });
     var btn=$('#sdUsersSave',body);if(!btn)return;
     btn.onclick=function(){
       var list=[];
-      $$('[data-sdu-user]',body).forEach(function(inp){
-        if(!inp.checked)return;
-        var uid=Number(inp.getAttribute('data-sdu-user'));
-        var editEl=body.querySelector('[data-sdu-edit="'+uid+'"]');
-        list.push({userId:uid,canEditMemory:Boolean(editEl&&editEl.checked)});
+      $$('[data-sdu-role]',body).forEach(function(sel){
+        var role=String(sel.value||'none');
+        if(role==='none')return;
+        var uid=Number(sel.getAttribute('data-sdu-role'));
+        list.push({userId:uid,role:role,canEditMemory:role==='lead'});
       });
       btn.disabled=true;
       TV.api('PUT','/api/departments/'+Number(dept.id)+'/users',{users:list}).then(function(){

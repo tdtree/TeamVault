@@ -26,12 +26,6 @@ function requireFinance(ctx: ApiContext): SessionUserRow {
   return user
 }
 
-function requireEditor(ctx: ApiContext): SessionUserRow {
-  const user = ctx.requireUser()
-  if (!hasFeature(user, 'can_edit_ledger')) throw ctx.fail(403, PERMISSION_DENIED_ERROR)
-  return user
-}
-
 function requireFinanceWriter(ctx: ApiContext): SessionUserRow {
   const user = requireFinance(ctx)
   if (!hasFeature(user, 'can_edit_ledger')) throw ctx.fail(403, PERMISSION_DENIED_ERROR)
