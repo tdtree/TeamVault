@@ -34,7 +34,8 @@ function pickNas(dept,cb){
   }).catch(function(){TV.toast('获取 NAS 空间失败','err')});
 }
 function pvBtn(ref,title){
-  if(!ref)return '<span class="tv-muted">-</span>';
+  var ok=TV.fpExt&&TV.fpExt.isPreviewableRef?TV.fpExt.isPreviewableRef(ref):/^(nas:|blob:|output:)/.test(String(ref||'').trim());
+  if(!ok)return '<span class="tv-muted">-</span>';
   return '<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-preview-open="'+esc(ref)+'" data-preview-title="'+esc(title||'原件预览')+'">预览</button>';
 }
 var DISCS=['综合','建筑','结构','机电','给排水','暖通','消防','幕墙','景观'];

@@ -9,7 +9,8 @@ function $(s,r){return (r||document).querySelector(s)}
 function $$(s,r){return Array.prototype.slice.call((r||document).querySelectorAll(s))}
 function canW(dept){if(TV.can&&TV.can('is_admin'))return true;var r=String((dept&&dept.role)||'');return r==='write'||r==='lead'}
 function pvBtn(ref,label){
-  if(!ref)return '<span class="tv-muted">-</span>';
+  var ok=TV.fpExt&&TV.fpExt.isPreviewableRef?TV.fpExt.isPreviewableRef(ref):/^(nas:|blob:|output:)/.test(String(ref||'').trim());
+  if(!ok)return '<span class="tv-muted">-</span>';
   return '<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-preview-open="'+esc(ref)+'" data-preview-title="'+esc(label||'附件预览')+'">'+esc(label||'预览')+'</button>';
 }
 function pick(dept,cb){if(TV.designPickNas)TV.designPickNas(dept,cb)}

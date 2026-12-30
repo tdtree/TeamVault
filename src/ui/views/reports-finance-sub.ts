@@ -119,7 +119,8 @@ function rpFinDetailKpisHtml(hub, subTab){
     + '<span class="tv-muted" style="margin-left:auto">点击项目名打开合同全息抽屉 · 原件在线预览</span>';
 }
 function rpRefLink(ref, title){
-  if(!ref) return '<span class="tv-muted">-</span>';
+  var ok = TV.fpExt && TV.fpExt.isPreviewableRef ? TV.fpExt.isPreviewableRef(ref) : /^(nas:|blob:|output:)/.test(String(ref || '').trim());
+  if(!ok) return '<span class="tv-muted">-</span>';
   return '<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-preview-open="' + esc(ref) + '" data-preview-title="' + esc(title || '原件') + '">预览</button>';
 }
 function rpFinMilestonesHtml(rows){

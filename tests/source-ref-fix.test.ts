@@ -11,7 +11,11 @@ import { filePreviewExtJs } from '../src/ui/kit/file-preview-ext.js'
 import { contractsDetailJs } from '../src/ui/views/contracts-detail.js'
 import { contractsSheetsJs } from '../src/ui/views/contracts-sheets.js'
 import { deptCertsJs } from '../src/ui/views/dept-certs.js'
+import { deptDesignKbJs } from '../src/ui/views/dept-design-kb.js'
+import { deptDesignNasJs } from '../src/ui/views/dept-design-nas.js'
 import { deptPrivateLedgerJs } from '../src/ui/views/dept-private-ledger.js'
+import { reportsDrawerJs } from '../src/ui/views/reports-drawer.js'
+import { reportsFinanceSubJs } from '../src/ui/views/reports-finance-sub.js'
 import { renderAppHtml } from '../src/ui/index.js'
 
 const tempDirs: string[] = []
@@ -225,10 +229,20 @@ describe('source-ref-fix · UI 预览按钮前缀守卫', () => {
     expect(vm.runInContext(`ctRefBtn('output:9','报告')`, ctx)).toContain('data-preview-open="output:9"')
   })
 
-  it('dept-certs 与 dept-private-ledger 源码包含前缀守卫且完整页面脚本合法', () => {
+  it('dept-certs / dept-private-ledger / dept-design-* / reports-drawer / reports-finance-sub 均包含前缀守卫且完整页面脚本合法', () => {
     expect(deptCertsJs).toContain('isPreviewableRef')
     expect(deptPrivateLedgerJs).toContain('isPreviewableRef')
+    expect(deptDesignKbJs).toContain('isPreviewableRef')
+    expect(deptDesignNasJs).toContain('isPreviewableRef')
+    expect(reportsDrawerJs).toContain('isPreviewableRef')
+    expect(reportsFinanceSubJs).toContain('isPreviewableRef')
     expect(renderAppHtml()).toContain('isPreviewableRef')
+
+    const { ctx } = createUiSandbox()
+    vm.runInContext(reportsFinanceSubJs, ctx)
+    expect(vm.runInContext(`rpRefLink('chat:7','引用')`, ctx)).not.toContain('data-preview-open')
+    expect(vm.runInContext(`rpRefLink('bare.pdf','原件')`, ctx)).not.toContain('data-preview-open')
+    expect(vm.runInContext(`rpRefLink('nas:2:a.pdf','原件')`, ctx)).toContain('data-preview-open="nas:2:a.pdf"')
   })
 })
 

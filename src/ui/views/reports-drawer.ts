@@ -3,6 +3,9 @@
  * 暴露 rpOpenProjectDrawer / rpOpenContractDrawer / rpCloseDrawer。
  */
 export const reportsDrawerJs = String.raw`
+function rpIsPreviewableRef(ref){
+  return TV.fpExt && TV.fpExt.isPreviewableRef ? TV.fpExt.isPreviewableRef(ref) : /^(nas:|blob:|output:)/.test(String(ref || '').trim());
+}
 function rpEnsureDrawer(){
   var dr = document.getElementById('tv-rpt-drawer');
   if(!dr){
@@ -97,7 +100,7 @@ async function rpOpenProjectDrawer(opts, onRefresh){
           + (c.impact_schedule ? ('<span class="tv-muted">工期：' + esc(c.impact_schedule) + '</span>') : '')
           + (Number(c.impact_amount || 0) ? ('<span class="tv-num">造价：' + (Number(c.impact_amount) > 0 ? '+' : '') + rpMoney(c.impact_amount) + '</span>') : '')
           + '<span style="flex:1"></span>'
-          + (c.source_ref ? ('<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-preview-open="' + esc(c.source_ref) + '" data-preview-title="变更单原件">预览变更单</button>') : '')
+          + (rpIsPreviewableRef(c.source_ref) ? ('<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-preview-open="' + esc(c.source_ref) + '" data-preview-title="变更单原件">预览变更单</button>') : '')
           + '</div></div>';
       }).join('') + '</div>';
     }
@@ -116,7 +119,7 @@ async function rpOpenProjectDrawer(opts, onRefresh){
         + '<span class="tv-badge amber">分包</span><b>' + esc(s.vendor_name || '-') + '</b>'
         + '<span class="tv-muted" style="flex:1">' + esc(s.specialty || '') + '</span>'
         + (s.subcontract_amount != null ? ('<span class="tv-num">' + rpMoney(s.subcontract_amount) + '</span>') : '')
-        + (s.contract_source_ref ? ('<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-preview-open="' + esc(s.contract_source_ref) + '" data-preview-title="分包合同">原件</button>') : '') + '</div>';
+        + (rpIsPreviewableRef(s.contract_source_ref) ? ('<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-preview-open="' + esc(s.contract_source_ref) + '" data-preview-title="分包合同">原件</button>') : '') + '</div>';
     });
     if(!stfCount && !stfObj.plan && !tr.staffing_plan) h += '<p class="tv-muted">暂无人员与分包排期。</p>';
     h += '</div>';
@@ -187,11 +190,11 @@ async function rpOpenContractDrawer(cid, onRefresh){
       + '<span class="tv-wb-kpi"><span class="tv-muted">已收</span><b style="color:var(--green)">' + rpMoney(c.paid_amount) + '</b></span>'
       + '<span class="tv-wb-kpi"><span class="tv-muted">未收</span><b style="color:var(--amber)">' + rpMoney(c.unpaid_amount) + '</b></span>'
       + '<span class="tv-wb-kpi"><span class="tv-muted">分包</span><b>' + rpMoney(c.subcontract_amount) + '</b></span></div>';
-    if(c.source_ref) h += '<div style="margin-bottom:8px"><button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-preview-open="' + esc(c.source_ref) + '" data-preview-title="合同原件">在线预览合同原件</button></div>';
+    if(rpIsPreviewableRef(c.source_ref)) h += '<div style="margin-bottom:8px"><button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-preview-open="' + esc(c.source_ref) + '" data-preview-title="合同原件">在线预览合同原件</button></div>';
     h += '<div class="tv-drawer-section"><h4>付款节点（' + ms.length + '）</h4>'
       + (ms.length ? ms.map(function(m){ return '<div class="tv-row" style="padding:3px 0;border-bottom:1px solid var(--border);font-size:12px"><span style="flex:1">' + esc(m.stage_name || '-') + '</span><span class="tv-num">' + rpMoney(m.planned_amount) + '</span><span class="tv-badge ' + (m.status === 'paid' ? 'green' : 'blue') + '">' + (m.status === 'paid' ? '已收' : (m.status === 'waived' ? '豁免' : '待收')) + '</span></div>'; }).join('') : '<p class="tv-muted">暂无节点</p>') + '</div>';
     h += '<div class="tv-drawer-section"><h4>销项发票（' + inv.length + '）与实收款（' + pay.length + '）</h4>'
-      + (inv.length ? inv.map(function(i){ return '<div class="tv-row" style="padding:3px 0;border-bottom:1px solid var(--border);font-size:12px"><span class="tv-num">' + esc(i.invoice_no || ('#' + i.id)) + '</span><span class="tv-muted" style="flex:1">' + esc(String(i.issue_date || '').slice(0, 10)) + '</span><span class="tv-num">' + rpMoney(i.amount) + '</span>' + (i.source_ref ? ('<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-preview-open="' + esc(i.source_ref) + '" data-preview-title="发票原件">预览</button>') : '') + '</div>'; }).join('') : '<p class="tv-muted">暂无发票</p>') + '</div>';
+      + (inv.length ? inv.map(function(i){ return '<div class="tv-row" style="padding:3px 0;border-bottom:1px solid var(--border);font-size:12px"><span class="tv-num">' + esc(i.invoice_no || ('#' + i.id)) + '</span><span class="tv-muted" style="flex:1">' + esc(String(i.issue_date || '').slice(0, 10)) + '</span><span class="tv-num">' + rpMoney(i.amount) + '</span>' + (rpIsPreviewableRef(i.source_ref) ? ('<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-preview-open="' + esc(i.source_ref) + '" data-preview-title="发票原件">预览</button>') : '') + '</div>'; }).join('') : '<p class="tv-muted">暂无发票</p>') + '</div>';
     h += '<div class="tv-drawer-section"><h4>委外分包与受票（' + subs.length + '）</h4>'
       + (subs.length ? subs.map(function(s){ var miss = Number(s.missing_invoice_amount || Math.max(0, Number(s.subcontract_amount||0) - Number(s.invoiced_amount||0))); return '<div class="tv-row" style="padding:3px 0;border-bottom:1px solid var(--border);font-size:12px"><b>' + esc(s.vendor_name || '-') + '</b><span class="tv-muted" style="flex:1">' + esc(s.specialty || '') + '</span><span class="tv-num">' + rpMoney(s.subcontract_amount) + '</span>' + (miss > 0.01 ? ('<span class="tv-badge amber">缺' + rpCompactMoney(miss) + '</span>') : '<span class="tv-badge green">齐</span>') + '</div>'; }).join('') : '<p class="tv-muted">暂无分包</p>') + '</div>';
     h += '<div class="tv-drawer-section"><div class="tv-row" style="margin-bottom:3px"><h4 style="margin:0;flex:1">保证金收退（' + deps.length + '）</h4><button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" id="rpDrAddDep">+ 登记保证金</button></div>'
