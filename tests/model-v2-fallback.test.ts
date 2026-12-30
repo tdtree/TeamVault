@@ -16,6 +16,7 @@ import {
   type RuntimeModelConfigV2,
 } from '../src/ai/model-config.js'
 import { createLlmClient, LlmFallbackError } from '../src/ai/llm-client.js'
+import { handleChatSend } from '../src/ai/chat-router.js'
 import { settingsModelsJs } from '../src/ui/views/settings-models.js'
 import vm from 'node:vm'
 import { callRerankProviders } from '../src/kb/rerank.js'
@@ -1029,5 +1030,74 @@ describe('Model Config V2 · base URL 404 诊断、空密钥与解密失败排�
     expect(card).toContain('http://192.0.2.10:8788/v1/chat/completions')
     expect(card).toContain('data-mp-apply-url=')
     expect(card).toContain('填入建议地址')
+  })
+
+  it('chat-router 未配置模型提示按管理员/普通用户区分（含通用办公与工作助手有/无依据分支）', async () => {
+    const w = await createWorld()
+    const offlineLlm = {
+      isConfigured: () => false,
+      chat: async () => { throw new Error('offline') },
+      chatStream: async () => { throw new Error('offline') },
+      vision: async () => { throw new Error('offline') },
+      embed: async () => { throw new Error('offline') },
+    }
+    const adminUser: any = {
+      id: 1, username: 'admin', is_admin: 1,
+      can_view_finance: 1, can_view_all_quotes: 1, can_edit_ledger: 1, can_manage_kb: 1, active: 1,
+    }
+    const memberInfo = w.db
+      .prepare(
+        `INSERT INTO users (username, display_name, password_hash, is_admin, can_view_finance, can_view_all_quotes, can_edit_ledger, can_manage_kb, active, created_at)
+         VALUES ('member', '普通成员', ?, 0, 0, 0, 0, 0, 1, ?)`,
+      )
+      .run(hashPassword('member123'), w.now)
+    const memberUser: any = {
+      id: Number(memberInfo.lastInsertRowid), username: 'member', is_admin: 0,
+      can_view_finance: 0, can_view_all_quotes: 0, can_edit_ledger: 0, can_manage_kb: 0, active: 1,
+    }
+    // 1) 通用办公模式
+    const adminOffice = await handleChatSend({
+      db: w.db, user: adminUser, message: '帮我写一封邮件', chatMode: 'general_office',
+      llm: offlineLlm, nowMs: () => w.now,
+    })
+    const memberOffice = await handleChatSend({
+      db: w.db, user: memberUser, message: '帮我写一封邮件', chatMode: 'general_office',
+      llm: offlineLlm, nowMs: () => w.now,
+    })
+    expect(adminOffice.reply).toContain('请先在设置页填写模型接口地址与 API Key')
+    expect(memberOffice.reply).toContain('请联系管理员配置模型后重试')
+    expect(memberOffice.reply).not.toContain('设置页')
+
+    // 2) 工作助手无依据分支
+    const adminAgent = await handleChatSend({
+      db: w.db, user: adminUser, message: '帮我起草一份放假通知', chatMode: 'strict_kb',
+      llm: offlineLlm, nowMs: () => w.now,
+    })
+    const memberAgent = await handleChatSend({
+      db: w.db, user: memberUser, message: '帮我起草一份放假通知', chatMode: 'strict_kb',
+      llm: offlineLlm, nowMs: () => w.now,
+    })
+    expect(adminAgent.reply).toContain('请在设置中配置模型后重试')
+    expect(memberAgent.reply).toContain('请联系管理员配置模型后重试')
+    expect(memberAgent.reply).not.toContain('设置中')
+
+    // 3) 工作助手带台账依据分支
+    w.db.prepare(
+      `INSERT INTO expirations (target_name, category, expire_date, remind_days, owner_name, status, created_by, created_at)
+       VALUES ('一级建筑师注册证', '人员证书', '2025-11-01', 60, '张三', 'active', 'admin', ?)`,
+    ).run(w.now)
+    const adminAgentCited = await handleChatSend({
+      db: w.db, user: adminUser, message: '帮我安排近期证书续期跟进计划', chatMode: 'strict_kb',
+      today: '2025-10-15', llm: offlineLlm, nowMs: () => w.now,
+    })
+    const memberAgentCited = await handleChatSend({
+      db: w.db, user: memberUser, message: '帮我安排近期证书续期跟进计划', chatMode: 'strict_kb',
+      today: '2025-10-15', llm: offlineLlm, nowMs: () => w.now,
+    })
+    expect(adminAgentCited.citations.length).toBeGreaterThan(0)
+    expect(adminAgentCited.reply).toContain('请在设置中配置模型后可自动生成')
+    expect(memberAgentCited.citations.length).toBeGreaterThan(0)
+    expect(memberAgentCited.reply).toContain('请联系管理员配置模型后可自动生成')
+    expect(memberAgentCited.reply).not.toContain('设置中')
   })
 })

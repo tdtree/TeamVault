@@ -2295,10 +2295,14 @@ export async function handleChatSend(input: ChatSendInput): Promise<ChatSendResu
     }
   }
 
+  const isAdminUser = Number(user.is_admin) === 1
+
   // 通用办公模式回答（直接调模型，不检索知识库、不做拒答拦截）
   const runGeneralOffice = async (): Promise<string> => {
     if (!llmReady) {
-      return '未配置模型，无法进入通用办公模式。请先在设置页填写模型接口地址与 API Key，或切回严格知识库模式查询台账与文档。'
+      return isAdminUser
+        ? '未配置模型，无法进入通用办公模式。请先在设置页填写模型接口地址与 API Key，或切回严格知识库模式查询台账与文档。'
+        : '未配置模型，无法进入通用办公模式。请联系管理员配置模型后重试，或切回严格知识库模式查询台账与文档。'
     }
     const messages = buildGeneralOfficeMessages({
       question: userContent,
@@ -2381,12 +2385,17 @@ export async function handleChatSend(input: ChatSendInput): Promise<ChatSendResu
     if (!llmReady) {
       if (citations.length > 0) {
         const lines = citations.slice(0, 8).map((c) => `- [${c.index}] ${clipText(String(c.content ?? c.title ?? ''), 180)}`)
-        const reply = `已为您整理相关台账依据：\n${lines.join('\n')}\n\n（当前未配置模型，配置后可自动生成完整的工作安排与沟通文案。）`
+        const tip = isAdminUser
+          ? '请在设置中配置模型后可自动生成完整的工作安排与沟通文案。'
+          : '请联系管理员配置模型后可自动生成完整的工作安排与沟通文案。'
+        const reply = `已为您整理相关台账依据：\n${lines.join('\n')}\n\n（当前未配置模型，${tip}）`
         emit('meta', { sessionId, citations, cards })
         emit('delta', { text: reply })
         return { reply, citations, cards }
       }
-      const reply = '当前未配置模型，暂时无法生成工作安排或文书草稿。请在设置中配置模型后重试。'
+      const reply = isAdminUser
+        ? '当前未配置模型，暂时无法生成工作安排或文书草稿。请在设置中配置模型后重试。'
+        : '当前未配置模型，暂时无法生成工作安排或文书草稿。请联系管理员配置模型后重试。'
       emit('meta', { sessionId, citations: [], cards: [] })
       emit('delta', { text: reply })
       return { reply, citations: [], cards: [] }
