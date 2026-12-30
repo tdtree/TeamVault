@@ -19,26 +19,35 @@ function rpOpenAiRowDrawer(board, row, onRefresh){
   var evByField = {};
   (row.evidence || []).forEach(function(e){ if(e && e.field && !evByField[e.field]) evByField[e.field] = e; });
 
-  var h = '<div class="tv-drawer-section"><h4>字段明细与在线纠偏（修改后自动锁定，不被 AI 覆盖）</h4>'
+  var isAdmin = Boolean(TV.can && TV.can('is_admin'));
+  var canEdit = Boolean(TV.can && (TV.can('is_admin') || TV.can('can_edit_ledger')));
+  var h = '<div class="tv-drawer-section"><h4>' + (canEdit ? '字段明细与在线纠偏（修改后自动锁定，不被 AI 覆盖）' : '字段明细与原文证据（只读）') + '</h4>'
     + '<div style="display:grid;gap:6px;grid-template-columns:1fr">';
   cols.forEach(function(c){
     var v = row.row_data ? row.row_data[c.key] : '';
     var valStr = Array.isArray(v) ? v.join('，') : (v == null ? '' : String(v));
     var ev = evByField[c.key];
     var flag = lockedSet[c.key] ? ' <span class="tv-badge blue">已锁</span>' : (unvSet[c.key] ? ' <span class="tv-badge red">未在原文匹配</span>' : '');
-    var inputHtml = c.type === 'long_text'
-      ? '<textarea class="tv-textarea" rows="2" data-aif="' + esc(c.key) + '">' + esc(valStr) + '</textarea>'
-      : '<input class="tv-input" data-aif="' + esc(c.key) + '" value="' + esc(valStr) + '">';
-    h += '<label class="tv-model-row"><span class="tv-muted" style="font-size:11.5px">' + esc(c.label) + flag + '</span>' + inputHtml
+    var valHtml = canEdit
+      ? (c.type === 'long_text'
+        ? '<textarea class="tv-textarea" rows="2" data-aif="' + esc(c.key) + '">' + esc(valStr) + '</textarea>'
+        : '<input class="tv-input" data-aif="' + esc(c.key) + '" value="' + esc(valStr) + '">')
+      : '<div style="padding:4px 7px;background:var(--surface-2);border-radius:4px;font-size:12.5px;white-space:pre-wrap">' + esc(valStr || '-') + '</div>';
+    h += '<label class="tv-model-row"><span class="tv-muted" style="font-size:11.5px">' + esc(c.label) + flag + '</span>' + valHtml
       + (ev && ev.quote ? ('<span class="tv-muted" style="font-size:10.5px;border-left:2px solid var(--border-strong);padding-left:6px">原文证据：' + esc(ev.quote) + '</span>') : '')
       + '</label>';
   });
-  h += '<label class="tv-model-row"><span class="tv-muted" style="font-size:11.5px">纠偏说明（供 AI 提炼规则迭代挂载技能）</span>'
-    + '<input class="tv-input" id="rpAiCorrNote" placeholder="例如：此金额应取含税价，不要取不含税价；主体应写乙方全称"></label>'
-    + '<div class="tv-row" style="gap:6px;justify-content:flex-end;margin-top:4px">'
-    + '<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" id="rpAiRowArchive">归档移除</button>'
-    + '<button type="button" class="tv-btn tv-btn-primary tv-btn-sm" id="rpAiRowSave">保存纠偏并记入迭代</button>'
-    + '</div></div></div>';
+  if(canEdit){
+    h += '<label class="tv-model-row"><span class="tv-muted" style="font-size:11.5px">' + (isAdmin ? '纠偏说明（供 AI 提炼规则迭代挂载技能）' : '纠偏说明（提交后进入管理员纠偏审核队列）') + '</span>'
+      + '<input class="tv-input" id="rpAiCorrNote" placeholder="例如：此金额应取含税价，不要取不含税价；主体应写乙方全称"></label>'
+      + '<div class="tv-row" style="gap:6px;justify-content:flex-end;margin-top:4px">'
+      + '<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" id="rpAiRowArchive">归档移除</button>'
+      + '<button type="button" class="tv-btn tv-btn-primary tv-btn-sm" id="rpAiRowSave">' + (isAdmin ? '保存纠偏并记入迭代' : '保存纠偏') + '</button>'
+      + '</div>';
+  }else{
+    h += '<div class="tv-muted" style="font-size:11.5px;padding-top:2px">当前为只读视图，如需修正数据请联系有台账编辑权限的成员或管理员。</div>';
+  }
+  h += '</div></div>';
 
   var tl = Array.isArray(row.timeline) ? row.timeline : [];
   h += '<div class="tv-drawer-section"><h4>跨文档演变时间线（' + tl.length + '）</h4>';
@@ -70,6 +79,7 @@ function rpOpenAiRowDrawer(board, row, onRefresh){
   h += '</div>';
   if(!body) return;
   body.innerHTML = h;
+  if(!canEdit) return;
   var sv = body.querySelector('#rpAiRowSave');
   if(sv) sv.onclick = function(){
     var patch = {};
@@ -98,8 +108,21 @@ function rpOpenAiRowDrawer(board, row, onRefresh){
 
 function rpOpenAiBoardEditModal(board, skills, onDone){
   if(!board) return;
+  var isAdmin = Boolean(TV.can && TV.can('is_admin'));
   var skList = Array.isArray(skills) ? skills : [];
   var mounted = new Set(board.mounted_skill_codes || []);
+  if(!isAdmin){
+    var mNames = skList.filter(function(s){ return mounted.has(s.code); }).map(function(s){ return '<span class="tv-badge blue">' + esc(s.name) + ' v' + Number(s.version || 1) + '</span>'; }).join(' ');
+    var colTxt = (board.columns || []).map(function(c){ return '<span class="tv-badge">' + esc(c.label || c.key) + '</span>'; }).join(' ');
+    TV.modal('报表结构与挂载技能（只读）：' + board.name,
+      '<div style="display:grid;gap:7px">'
+      + '<div class="tv-muted" style="font-size:12px">仅系统管理员可调整报表结构、挂载技能或删除报表。</div>'
+      + '<div><span class="tv-muted">板块分组：</span>' + esc(board.sector_group || '综合业务') + '</div>'
+      + '<div><span class="tv-muted">文档匹配提示：</span>' + esc(board.doc_hints || '-') + '</div>'
+      + '<div><span class="tv-muted">已挂载技能：</span><div class="tv-row" style="gap:5px;flex-wrap:wrap;margin-top:4px">' + (mNames || '<span class="tv-muted">默认通用技能</span>') + '</div></div>'
+      + '<div><span class="tv-muted">报表列：</span><div class="tv-row" style="gap:5px;flex-wrap:wrap;margin-top:4px">' + (colTxt || '<span class="tv-muted">-</span>') + '</div></div></div>');
+    return;
+  }
   var skHtml = skList.map(function(s){
     return '<label class="tv-badge" style="cursor:pointer;gap:4px"><input type="checkbox" data-bsk="' + esc(s.code) + '"' + (mounted.has(s.code) ? ' checked' : '') + '> ' + esc(s.name) + ' v' + s.version + '</label>';
   }).join(' ');
@@ -150,6 +173,7 @@ function rpOpenAiBoardEditModal(board, skills, onDone){
 }
 
 function rpOpenTelemetryModal(){
+  if(!(TV.can && TV.can('is_admin'))){ TV.toast('权限不足，请联系管理员开通', 'warn'); return; }
   var c = TV.modal('在线大模型精准调用观测', '<p class="tv-muted">正在加载调用账本…</p>');
   if(!c) return;
   TV.api('GET', '/api/ai-reports/telemetry?limit=30').then(function(res){

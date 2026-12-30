@@ -3,6 +3,8 @@
  * 支持任意行业动态列渲染、核验徽标、证据抽屉入口与可折叠高管摘要条。
  */
 export const reportsAiJs = String.raw`
+function rpAiIsAdmin(){ return Boolean(TV.can && TV.can('is_admin')); }
+function rpAiCanEditRow(){ return Boolean(TV.can && (TV.can('is_admin') || TV.can('can_edit_ledger'))); }
 function rpAiMoney(v){
   var n = Number(String(v == null ? '' : v).replace(/[,，\s¥￥]/g, ''));
   if(!isFinite(n)) return esc(v == null || v === '' ? '-' : String(v));
@@ -54,6 +56,7 @@ function rpAiCellHtml(col, val, row){
   return TV.fitTextHtml(String(val), { bold: isPrimary, maxW: isPrimary ? 230 : 190 }) + (locked ? ' <span class="tv-muted" style="font-size:10px">[锁]</span>' : '');
 }
 function rpAiBriefingKpisHtml(aiHub){
+  var isAdmin = rpAiIsAdmin();
   var corpus = (aiHub && aiHub.corpus) || {};
   var boards = (aiHub && Array.isArray(aiHub.boards)) ? aiHub.boards : [];
   var tel = (aiHub && aiHub.telemetry) || {};
@@ -63,11 +66,14 @@ function rpAiBriefingKpisHtml(aiHub){
     + '<span class="tv-wb-kpi"><span class="tv-muted">已分类</span><b style="color:var(--green)">' + Number(corpus.classifiedDocs || 0) + '</b></span>'
     + '<span class="tv-wb-kpi"><span class="tv-muted">AI报表</span><b>' + boards.length + '</b></span>'
     + '<span class="tv-wb-kpi"><span class="tv-muted">汇总记录</span><b>' + rowSum + '</b></span>'
-    + '<span class="tv-wb-kpi"><span class="tv-muted">缓存命中</span><b style="color:var(--primary)">' + Number(tel.cacheHitRate || 0) + '%</b></span>'
-    + '<button type="button" class="tv-kpi-pill" data-rp-open-skills="feedback"><span class="tv-muted">待提炼纠偏</span><b style="color:' + (openFb > 0 ? 'var(--amber)' : 'var(--green)') + '">' + openFb + '</b></button>'
-    + '<span class="tv-muted" style="margin-left:auto">AI自主规划 · 人工只需纠偏即可迭代技能</span>';
+    + (isAdmin
+      ? ('<span class="tv-wb-kpi"><span class="tv-muted">缓存命中</span><b style="color:var(--primary)">' + Number(tel.cacheHitRate || 0) + '%</b></span>'
+        + '<button type="button" class="tv-kpi-pill" data-rp-open-skills="feedback"><span class="tv-muted">待提炼纠偏</span><b style="color:' + (openFb > 0 ? 'var(--amber)' : 'var(--green)') + '">' + openFb + '</b></button>'
+        + '<span class="tv-muted" style="margin-left:auto">AI自主规划 · 人工只需纠偏即可迭代技能</span>')
+      : '<span class="tv-muted" style="margin-left:auto">只读视图 · 仅展示您有权限的数据</span>');
 }
 function rpAiBriefingHtml(aiHub){
+  var isAdmin = rpAiIsAdmin();
   var boards = (aiHub && Array.isArray(aiHub.boards)) ? aiHub.boards : [];
   var brief = aiHub && aiHub.briefing;
   var run = aiHub && aiHub.latestRun;
@@ -80,23 +86,31 @@ function rpAiBriefingHtml(aiHub){
       + '<b style="font-size:13px">' + esc(brief.title || '全板块决策简报') + '</b>'
       + (brief.model_used ? ('<span class="tv-badge">' + esc(brief.model_used) + '</span>') : '')
       + '<span style="flex:1"></span>'
-      + '<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-rp-ai-run="summarize">刷新简报</button></div>'
+      + (isAdmin ? '<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-rp-ai-run="summarize">刷新简报</button>' : '')
+      + '</div>'
       + '<div style="font-size:12px;line-height:1.5;white-space:pre-wrap">' + esc(brief.briefing_md) + '</div>'
       + (risks.length ? ('<div class="tv-row" style="gap:5px;margin-top:5px;flex-wrap:wrap">' + risks.slice(0, 5).map(function(r){ return '<span class="tv-badge ' + (r.level === 'high' ? 'red' : 'amber') + '">风险: ' + esc(r.text || '') + '</span>'; }).join('') + '</div>') : '')
       + (prios.length ? ('<div class="tv-row" style="gap:6px;margin-top:5px;flex-wrap:wrap;font-size:11.5px">' + prios.slice(0, 4).map(function(p){ return '<span class="tv-badge blue">优先: ' + esc(p.text || '') + (p.board ? (' [' + esc(p.board) + ']') : '') + '</span>'; }).join('') + '</div>') : '')
       + '</div>';
   }
   if(run && (run.status === 'skipped_no_llm' || run.status === 'failed')){
+    var errText = isAdmin
+      ? (esc(run.error_msg || '在线大模型尚未就绪') + ' · <a href="#/settings">前往配置模型</a>')
+      : (run.status === 'skipped_no_llm' ? '在线大模型尚未就绪，请联系管理员配置模型' : '最近一次分析更新未完成，请联系管理员排查');
     h += '<div class="tv-card" style="padding:7px 10px;border-color:var(--amber);background:var(--amber-soft);color:var(--amber);font-size:12px">'
-      + esc(run.error_msg || '在线大模型尚未就绪') + ' · <a href="#/settings">前往配置模型</a></div>';
+      + errText + '</div>';
   }
   if(!boards.length){
     h += '<div class="tv-card" style="padding:18px;text-align:center;background:var(--surface-2)">'
       + '<b style="font-size:13.5px">尚未生成 AI 自主规划报表</b>'
-      + '<p class="tv-muted" style="margin:6px 0 10px">在顶部输入你想关注的业务目标（也可留空），点击「AI 规划生成」，大模型会自动扫描已授权知识库目录分布、挂载对应技能、规划专属报表结构并抽取证据汇总。</p>'
+      + '<p class="tv-muted" style="margin:6px 0 10px">'
+      + (isAdmin
+        ? '在顶部输入你想关注的业务目标（也可留空），点击「AI 规划生成」，大模型会自动扫描已授权知识库目录分布、挂载对应技能、规划专属报表结构并抽取证据汇总。'
+        : '请联系管理员运行「AI 规划生成」，生成后即可在此查看您权限范围内的分析报表。')
+      + '</p>'
       + '<div class="tv-row" style="justify-content:center;gap:6px">'
-      + '<button type="button" class="tv-btn tv-btn-primary tv-btn-sm" data-rp-ai-run="full">立即全自动规划生成</button>'
-      + '<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-rp-open-skills="skills">查看/挂载分析技能</button>'
+      + (isAdmin ? '<button type="button" class="tv-btn tv-btn-primary tv-btn-sm" data-rp-ai-run="full">立即全自动规划生成</button>' : '')
+      + '<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-rp-open-skills="skills">' + (isAdmin ? '查看/挂载分析技能' : '查看分析技能') + '</button>'
       + '</div></div>';
   }else{
     h += '<div class="tv-dept-ov-grid" style="padding:0">' + boards.map(function(b){
@@ -121,7 +135,7 @@ function rpAiBriefingHtml(aiHub){
         + '<div class="tv-row" style="margin-top:auto;padding-top:4px;border-top:1px solid var(--border);gap:5px">'
         + '<span class="tv-muted" style="font-size:10.5px">v' + Number(b.schema_version || 1) + ' · 技能:' + ((b.mounted_skill_codes || []).length || 1) + '</span>'
         + '<span style="flex:1"></span>'
-        + '<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-rp-aiboard-edit="' + esc(b.id) + '">调结构</button>'
+        + (isAdmin ? ('<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-rp-aiboard-edit="' + esc(b.id) + '">调结构</button>') : '')
         + '<button type="button" class="tv-btn tv-btn-primary tv-btn-sm" data-rp-tab="ai:' + esc(b.id) + '">打开报表</button>'
         + '</div></div>';
     }).join('') + '</div>';
@@ -129,6 +143,7 @@ function rpAiBriefingHtml(aiHub){
   return h + '</div>';
 }
 function rpAiBoardKpisHtml(board, filter){
+  var isAdmin = rpAiIsAdmin();
   var st = board.stats || {};
   function pill(fk, label, val, cls){
     return '<button type="button" class="tv-kpi-pill' + (filter === fk ? ' active' : '') + '" data-rp-filter="' + esc(fk) + '">'
@@ -143,8 +158,10 @@ function rpAiBoardKpisHtml(board, filter){
     + pill('ai_review', '待复核', Number(st.needsReviewCount || 0) + '条', Number(st.needsReviewCount || 0) > 0 ? 'red' : '')
     + pill('ai_locked', '已纠偏', Number(st.humanLockedCount || 0) + '条', 'blue')
     + '<span style="flex:1"></span>'
-    + '<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-rp-aiboard-run="' + esc(board.id) + '">重抽本表</button>'
-    + '<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-rp-aiboard-edit="' + esc(board.id) + '">调结构与技能</button>';
+    + (isAdmin
+      ? ('<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-rp-aiboard-run="' + esc(board.id) + '">重抽本表</button>'
+        + '<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-rp-aiboard-edit="' + esc(board.id) + '">调结构与技能</button>')
+      : '');
   return h;
 }
 function rpAiRowLatestDate(row, dateCols){
@@ -205,6 +222,8 @@ function rpAiBoardHtml(board, filter, activeRowId){
       + risks.slice(0, 2).map(function(rk){ return '<span class="tv-badge ' + (rk.level === 'high' ? 'red' : 'amber') + '">' + esc(rk.text || '') + '</span>'; }).join('')
       + '</div>';
   }
+  var canEditRow = rpAiCanEditRow();
+  var isAdmin = rpAiIsAdmin();
   var h = sumBar + '<table class="tv-table tv-table-dense"><thead><tr>'
     + cols.map(function(c, idx){
       var cls = (idx === 0 ? 'tv-sticky-col' : '') + (c.type === 'money' || c.type === 'count' ? ' num' : '');
@@ -213,9 +232,9 @@ function rpAiBoardHtml(board, filter, activeRowId){
     }).join('')
     + (TV.tableSort ? TV.tableSort.th(tk, '_tl', '时间线', 'num tv-col-sep', defCol === '_latest' ? '' : '') : '<th class="num tv-col-sep">时间线</th>')
     + (TV.tableSort ? TV.tableSort.th(tk, '_ver', '核验', '', '') : '<th>核验</th>')
-    + '<th class="tv-col-sep">原件 / 纠偏</th></tr></thead><tbody>';
+    + '<th class="tv-col-sep">' + (canEditRow ? '原件 / 纠偏' : '原件 / 详情') + '</th></tr></thead><tbody>';
   if(!rows.length){
-    return h + '<tr><td colspan="' + (cols.length + 3) + '" class="tv-muted" style="text-align:center;padding:18px">当前报表暂无匹配记录，可点击上方「重抽本表」或检查知识库分类纠偏。</td></tr></tbody></table>';
+    return h + '<tr><td colspan="' + (cols.length + 3) + '" class="tv-muted" style="text-align:center;padding:18px">' + (isAdmin ? '当前报表暂无匹配记录，可点击上方「重抽本表」或检查知识库分类纠偏。' : '当前报表暂无您有权限的记录。') + '</td></tr></tbody></table>';
   }
   rows.forEach(function(r){
     var sel = Number(activeRowId) === Number(r.id);
@@ -231,7 +250,7 @@ function rpAiBoardHtml(board, filter, activeRowId){
       + '<td>' + rpAiVerBadge(r) + '</td>'
       + '<td class="tv-col-sep" style="white-space:nowrap">'
       + (directRef ? ('<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-preview-open="' + esc(ref0) + '" data-preview-title="源文档原件">原件</button> ') : '')
-      + '<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-rp-airow="' + esc(r.id) + '" data-rp-aibid="' + esc(board.id) + '">详情/纠偏</button>'
+      + '<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-rp-airow="' + esc(r.id) + '" data-rp-aibid="' + esc(board.id) + '">' + (canEditRow ? '详情/纠偏' : '查看详情') + '</button>'
       + '</td></tr>';
   });
   return h + '</tbody></table>';

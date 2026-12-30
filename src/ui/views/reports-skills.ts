@@ -3,47 +3,72 @@
  */
 export const reportsSkillsJs = String.raw`
 function rpOpenSkillsCenter(initialTab, onChanged){
-  var st = { tab: initialTab || 'skills', skills: [], feedback: [], clsDocs: [], boards: [] };
-  var c = TV.modal('分析技能挂载与自适应纠偏中心', '<p class="tv-muted">正在加载…</p>');
+  var isAdmin = Boolean(TV.can && TV.can('is_admin'));
+  var initTab = (!isAdmin && initialTab === 'feedback') ? 'skills' : (initialTab || 'skills');
+  var st = { tab: initTab, skills: [], feedback: [], clsDocs: [], boards: [] };
+  var c = TV.modal(isAdmin ? '分析技能挂载与自适应纠偏中心' : '分析技能与文档归类（只读）', '<p class="tv-muted">正在加载…</p>');
   if(!c) return;
   var modalEl = c.closest('.tv-modal');
   if(modalEl) modalEl.style.width = 'min(920px,95vw)';
 
   async function load(){
     try{
-      var res = await Promise.all([
+      var reqs = [
         TV.api('GET', '/api/ai-reports/skills'),
-        TV.api('GET', '/api/ai-reports/feedback?status=open&limit=60'),
         TV.api('GET', '/api/ai-reports/docs/classifications?limit=80'),
         TV.api('GET', '/api/ai-reports/hub')
-      ]);
+      ];
+      if(isAdmin) reqs.push(TV.api('GET', '/api/ai-reports/feedback?status=open&limit=60'));
+      var res = await Promise.all(reqs);
       st.skills = Array.isArray(res[0]) ? res[0] : [];
-      st.feedback = Array.isArray(res[1]) ? res[1] : [];
-      st.clsDocs = Array.isArray(res[2]) ? res[2] : [];
-      st.boards = (res[3] && Array.isArray(res[3].boards)) ? res[3].boards : [];
+      st.clsDocs = Array.isArray(res[1]) ? res[1] : [];
+      st.boards = (res[2] && Array.isArray(res[2].boards)) ? res[2].boards : [];
+      st.feedback = (isAdmin && Array.isArray(res[3])) ? res[3] : [];
       render();
     }catch(e){ c.innerHTML = '<p class="tv-error">加载失败：' + esc((e && e.message) || '请重试') + '</p>'; }
   }
 
+  function readonlyBanner(){
+    if(isAdmin) return '';
+    return '<div class="tv-card" style="padding:7px 10px;margin-bottom:8px;background:var(--surface-2);font-size:12px;color:var(--muted)">'
+      + '当前为只读查看模式：仅展示您权限范围内的已启用分析技能与文档归类结果；新增、编辑、启停挂载、版本回滚、纠偏审核与分类改判仅系统管理员可操作。</div>';
+  }
+
+  function boardLabel(code){
+    var hit = st.boards.filter(function(b){ return b.code === code; })[0];
+    return hit ? hit.name : code;
+  }
+
   function skillsHtml(){
     var h = '<div class="tv-row" style="margin-bottom:8px;gap:6px">'
-      + '<span class="tv-muted" style="flex:1">每个技能是一份可版本化、可回滚的 Markdown 规则包，规划与抽取时按触发线索自动挂载。</span>'
-      + '<button type="button" class="tv-btn tv-btn-primary tv-btn-sm" id="skNewBtn">+ 新建挂载技能</button></div>'
+      + '<span class="tv-muted" style="flex:1">每个技能是一份可版本化、可回滚的规则包，规划与抽取时按触发线索自动挂载。</span>'
+      + (isAdmin ? '<button type="button" class="tv-btn tv-btn-primary tv-btn-sm" id="skNewBtn">+ 新建挂载技能</button>' : '')
+      + '</div>'
       + '<table class="tv-table tv-table-dense"><thead><tr><th>技能名称</th><th>版本 / 来源</th><th>挂载</th><th class="num">命中 / 纠偏</th><th>触发线索</th><th>操作</th></tr></thead><tbody>';
+    if(!st.skills.length){
+      return h + '<tr><td colspan="6" class="tv-muted" style="text-align:center;padding:18px">当前暂无您权限范围内已启用的分析技能。</td></tr></tbody></table>';
+    }
     st.skills.forEach(function(s){
       var ori = s.origin === 'ai_evolved' ? '<span class="tv-badge amber">AI迭代</span>' : (s.origin === 'builtin' ? '<span class="tv-badge">预置</span>' : '<span class="tv-badge blue">自建</span>');
+      var swHtml = isAdmin
+        ? '<button type="button" class="tv-switch' + (s.enabled ? ' on' : '') + '" data-sk-toggle="' + esc(s.id) + '" data-sk-en="' + (s.enabled ? '1' : '0') + '"></button>'
+        : ('<span class="tv-badge ' + (s.enabled ? 'green' : '') + '">' + (s.enabled ? '已启用' : '已停用') + '</span>');
+      var actHtml = isAdmin
+        ? '<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-sk-edit="' + esc(s.id) + '">编辑规则</button> '
+          + '<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-sk-ver="' + esc(s.id) + '">版本回滚</button>'
+        : '<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-sk-view="' + esc(s.id) + '">查看规则</button>';
       h += '<tr><td>' + TV.fitTextHtml(s.name, { bold:true, maxW:180 }) + '</td>'
         + '<td><span class="tv-badge blue">v' + s.version + '</span> ' + ori + '</td>'
-        + '<td><button type="button" class="tv-switch' + (s.enabled ? ' on' : '') + '" data-sk-toggle="' + esc(s.id) + '" data-sk-en="' + (s.enabled ? '1' : '0') + '"></button></td>'
+        + '<td>' + swHtml + '</td>'
         + '<td class="num">' + Number(s.hit_count || 0) + ' / ' + Number(s.correction_count || 0) + '</td>'
         + '<td>' + TV.fitTextHtml(s.trigger_hints, { maxW:210, muted:true }) + '</td>'
-        + '<td style="white-space:nowrap"><button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-sk-edit="' + esc(s.id) + '">编辑规则</button> '
-        + '<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-sk-ver="' + esc(s.id) + '">版本回滚</button></td></tr>';
+        + '<td style="white-space:nowrap">' + actHtml + '</td></tr>';
     });
     return h + '</tbody></table>';
   }
 
   function feedbackHtml(){
+    if(!isAdmin) return '';
     var skOpts = '<option value="0">自动铸造为新技能</option>' + st.skills.map(function(s){
       return '<option value="' + esc(s.id) + '">迭代至：' + esc(s.name) + '（v' + s.version + '）</option>';
     }).join('');
@@ -64,30 +89,47 @@ function rpOpenSkillsCenter(initialTab, onChanged){
   }
 
   function docsHtml(){
-    if(!st.clsDocs.length) return '<p class="tv-muted" style="text-align:center;padding:18px">暂无已分类文档，请先在报表中心运行「AI 规划生成」或「增量更新」。</p>';
-    var h = '<table class="tv-table tv-table-dense"><thead><tr><th>文档标题</th><th>类型</th><th>当前归属报表</th><th>来源</th><th>调整归属</th></tr></thead><tbody>';
+    if(!st.clsDocs.length) return '<p class="tv-muted" style="text-align:center;padding:18px">' + (isAdmin ? '暂无已分类文档，请先在报表中心运行「AI 规划生成」或「增量更新」。' : '当前暂无您权限范围内的已归类文档。') + '</p>';
+    var h = '<table class="tv-table tv-table-dense"><thead><tr><th>文档标题</th><th>类型</th><th>当前归属报表</th><th>来源</th>'
+      + (isAdmin ? '<th>调整归属</th>' : '') + '</tr></thead><tbody>';
     st.clsDocs.forEach(function(d){
-      var bOpts = st.boards.map(function(b){
-        var checked = (d.matched_board_codes || []).indexOf(b.code) >= 0;
-        return '<label style="margin-right:6px;font-size:11px;cursor:pointer"><input type="checkbox" data-dc-b="' + esc(d.doc_id) + ':' + esc(b.code) + '"' + (checked ? ' checked' : '') + '>' + esc(b.name) + '</label>';
-      }).join('');
+      var names = (d.matched_board_codes || []).map(boardLabel).join('、') || '未纳入';
       h += '<tr><td>' + TV.fitTextHtml(d.title, { bold:true, maxW:180 }) + '</td>'
         + '<td>' + esc(d.doc_type || '-') + '</td>'
-        + '<td>' + TV.fitTextHtml((d.matched_board_codes || []).join('、') || '未纳入', { maxW:150, muted:true }) + '</td>'
-        + '<td><span class="tv-badge ' + (d.source === 'manual' ? 'blue' : '') + '">' + (d.source === 'manual' ? '人工' : 'AI') + '</span></td>'
-        + '<td style="white-space:normal">' + bOpts + ' <button type="button" class="tv-btn tv-btn-primary tv-btn-sm" data-dc-save="' + esc(d.doc_id) + '">改判</button></td></tr>';
+        + '<td>' + TV.fitTextHtml(names, { maxW:180, muted:true }) + '</td>'
+        + '<td><span class="tv-badge ' + (d.source === 'manual' ? 'blue' : '') + '">' + (d.source === 'manual' ? '人工' : 'AI') + '</span></td>';
+      if(isAdmin){
+        var bOpts = st.boards.map(function(b){
+          var checked = (d.matched_board_codes || []).indexOf(b.code) >= 0;
+          return '<label style="margin-right:6px;font-size:11px;cursor:pointer"><input type="checkbox" data-dc-b="' + esc(d.doc_id) + ':' + esc(b.code) + '"' + (checked ? ' checked' : '') + '>' + esc(b.name) + '</label>';
+        }).join('');
+        h += '<td style="white-space:normal">' + bOpts + ' <button type="button" class="tv-btn tv-btn-primary tv-btn-sm" data-dc-save="' + esc(d.doc_id) + '">改判</button></td>';
+      }
+      h += '</tr>';
     });
     return h + '</tbody></table>';
   }
 
+  function openSkillViewer(s){
+    TV.modal('查看分析技能：' + s.name,
+      '<div style="display:grid;gap:7px">'
+      + '<div class="tv-row" style="gap:6px"><span class="tv-badge blue">v' + Number(s.version || 1) + '</span>'
+      + '<span class="tv-badge ' + (s.enabled ? 'green' : '') + '">' + (s.enabled ? '已启用' : '已停用') + '</span>'
+      + '<span class="tv-muted" style="font-size:12px">只读查看，仅系统管理员可编辑或回滚版本</span></div>'
+      + '<div><span class="tv-muted" style="font-size:11.5px">用途简述：</span>' + esc(s.description || '-') + '</div>'
+      + '<div><span class="tv-muted" style="font-size:11.5px">触发线索：</span>' + esc(s.trigger_hints || '-') + '</div>'
+      + '<label class="tv-model-row"><span class="tv-muted">技能规则正文</span><textarea class="tv-textarea" rows="12" readonly style="font-family:var(--font-mono);font-size:12px;background:var(--surface-2)">' + esc(s.skill_md || '') + '</textarea></label></div>');
+  }
+
   function openSkillEditor(existing){
+    if(!isAdmin) return;
     var s = existing || { name:'', trigger_hints:'', description:'', skill_md:'# 技能名称\n\n## 抽取要点\n- \n' };
     var box = TV.modal(existing ? ('编辑技能：' + s.name) : '新建挂载分析技能',
       '<div style="display:grid;gap:7px">'
       + '<label class="tv-model-row"><span class="tv-muted">技能名称</span><input class="tv-input" id="skeName" value="' + esc(s.name) + '"></label>'
       + '<label class="tv-model-row"><span class="tv-muted">用途简述</span><input class="tv-input" id="skeDesc" value="' + esc(s.description || '') + '"></label>'
       + '<label class="tv-model-row"><span class="tv-muted">触发线索（关键词/文档类型）</span><input class="tv-input" id="skeHints" value="' + esc(s.trigger_hints || '') + '"></label>'
-      + '<label class="tv-model-row"><span class="tv-muted">技能规则正文（SKILL.md）</span><textarea class="tv-textarea" rows="10" style="font-family:var(--font-mono);font-size:12px" id="skeMd">' + esc(s.skill_md || '') + '</textarea></label>'
+      + '<label class="tv-model-row"><span class="tv-muted">技能规则正文</span><textarea class="tv-textarea" rows="10" style="font-family:var(--font-mono);font-size:12px" id="skeMd">' + esc(s.skill_md || '') + '</textarea></label>'
       + '<div class="tv-row" style="justify-content:flex-end"><button type="button" class="tv-btn tv-btn-primary tv-btn-sm" id="skeSave">保存并生成新版本</button></div></div>');
     if(!box) return;
     box.querySelector('#skeSave').onclick = function(){
@@ -107,17 +149,26 @@ function rpOpenSkillsCenter(initialTab, onChanged){
   function render(){
     var seg = '<div class="tv-sub-seg" style="margin-bottom:8px">'
       + '<button type="button" class="' + (st.tab === 'skills' ? 'active' : '') + '" data-skt="skills">已挂载技能（' + st.skills.length + '）</button>'
-      + '<button type="button" class="' + (st.tab === 'feedback' ? 'active' : '') + '" data-skt="feedback">人工纠偏队列（' + st.feedback.length + '）</button>'
-      + '<button type="button" class="' + (st.tab === 'docs' ? 'active' : '') + '" data-skt="docs">文档分类纠偏（' + st.clsDocs.length + '）</button></div>';
-    c.innerHTML = seg + (st.tab === 'feedback' ? feedbackHtml() : (st.tab === 'docs' ? docsHtml() : skillsHtml()));
+      + (isAdmin ? ('<button type="button" class="' + (st.tab === 'feedback' ? 'active' : '') + '" data-skt="feedback">人工纠偏队列（' + st.feedback.length + '）</button>') : '')
+      + '<button type="button" class="' + (st.tab === 'docs' ? 'active' : '') + '" data-skt="docs">' + (isAdmin ? '文档分类纠偏' : '文档归类结果') + '（' + st.clsDocs.length + '）</button></div>';
+    var body = (st.tab === 'feedback' && isAdmin) ? feedbackHtml() : (st.tab === 'docs' ? docsHtml() : skillsHtml());
+    c.innerHTML = readonlyBanner() + seg + body;
     c.onclick = function(ev){
       var t = ev.target; if(!t || !t.closest) return;
-      var tb = t.closest('[data-skt]'); if(tb){ st.tab = tb.getAttribute('data-skt'); render(); return; }
+      var tb = t.closest('[data-skt]');
+      if(tb){
+        var nextTab = tb.getAttribute('data-skt');
+        if(nextTab === 'feedback' && !isAdmin) return;
+        st.tab = nextTab; render(); return;
+      }
+      var vw = t.closest('[data-sk-view]');
+      if(vw){ var vsk = st.skills.filter(function(x){ return Number(x.id) === Number(vw.getAttribute('data-sk-view')); })[0]; if(vsk) openSkillViewer(vsk); return; }
+      if(!isAdmin) return;
       if(t.closest('#skNewBtn')){ openSkillEditor(null); return; }
       var tg = t.closest('[data-sk-toggle]');
       if(tg){
         var id = Number(tg.getAttribute('data-sk-toggle')), en = tg.getAttribute('data-sk-en') !== '1';
-        TV.api('PUT', '/api/ai-reports/skills/' + id, { enabled: en }).then(function(){ load(); if(onChanged) onChanged(); }); return;
+        TV.api('PUT', '/api/ai-reports/skills/' + id, { enabled: en }).then(function(){ load(); if(onChanged) onChanged(); }).catch(function(e){ TV.toast((e && e.message) || '操作失败', 'err'); }); return;
       }
       var ed = t.closest('[data-sk-edit]');
       if(ed){ var sk = st.skills.filter(function(x){ return Number(x.id) === Number(ed.getAttribute('data-sk-edit')); })[0]; if(sk) openSkillEditor(sk); return; }
@@ -132,12 +183,12 @@ function rpOpenSkillsCenter(initialTab, onChanged){
             var rb = e2.target && e2.target.closest ? e2.target.closest('[data-rbv]') : null; if(!rb) return;
             TV.api('POST', '/api/ai-reports/skills/' + sid + '/rollback', { version: Number(rb.getAttribute('data-rbv')) }).then(function(){
               TV.toast('已回滚至 v' + rb.getAttribute('data-rbv'), 'ok'); rpOpenSkillsCenter('skills', onChanged);
-            });
+            }).catch(function(e){ TV.toast((e && e.message) || '回滚失败', 'err'); });
           };
-        }); return;
+        }).catch(function(e){ TV.toast((e && e.message) || '读取版本失败', 'err'); }); return;
       }
       var dis = t.closest('[data-fb-dis]');
-      if(dis){ TV.api('POST', '/api/ai-reports/feedback/' + dis.getAttribute('data-fb-dis') + '/dismiss', {}).then(function(){ load(); if(onChanged) onChanged(); }); return; }
+      if(dis){ TV.api('POST', '/api/ai-reports/feedback/' + dis.getAttribute('data-fb-dis') + '/dismiss', {}).then(function(){ load(); if(onChanged) onChanged(); }).catch(function(e){ TV.toast((e && e.message) || '操作失败', 'err'); }); return; }
       if(t.closest('#fbEvolveBtn')){
         var btn = t.closest('#fbEvolveBtn'); btn.disabled = true; btn.textContent = '提炼中…';
         var tid = Number((c.querySelector('#fbTargetSk') || {}).value || 0);
