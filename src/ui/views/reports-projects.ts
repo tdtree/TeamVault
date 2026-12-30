@@ -146,7 +146,7 @@ function rpProjChangesHtml(rows){
       + '<td class="tv-col-sep">' + TV.fitTextHtml(c.impact_schedule, { maxW:140, muted:true }) + '</td>'
       + '<td class="num">' + costHtml + '</td>'
       + '<td class="tv-col-sep" style="white-space:nowrap"><span class="tv-badge ' + st[0] + '">' + esc(st[1]) + '</span> '
-      + (c.source_ref ? ('<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-preview-open="' + esc(c.source_ref) + '" data-preview-title="变更单原件">原件</button> ') : '')
+      + (c.source_ref && (TV.fpExt && TV.fpExt.isPreviewableRef ? TV.fpExt.isPreviewableRef(c.source_ref) : /^(nas:|blob:|output:)/.test(String(c.source_ref || '').trim())) ? ('<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-preview-open="' + esc(c.source_ref) + '" data-preview-title="变更单原件">原件</button> ') : '')
       + '<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-rp-chgedit="' + esc(c.id) + '">编辑</button></td></tr>';
   });
   return h + '</tbody></table>';

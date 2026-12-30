@@ -1,5 +1,6 @@
 import { afterAll, describe, expect, it } from 'vitest'
-import { mkdtempSync, readdirSync, rmdirSync, unlinkSync } from 'node:fs'
+import { mkdtempSync, readdirSync, readFileSync, rmdirSync, unlinkSync } from 'node:fs'
+import vm from 'node:vm'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { AddressInfo } from 'node:net'
@@ -454,5 +455,56 @@ describe('project-tree · HTTP 接口与权限隔离', () => {
     ).run(JSON.stringify({ project_name: '机密分包项目', vendor_name: '某保密团队', subcontract_amount: 999999 }), Date.now())
     const hiddenMatches = findMatchingRecordedProjects(db, '机密分包项目 把甲方最终价格记录进去', salesUser)
     expect(hiddenMatches.find((m) => m.project_name === '机密分包项目')).toBeUndefined()
+
+    // 跨部门 PUT/DELETE 隔离：即使拥有 can_edit_ledger + can_view_all_quotes，也不可修改/删除无权访问部门的报价树记录
+    const crossDeptUserId = Number(
+      db
+        .prepare(
+          `INSERT INTO users (username, display_name, password_hash, is_admin, can_view_finance, can_view_all_quotes, can_edit_ledger, can_manage_kb, active, must_change_pwd, created_at)
+           VALUES ('cross_editor', '跨部门测试', ?, 0, 0, 1, 1, 0, 1, 0, ?)`,
+        )
+        .run(await hashPassword('Passw0rd!Test'), Date.now()).lastInsertRowid,
+    )
+    const crossToken = createSession(db, crossDeptUserId).token
+    const otherDept = db.prepare(`SELECT id FROM departments WHERE code = 'finance'`).get() as { id: number }
+    const deptProj = await req('POST', '/api/projects/0/quote-entries', adminToken, {
+      project_name: '跨部门隔离项目',
+      department_id: otherDept.id,
+      side: 'client',
+      kind: 'quote',
+      amount: 100000,
+    })
+    expect(deptProj.status).toBe(200)
+    const deptEntryId = deptProj.json.data.entry.id
+    const crossPut = await req('PUT', `/api/projects/quote-entries/${deptEntryId}`, crossToken, { amount: 1 })
+    expect(crossPut.status).toBe(403)
+    const crossDel = await req('DELETE', `/api/projects/quote-entries/${deptEntryId}`, crossToken)
+    expect(crossDel.status).toBe(403)
+  })
+
+  it('reports-projects.ts 变更单预览按钮仅对可预览前缀渲染', () => {
+    const src = readFileSync(join(process.cwd(), 'src', 'ui', 'views', 'reports-projects.ts'), 'utf8')
+    expect(src).toContain('isPreviewableRef')
+    expect(src.split(/\r?\n/).length).toBeLessThanOrEqual(300)
+    const match = /String\.raw`([\s\S]*)`/.exec(src)
+    expect(match).toBeTruthy()
+    const sandbox: any = {
+      TV: {
+        fitTextHtml: (s: string) => String(s || ''),
+        tableSort: null,
+        fpExt: { isPreviewableRef: (ref: string) => /^(nas:|blob:|output:)/.test(String(ref || '').trim()) },
+      },
+      esc: (s: string) => String(s ?? ''),
+      rpMoney: (n: number) => String(n),
+      rpCanFinance: () => true,
+    }
+    vm.createContext(sandbox)
+    vm.runInContext(match![1], sandbox)
+    const htmlChat = sandbox.rpProjChangesHtml([{ id: 1, project_name: '测试', change_summary: '摘要', source_ref: 'chat:7' }])
+    expect(htmlChat).not.toContain('data-preview-open')
+    const htmlBare = sandbox.rpProjChangesHtml([{ id: 2, project_name: '测试', change_summary: '摘要', source_ref: 'bare.pdf' }])
+    expect(htmlBare).not.toContain('data-preview-open')
+    const htmlNas = sandbox.rpProjChangesHtml([{ id: 3, project_name: '测试', change_summary: '摘要', source_ref: 'nas:2:a.pdf' }])
+    expect(htmlNas).toContain('data-preview-open="nas:2:a.pdf"')
   })
 })
