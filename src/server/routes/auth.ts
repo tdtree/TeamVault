@@ -1,5 +1,4 @@
 import {
-  assertSpaceAccess,
   getSpaceScope,
   getUserSpaceIds,
   hasDepartmentPlugin,
@@ -1066,8 +1065,4 @@ export function registerAuthRoutes(router: Router, _appCtx: AppContext): void {
     )
     ctx.ok({ id: userId, space_ids: listUserSpaceIds(ctx.db, userId) })
   })
-
-  // 避免未使用导入告警（hasFeature / assertSpaceAccess 供后续权限扩展复用）
-  void hasFeature
-  void assertSpaceAccess
 }

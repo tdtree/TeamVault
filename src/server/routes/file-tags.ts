@@ -2,7 +2,6 @@ import { canAccessSpace, hasFeature, PERMISSION_DENIED_ERROR } from '../../auth/
 import { canAccessDepartment } from '../../departments/service.js'
 import { enqueueIngestJob } from '../../ingest-fs/job-queue.js'
 import {
-  autoTagFiles,
   createCustomTag,
   findFileRelations,
   listAllTags,
@@ -61,46 +60,6 @@ export function registerFileTagsRoutes(router: Router, _appCtx: AppContext): voi
     } catch (err: any) {
       throw ctx.fail(400, String(err?.message ?? '新建标签失败'))
     }
-  })
-
-  router.add('POST', '/api/tags/auto-classify', async (ctx) => {
-    const user = ctx.requireUser()
-    if (!hasFeature(user, 'can_manage_kb') && !hasFeature(user, 'can_edit_ledger')) {
-      throw ctx.fail(403, PERMISSION_DENIED_ERROR)
-    }
-    const body = await ctx.readJson<any>()
-    const deptId = Number(body?.departmentId ?? body?.department_id) || undefined
-    const spaceId = Number(body?.spaceId ?? body?.space_id) || undefined
-    if (deptId && !canAccessDepartment(ctx.db, user, deptId)) throw ctx.fail(403, PERMISSION_DENIED_ERROR)
-    if (spaceId && !canAccessSpace(ctx.db, user, spaceId)) throw ctx.fail(403, PERMISSION_DENIED_ERROR)
-    const stat = autoTagFiles(ctx.db, { deptId, spaceId, limit: Number(body?.limit) || 1000, now: ctx.nowMs() })
-    ctx.ok(stat)
-  })
-
-  router.add('GET', '/api/tags/pending', async (ctx) => {
-    const user = ctx.requireUser()
-    const isAdmin = Number(user.is_admin) === 1
-    const rows = ctx.db
-      .prepare(
-        `SELECT source_ref, title, space_id, department_id, reason, updated_at
-         FROM file_tags WHERE tag_code = ? OR needs_review = 1
-         ORDER BY updated_at DESC LIMIT 200`,
-      )
-      .all(PENDING_TAG_CODE) as Array<{
-      source_ref: string
-      title: string
-      space_id: number | null
-      department_id: number | null
-      reason: string
-      updated_at: number
-    }>
-    const filtered = rows.filter((r) => {
-      if (isAdmin) return true
-      if (r.department_id && !canAccessDepartment(ctx.db, user, Number(r.department_id))) return false
-      if (r.space_id && !canAccessSpace(ctx.db, user, Number(r.space_id))) return false
-      return true
-    })
-    ctx.ok(filtered)
   })
 
   router.add('PUT', '/api/files/tags', async (ctx) => {

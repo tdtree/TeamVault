@@ -1,6 +1,6 @@
 /**
- * 设置视图附：连通诊断卡片渲染（三路模型测试与精排测试共用）与统一测试入口。
- * 导出的 JS 片段被 settings-models.ts 拼进同一个闭包，复用其中的 $、esc、TV。
+ * 设置视图附：连通诊断卡片渲染（供 settings-models-v2.ts 单通道与全部测试使用）。
+ * 导出的 JS 片段被 settings-models.ts 拼进同一个闭包，复用其中的 esc。
  */
 export const settingsModelDiagJs = String.raw`
 var ST_TARGET_NAMES={chat:'对话模型',vision:'视觉识字模型',embed:'向量检索模型',rerank:'检索精排模型'};
@@ -36,43 +36,5 @@ function stDiagCardHtml(target,r){
   if(detailText!=='')html+=stDiagItemHtml('错误详情','<span class="tv-diag-mono '+(ok?'tv-muted':'tv-error')+'">'+esc(detailText)+'</span>');
   html+='</div></div>';
   return html;
-}
-
-function stRenderDiagCards(targets,res,boxId){
-  res=res||{};
-  var failNames=[];
-  var html='';
-  targets.forEach(function(t){
-    var r=res[t];
-    if(!r)r={ok:false,errorDetail:'本次测试未返回该模型的结果'};
-    if(!r.ok)failNames.push(ST_TARGET_NAMES[t]||t);
-    html+=stDiagCardHtml(t,r);
-  });
-  var box=$('#'+boxId);
-  if(box)box.innerHTML=html;
-  var single=targets.length===1;
-  var scope=single?(ST_TARGET_NAMES[targets[0]]||'模型'):'三路';
-  var allOk=failNames.length===0;
-  var msg=allOk
-    ?(single?scope+'连通成功':'三路连通测试全部通过')
-    :(single?scope+'连通未通过：'+failNames.join('、'):'三路连通测试有未通过的模型：'+failNames.join('、'));
-  TV.toast(msg,allOk?'ok':'warn');
-}
-
-/* 统一测试入口：只请求指定目标，结果写入指定诊断区域，不覆盖其他区域 */
-async function stRunTestTargets(targets,btn,boxId,idleLabel,busyLabel){
-  var box=$('#'+boxId);
-  var oldLabel=btn?btn.textContent:(idleLabel||'连通测试');
-  if(btn){btn.disabled=true;btn.textContent=busyLabel||'正在测试…'}
-  if(box)box.innerHTML='<span class="tv-muted">正在逐项测试所选模型，请稍候…</span>';
-  try{
-    var res=await TV.api('POST','/api/settings/test-ai',{targets:targets});
-    stRenderDiagCards(targets,res,boxId);
-  }catch(e){
-    var msg=(e&&e.message)||'请检查配置后重试';
-    if(box)box.innerHTML='<span class="tv-error">连通测试未通过：'+esc(msg)+'</span>';
-    TV.toast('连通测试未通过：'+msg,'err');
-  }
-  if(btn){btn.disabled=false;btn.textContent=oldLabel||idleLabel||'连通测试'}
 }
 `

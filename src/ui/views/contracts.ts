@@ -12,8 +12,8 @@ const contractsCoreJs = String.raw`
 var esc=TV.esc;
 function $(s,r){return (r||document).querySelector(s)}
 function $$(s,r){return Array.prototype.slice.call((r||document).querySelectorAll(s))}
-function pad2(n){return (n<10?'0':'')+n}
-function money(v){var n=Number(v||0);if(!isFinite(n))n=0;var neg=n<0;n=Math.abs(n);var p=n.toFixed(2).split('.');p[0]=p[0].replace(/\B(?=(\d{3})+(?!\d))/g,',');return (neg?'-':'')+'¥'+p.join('.')}
+function pad2(n){return TV.fmt.pad2(n)}
+function money(v){return TV.fmt.money(v)}
 function me(){return (TV.state&&TV.state.me)||{}}
 function can(k){var m=me();var p=m.permissions||m;if(p&&p[k]!==undefined)return Boolean(p[k]);if(m[k]!==undefined)return Boolean(m[k]);if(m.user&&m.user[k]!==undefined)return Boolean(m.user[k]);return false}
 

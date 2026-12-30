@@ -930,12 +930,6 @@ export function createApp(ctx: AppContext): { server: Server; handler: (req: Inc
     }
   })
 
-  router.add('GET', '/api/files/preview-config', async (ctx) => {
-    ctx.requireUser()
-    const externalUrl = String(process.env.OFFICE_PREVIEW_URL ?? '').trim()
-    ctx.ok({ externalPreviewUrl: externalUrl })
-  })
-
   const handleApiRequest = async (
     req: IncomingMessage,
     res: ServerResponse,

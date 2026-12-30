@@ -40,7 +40,7 @@ function stWhShowResult(text,success){
   TV.toast(text||'测试完成',success?'ok':'warn');
 }
 async function stRunTest(type,btn){
-  var label={chat:'对话模型',vision:'视觉识字模型',embed:'向量检索模型',webhook:'提醒推送'}[type]||'连通测试';
+  var label={webhook:'提醒推送'}[type]||'连通测试';
   var oldLabel=btn?btn.textContent:'';
   if(btn){btn.disabled=true;btn.textContent='测试中…'}
   try{

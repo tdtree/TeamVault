@@ -8,35 +8,11 @@ var TV=window.TV=window.TV||{};
 var esc=TV.esc;
 function $(s,r){return (r||document).querySelector(s)}
 function $$(s,r){return Array.prototype.slice.call((r||document).querySelectorAll(s))}
-function pad2(n){return (n<10?'0':'')+n}
-function fmtTime(ms){if(!ms)return '-';var d=new Date(Number(ms));if(isNaN(d.getTime()))return '-';return d.getFullYear()+'-'+pad2(d.getMonth()+1)+'-'+pad2(d.getDate())+' '+pad2(d.getHours())+':'+pad2(d.getMinutes())}
+function fmtTime(ms){return TV.fmt.fmtTime(ms)}
+function lineDiff(oldMd,newMd){return TV.fmt.lineDiff(oldMd,newMd)}
 var SRC_LABEL={manual:'人工编辑',chat_iteration:'对话沉淀',rollback:'版本回滚'};
 var dm={dept:null,data:null,history:[],mode:'preview',diff:null,diffLabel:'',loading:false,canEdit:false};
 
-function splitLines(t){var s=String(t==null?'':t).replace(/\r\n/g,'\n').replace(/\r/g,'\n');if(!s)return [];var a=s.split('\n');if(a.length&&a[a.length-1]==='')a.pop();return a}
-function lineDiff(oldMd,newMd){
-  var a=splitLines(oldMd),b=splitLines(newMd),n=a.length,m=b.length,out=[];
-  if(n*m>250000){
-    var p=0;while(p<n&&p<m&&a[p]===b[p])p++;
-    var s=0;while(s<n-p&&s<m-p&&a[n-1-s]===b[m-1-s])s++;
-    for(var i=0;i<p;i++)out.push({k:'same',t:a[i]});
-    for(var i2=p;i2<n-s;i2++)out.push({k:'del',t:a[i2]});
-    for(var j2=p;j2<m-s;j2++)out.push({k:'add',t:b[j2]});
-    for(var k=n-s;k<n;k++)out.push({k:'same',t:a[k]});
-    return out;
-  }
-  var dp=[];for(var r=0;r<=n;r++){dp.push(new Array(m+1).fill(0))}
-  for(var i=n-1;i>=0;i--){for(var j=m-1;j>=0;j--){dp[i][j]=a[i]===b[j]?dp[i+1][j+1]+1:Math.max(dp[i+1][j],dp[i][j+1])}}
-  var x=0,y=0;
-  while(x<n&&y<m){
-    if(a[x]===b[y]){out.push({k:'same',t:a[x]});x++;y++}
-    else if(dp[x+1][y]>=dp[x][y+1]){out.push({k:'del',t:a[x]});x++}
-    else{out.push({k:'add',t:b[y]});y++}
-  }
-  while(x<n)out.push({k:'del',t:a[x++]});
-  while(y<m)out.push({k:'add',t:b[y++]});
-  return out;
-}
 function diffHtml(ops){
   if(!ops||!ops.length)return '<div class="tv-muted">两个版本内容一致，没有差异。</div>';
   var html='<div style="border:1px solid var(--border);border-radius:8px;overflow:auto;max-height:320px;font-family:ui-monospace,Consolas,monospace;font-size:12px;background:var(--card)">';
