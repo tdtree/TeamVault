@@ -24,6 +24,7 @@ import { fileExplorerJs } from './kit/file-explorer.js'
 import { homeViewJs } from './views/home.js'
 import { alertsViewJs } from './views/alerts.js'
 import { reportsViewJs } from './views/reports.js'
+import { projectTreeLinkJs } from './views/project-tree-link.js'
 import { projectTreeJs } from './views/project-tree.js'
 import { deptViewJs } from './views/dept.js'
 import { contractsViewJs } from './views/contracts.js'
@@ -118,6 +119,7 @@ const STATIC_APP_HTML = (() => {
     searchModalJs,
     homeViewJs,
     alertsViewJs,
+    projectTreeLinkJs,
     projectTreeJs,
     reportsViewJs,
     deptViewJs,

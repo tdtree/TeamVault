@@ -4,11 +4,17 @@ import type { SessionUserRow } from '../../auth/session.js'
 import { canAccessDepartment, canWriteDepartment } from '../../departments/service.js'
 import { clearPendingDraft } from '../../ai/pending-draft-state.js'
 import {
+  addProjectAlias,
   addProjectQuoteEntry,
+  deleteProjectAlias,
   deleteProjectQuoteEntry,
   ensureProjectTreeSchema,
   getProjectTree,
+  linkFinanceRecordToProject,
   listProjectTrees,
+  listUnlinkedFinanceRecords,
+  mergeSubprojectIntoParent,
+  suggestProjectsForText,
   updateProjectQuoteEntry,
 } from '../../ledger/project-tree.js'
 import type { ApiContext, AppContext, Router } from '../http.js'
@@ -46,6 +52,187 @@ export function registerProjectTreeRoutes(router: Router, _appCtx: AppContext): 
     const search = (ctx.query.get('search') ?? '').trim() || undefined
     const limit = Number(ctx.query.get('limit') ?? '200') || 200
     ctx.ok(listProjectTrees(ctx.db, user, { search, limit }))
+  })
+
+  // 1b) 智能相似项目推荐（别名/地区/关键词/往来方）
+  router.add('GET', '/api/projects/suggest', async (ctx) => {
+    const user = requireActiveReader(ctx)
+    const projectName = (ctx.query.get('q') ?? ctx.query.get('projectName') ?? '').trim()
+    const partyName = (ctx.query.get('party') ?? ctx.query.get('partyName') ?? '').trim()
+    const note = (ctx.query.get('note') ?? '').trim()
+    const excludeRaw = Number(ctx.query.get('excludeId') ?? '0')
+    const excludeProjectId = Number.isInteger(excludeRaw) && excludeRaw > 0 ? excludeRaw : undefined
+    const limitRaw = Number(ctx.query.get('limit') ?? '5')
+    const limit = Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(20, Math.floor(limitRaw)) : 5
+    ctx.ok(suggestProjectsForText(ctx.db, user, { projectName, partyName, note, excludeProjectId, limit }))
+  })
+
+  // 1c) 待归属合同 / 分包合同 / 发票清单（含推荐项目，仅财务权限）
+  router.add('GET', '/api/projects/unlinked-records', async (ctx) => {
+    const user = requireActiveReader(ctx)
+    if (Number(user.is_admin) !== 1 && !hasFeature(user, 'can_view_finance')) {
+      throw ctx.fail(403, PERMISSION_DENIED_ERROR)
+    }
+    ctx.ok(listUnlinkedFinanceRecords(ctx.db, user))
+  })
+
+  // 1d) 删除项目别名
+  router.add('DELETE', '/api/projects/aliases/:aliasId', async (ctx) => {
+    ensureProjectTreeSchema(ctx.db)
+    let aliasId: number
+    try {
+      aliasId = parsePositiveId(ctx.params.aliasId, '别名编号')
+    } catch (err: any) {
+      throw ctx.fail(400, String(err?.message ?? '无效的别名编号'))
+    }
+    const existing = ctx.db
+      .prepare(
+        `SELECT a.id, p.department_id
+         FROM project_aliases a
+         JOIN project_tracks p ON p.id = a.project_id
+         WHERE a.id = ?`,
+      )
+      .get(aliasId) as { id: number; department_id: number | null } | undefined
+    if (!existing) throw ctx.fail(404, `项目别名 #${aliasId} 不存在`)
+    const user = requireEntryWriter(ctx, 'client', existing.department_id)
+    if (existing.department_id && Number(user.is_admin) !== 1 && !canAccessDepartment(ctx.db, user, existing.department_id)) {
+      throw ctx.fail(403, PERMISSION_DENIED_ERROR)
+    }
+    deleteProjectAlias(ctx.db, aliasId, user.username, ctx.nowMs())
+    ctx.ok({ deleted: true, id: aliasId })
+  })
+
+  // 1e) 新增项目别名
+  router.add('POST', '/api/projects/:id/aliases', async (ctx) => {
+    ensureProjectTreeSchema(ctx.db)
+    let projectId: number
+    try {
+      projectId = parsePositiveId(ctx.params.id, '项目编号')
+    } catch (err: any) {
+      throw ctx.fail(400, String(err?.message ?? '无效的项目编号'))
+    }
+    const proj = ctx.db
+      .prepare(`SELECT id, department_id FROM project_tracks WHERE id = ?`)
+      .get(projectId) as { id: number; department_id: number | null } | undefined
+    if (!proj) throw ctx.fail(404, `项目 #${projectId} 不存在`)
+    const user = requireEntryWriter(ctx, 'client', proj.department_id)
+    if (proj.department_id && Number(user.is_admin) !== 1 && !canAccessDepartment(ctx.db, user, proj.department_id)) {
+      throw ctx.fail(403, PERMISSION_DENIED_ERROR)
+    }
+    const body = (await ctx.readJson()) ?? {}
+    try {
+      const alias = addProjectAlias(ctx.db, projectId, String(body.alias_name ?? body.aliasName ?? ''), user.username, ctx.nowMs())
+      ctx.ok({ alias, tree: getProjectTree(ctx.db, user, { projectId }) })
+    } catch (err: any) {
+      throw ctx.fail(400, String(err?.message ?? '添加项目别名失败'))
+    }
+  })
+
+  // 1f) 将子项目或独立投影报价并入主项目为分包
+  router.add('POST', '/api/projects/:id/merge-subproject', async (ctx) => {
+    ensureProjectTreeSchema(ctx.db)
+    let parentId: number
+    try {
+      parentId = parsePositiveId(ctx.params.id, '目标主项目编号')
+    } catch (err: any) {
+      throw ctx.fail(400, String(err?.message ?? '无效的目标主项目编号'))
+    }
+    const parent = ctx.db
+      .prepare(`SELECT id, department_id FROM project_tracks WHERE id = ?`)
+      .get(parentId) as { id: number; department_id: number | null } | undefined
+    if (!parent) throw ctx.fail(404, `目标主项目 #${parentId} 不存在`)
+    const user = requireEntryWriter(ctx, 'subcontract', parent.department_id)
+    if (parent.department_id && Number(user.is_admin) !== 1 && !canAccessDepartment(ctx.db, user, parent.department_id)) {
+      throw ctx.fail(403, PERMISSION_DENIED_ERROR)
+    }
+    const body = (await ctx.readJson()) ?? {}
+    const sourceProjectId = Number(body.sourceProjectId ?? body.source_project_id ?? 0)
+    const sourceQuoteId = Number(body.sourceQuoteId ?? body.source_quote_id ?? 0)
+    if (Number.isInteger(sourceProjectId) && sourceProjectId > 0) {
+      const src = ctx.db
+        .prepare(`SELECT id, department_id FROM project_tracks WHERE id = ?`)
+        .get(sourceProjectId) as { id: number; department_id: number | null } | undefined
+      if (!src) throw ctx.fail(404, `待并入子项目 #${sourceProjectId} 不存在`)
+      if (src.department_id && Number(user.is_admin) !== 1 && !canAccessDepartment(ctx.db, user, src.department_id)) {
+        throw ctx.fail(403, PERMISSION_DENIED_ERROR)
+      }
+    }
+    if (Number.isInteger(sourceQuoteId) && sourceQuoteId > 0) {
+      const q = ctx.db
+        .prepare(`SELECT id, created_by FROM quotes WHERE id = ?`)
+        .get(sourceQuoteId) as { id: number; created_by: string } | undefined
+      if (!q) throw ctx.fail(404, `待并入报价记录 #${sourceQuoteId} 不存在`)
+      if (Number(user.is_admin) !== 1 && !hasFeature(user, 'can_view_all_quotes') && q.created_by !== user.username) {
+        throw ctx.fail(403, PERMISSION_DENIED_ERROR)
+      }
+    }
+    try {
+      const result = mergeSubprojectIntoParent(
+        ctx.db,
+        user,
+        {
+          parentProjectId: parentId,
+          sourceProjectId: Number.isInteger(sourceProjectId) && sourceProjectId > 0 ? sourceProjectId : null,
+          sourceQuoteId: Number.isInteger(sourceQuoteId) && sourceQuoteId > 0 ? sourceQuoteId : null,
+          partyName: String(body.partyName ?? body.party_name ?? '').trim() || undefined,
+          specialty: String(body.specialty ?? '').trim() || undefined,
+          note: String(body.note ?? '').trim() || undefined,
+        },
+        ctx.nowMs(),
+      )
+      const tree = getProjectTree(ctx.db, user, { projectId: parentId })
+      ctx.ok({ result, tree })
+    } catch (err: any) {
+      throw ctx.fail(400, String(err?.message ?? '合并子项目失败'))
+    }
+  })
+
+  // 1g) 将待归属合同 / 分包合同 / 发票关联到主项目
+  router.add('POST', '/api/projects/:id/link-record', async (ctx) => {
+    ensureProjectTreeSchema(ctx.db)
+    let projectId: number
+    try {
+      projectId = parsePositiveId(ctx.params.id, '项目编号')
+    } catch (err: any) {
+      throw ctx.fail(400, String(err?.message ?? '无效的项目编号'))
+    }
+    const proj = ctx.db
+      .prepare(`SELECT id, department_id FROM project_tracks WHERE id = ?`)
+      .get(projectId) as { id: number; department_id: number | null } | undefined
+    if (!proj) throw ctx.fail(404, `项目 #${projectId} 不存在`)
+    const user = requireActiveReader(ctx)
+    if (
+      Number(user.is_admin) !== 1 &&
+      (!hasFeature(user, 'can_view_finance') || !hasFeature(user, 'can_edit_ledger'))
+    ) {
+      throw ctx.fail(403, PERMISSION_DENIED_ERROR)
+    }
+    if (proj.department_id && Number(user.is_admin) !== 1 && !canAccessDepartment(ctx.db, user, proj.department_id)) {
+      throw ctx.fail(403, PERMISSION_DENIED_ERROR)
+    }
+    const body = (await ctx.readJson()) ?? {}
+    try {
+      const linked = linkFinanceRecordToProject(
+        ctx.db,
+        user,
+        {
+          recordType: String(body.recordType ?? body.record_type ?? '').trim() as 'contract' | 'subcontract' | 'invoice',
+          recordId: Number(body.recordId ?? body.record_id ?? 0),
+          projectId,
+          side: String(body.side ?? '').trim() || undefined,
+          subcontractId:
+            body.subcontractId !== undefined || body.subcontract_id !== undefined
+              ? Number(body.subcontractId ?? body.subcontract_id) || null
+              : null,
+          aliasName: String(body.aliasName ?? body.alias_name ?? '').trim() || undefined,
+        },
+        ctx.nowMs(),
+      )
+      const tree = getProjectTree(ctx.db, user, { projectId })
+      ctx.ok({ linked, tree })
+    } catch (err: any) {
+      throw ctx.fail(400, String(err?.message ?? '关联单据失败'))
+    }
   })
 
   // 2) 单项目完整 3 级报价树（支持 id 或 projectName 查询）

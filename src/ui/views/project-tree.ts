@@ -8,22 +8,13 @@ export const projectTreeJs = String.raw`
 var TV = window.TV = window.TV || {};
 var esc = TV.esc;
 function $(s, r){ return (r || document).querySelector(s); }
-function ptMoney(v){
-  if(v === null || v === undefined || v === '') return '-';
-  var n = Number(v); if(!isFinite(n)) return '-';
-  var p = Math.abs(n).toFixed(2).split('.'); p[0] = p[0].replace(/\B(?=(\d{3})+(?!\d))/g, ',');
-  return (n < 0 ? '-' : '') + '¥' + p.join('.');
-}
-function ptDiffBadge(d){
-  if(d === null || d === undefined) return '';
-  var n = Number(d); if(!isFinite(n) || n === 0) return '<span class="tv-badge">持平</span>';
-  return '<span class="tv-badge ' + (n > 0 ? 'red' : 'green') + '">' + (n > 0 ? '+' : '') + ptMoney(n) + '</span>';
-}
-var PT_SRC = { entry:'报价树记录', quote:'报价台账', subcontract:'分包台账', contract:'正式合同' };
-var PT_KIND = { quote:'报价', revision:'修订', final_deal:'最终成交价' };
-var PT_DRAFT_SRC = { project_track:'项目跟进', entry:'报价树', quote:'报价台账', subcontract:'分包台账', pending_draft:'近期草稿' };
-function ptCanFin(){ return Boolean(TV.can && (TV.can('is_admin') || TV.can('can_view_finance'))); }
-function ptCanEdit(){ return Boolean(TV.can && (TV.can('is_admin') || TV.can('can_edit_ledger'))); }
+function ptMoney(v){if(v===null||v===undefined||v==='')return '-';var n=Number(v);if(!isFinite(n))return '-';var p=Math.abs(n).toFixed(2).split('.');p[0]=p[0].replace(/\B(?=(\d{3})+(?!\d))/g,',');return (n<0?'-':'')+'¥'+p.join('.');}
+function ptDiffBadge(d){if(d===null||d===undefined)return '';var n=Number(d);if(!isFinite(n)||n===0)return '<span class="tv-badge">持平</span>';return '<span class="tv-badge '+(n>0?'red':'green')+'">'+(n>0?'+':'')+ptMoney(n)+'</span>';}
+var PT_SRC={entry:'报价树记录',quote:'报价台账',subcontract:'分包台账',contract:'正式合同'};
+var PT_KIND={quote:'报价',revision:'修订',final_deal:'最终成交价'};
+var PT_DRAFT_SRC={project_track:'项目跟进',entry:'报价树',quote:'报价台账',subcontract:'分包台账',pending_draft:'近期草稿',alias:'项目别名',suggest:'智能相似匹配'};
+function ptCanFin(){return Boolean(TV.can&&(TV.can('is_admin')||TV.can('can_view_finance')));}
+function ptCanEdit(){return Boolean(TV.can&&(TV.can('is_admin')||TV.can('can_edit_ledger')));}
 function ptEnsureDrawer(){
   var dr = document.getElementById('tv-pt-drawer');
   if(!dr){
@@ -66,8 +57,16 @@ function ptOpenEntryModal(opts, onSaved){
   var kind = (ex && ex.kind) || opts.kind || (side === 'client' ? 'quote' : 'quote');
   var isEdit = Boolean(ex && ex.id);
   var title = isEdit ? '编辑报价树记录' : (kind === 'final_deal' ? '登记甲方最终成交价' : (side === 'subcontract' ? '新增分包报价 / 修订' : '新增甲方报价 / 修订'));
-  var html = '<div class="tv-grid" style="display:grid;gap:7px;grid-template-columns:repeat(auto-fit,minmax(180px,1fr))">'
-    + (opts.projectId ? '' : '<label class="tv-model-row"><span class="tv-muted">项目名称</span><input class="tv-input" data-ptf="project_name" value="' + esc(opts.projectName || '') + '"></label>')
+  var html = '<div style="display:grid;gap:7px">'
+    + (!isEdit ? (
+        '<div style="display:grid;gap:6px;padding:7px 9px;border:1px solid var(--border);border-radius:var(--radius-sm);background:var(--surface-2)">'
+        + '<div class="tv-grid" style="display:grid;gap:6px;grid-template-columns:repeat(auto-fit,minmax(170px,1fr))">'
+        + '<label class="tv-model-row"><span class="tv-muted">搜索所属项目</span><input class="tv-input" id="ptlTargetSearch" placeholder="按名称或甲方筛选"></label>'
+        + '<label class="tv-model-row"><span class="tv-muted">所属项目下拉选择</span><select class="tv-select" id="ptlTargetSel"><option value="0">— 按填写的名称新建项目 —</option></select></label>'
+        + '</div><div id="ptlSuggestChips"></div></div>'
+      ) : '')
+    + '<div class="tv-grid" style="display:grid;gap:7px;grid-template-columns:repeat(auto-fit,minmax(180px,1fr))">'
+    + (isEdit ? '' : '<label class="tv-model-row"><span class="tv-muted">项目名称</span><input class="tv-input" data-ptf="project_name" value="' + esc(opts.projectName || '') + '"></label>')
     + '<label class="tv-model-row"><span class="tv-muted">报价方</span><select class="tv-select" data-ptf="side"' + (isEdit ? ' disabled' : '') + '>'
     + '<option value="client"' + (side === 'client' ? ' selected' : '') + '>甲方报价与成交</option>'
     + (ptCanFin() ? '<option value="subcontract"' + (side === 'subcontract' ? ' selected' : '') + '>分包报价</option>' : '')
@@ -83,18 +82,20 @@ function ptOpenEntryModal(opts, onSaved){
     + '<label class="tv-model-row"><span class="tv-muted">周期说明</span><input class="tv-input" data-ptf="period_text" placeholder="如 15天 / 3周" value="' + esc((ex && ex.period_text) || '') + '"></label>'
     + '<label class="tv-model-row"><span class="tv-muted">税率备注</span><input class="tv-input" data-ptf="tax_note" placeholder="如 含税6%" value="' + esc((ex && ex.tax_note) || '') + '"></label>'
     + '<label class="tv-model-row" style="grid-column:1/-1"><span class="tv-muted">修改说明/备注</span><input class="tv-input" data-ptf="note" value="' + esc((ex && ex.note) || '') + '"></label>'
-    + '</div><div class="tv-row" style="margin-top:10px;justify-content:flex-end"><button type="button" class="tv-btn tv-btn-primary" id="ptSaveBtn">保存</button></div>';
+    + '</div></div><div class="tv-row" style="margin-top:10px;justify-content:flex-end"><button type="button" class="tv-btn tv-btn-primary" id="ptSaveBtn">保存</button></div>';
   var c = TV.modal(title, html); if(!c) return;
+  var ptlCtl = (!isEdit && TV.projectTreeLink) ? TV.projectTreeLink.attachSuggestControls(c, { initialProjectId: Number(opts.projectId || 0) }) : null;
   var btn = c.querySelector('#ptSaveBtn');
   btn.onclick = function(){
     var f = {}; Array.prototype.slice.call(c.querySelectorAll('[data-ptf]')).forEach(function(el){ f[el.getAttribute('data-ptf')] = String(el.value || '').trim(); });
+    var chosenPid = ptlCtl ? Number(ptlCtl.getProjectId() || 0) : Number(opts.projectId || 0);
     if(!f.amount){ TV.toast('请填写金额', 'warn'); return; }
-    if(!opts.projectId && !isEdit && !f.project_name){ TV.toast('请填写项目名称', 'warn'); return; }
+    if(!chosenPid && !isEdit && !f.project_name){ TV.toast('请选择所属项目或填写项目名称', 'warn'); return; }
     if(f.kind === 'final_deal') f.is_final = true;
     f.cycle_days = f.cycle_days ? Number(f.cycle_days) : null;
-    if(!isEdit){ f.project_id = Number(opts.projectId || 0); if(opts.projectName && !f.project_name) f.project_name = opts.projectName; }
+    if(!isEdit){ f.project_id = chosenPid; if(opts.projectName && !f.project_name) f.project_name = opts.projectName; }
     btn.disabled = true;
-    var req = isEdit ? TV.api('PUT', '/api/projects/quote-entries/' + ex.id, f) : TV.api('POST', '/api/projects/' + Number(opts.projectId || 0) + '/quote-entries', f);
+    var req = isEdit ? TV.api('PUT', '/api/projects/quote-entries/' + ex.id, f) : TV.api('POST', '/api/projects/' + chosenPid + '/quote-entries', f);
     req.then(function(res){ TV.toast('已保存到报价树', 'ok'); TV.closeModal(); if(typeof onSaved === 'function') onSaved(res); })
       .catch(function(e){ btn.disabled = false; TV.toast((e && e.message) || '保存失败', 'err'); });
   };
@@ -104,37 +105,31 @@ function ptRenderDetailHtml(tree){
   var kpi = '<div class="tv-wb-kpis" style="padding:0 0 8px;margin-bottom:8px">'
     + '<span class="tv-wb-kpi"><span class="tv-muted">最新报价</span><b>' + ptMoney(tree.latest_client_quote) + '</b></span>'
     + '<span class="tv-wb-kpi"><span class="tv-muted">最终成交价</span><b style="color:var(--green)">' + ptMoney(tree.final_deal_amount) + '</b></span>'
-    + (canFin ? '<span class="tv-wb-kpi"><span class="tv-muted">分包总价</span><b>' + ptMoney(tree.subcontract_total) + '</b></span>' : '')
-    + (canFin ? '<span class="tv-wb-kpi"><span class="tv-muted">预估毛利</span><b style="color:' + (Number(tree.margin || 0) < 0 ? 'var(--red)' : 'var(--primary)') + '">' + ptMoney(tree.margin) + '</b></span>' : '')
-    + '<span class="tv-wb-kpi"><span class="tv-muted">周期</span><b>' + esc(tree.latest_cycle || '-') + '</b></span>'
-    + '<span class="tv-badge blue">' + esc(tree.revision_count || 0) + ' 轮</span></div>';
-  var clientSec = '<details class="tv-dept-group" open><summary>'
-    + '<span>甲方报价与成交（' + esc((tree.client_quotes || []).length) + ' 轮）</span>'
-    + '<span style="flex:1"></span>'
+    + (canFin ? '<span class="tv-wb-kpi"><span class="tv-muted">分包总价</span><b>' + ptMoney(tree.subcontract_total) + '</b></span><span class="tv-wb-kpi"><span class="tv-muted">预估毛利</span><b style="color:' + (Number(tree.margin||0)<0?'var(--red)':'var(--primary)') + '">' + ptMoney(tree.margin) + '</b></span>' : '')
+    + '<span class="tv-wb-kpi"><span class="tv-muted">周期</span><b>' + esc(tree.latest_cycle||'-') + '</b></span>'
+    + '<span class="tv-badge blue">' + esc(tree.revision_count||0) + ' 轮</span></div>';
+  var clientSec = '<details class="tv-dept-group" open><summary><span>甲方报价与成交（' + esc((tree.client_quotes||[]).length) + ' 轮）</span><span style="flex:1"></span>'
     + (ptCanEdit() ? '<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-pt-add="client:quote">+ 记报价</button> <button type="button" class="tv-btn tv-btn-primary tv-btn-sm" data-pt-add="client:final_deal">+ 定成交价</button>' : '')
-    + '</summary><div class="tv-dept-group-body">' + ptTimelineHtml(tree.client_quotes || [], { tree:tree }) + '</div></details>';
+    + '</summary><div class="tv-dept-group-body">' + ptTimelineHtml(tree.client_quotes||[], {tree:tree}) + '</div></details>';
   var subSec = '';
   if(canFin){
     var groups = tree.subcontract_groups || [];
     var inner = groups.length ? groups.map(function(g){
-      return '<details class="tv-dept-group" open style="margin-bottom:4px"><summary>'
-        + '<b>' + esc(g.party_name) + '</b>'
+      return '<details class="tv-dept-group" open style="margin-bottom:4px"><summary><b>' + esc(g.party_name) + '</b>'
         + (g.specialty ? '<span class="tv-badge">' + esc(g.specialty) + '</span>' : '')
-        + '<span class="tv-num">' + ptMoney(g.effective_amount) + '</span>'
-        + ptDiffBadge(g.diff_prev)
+        + '<span class="tv-num">' + ptMoney(g.effective_amount) + '</span>' + ptDiffBadge(g.diff_prev)
         + (g.cycle_label ? '<span class="tv-muted">' + esc(g.cycle_label) + '</span>' : '')
-        + '<span class="tv-badge blue">' + esc(g.round_count) + ' 轮</span>'
-        + '<span style="flex:1"></span>'
+        + '<span class="tv-badge blue">' + esc(g.round_count) + ' 轮</span><span style="flex:1"></span>'
         + (ptCanEdit() ? '<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-pt-add="subcontract:revision" data-pt-party="' + esc(g.party_name) + '">+ 修改报价</button>' : '')
-        + '</summary><div class="tv-dept-group-body">' + ptTimelineHtml(g.items || [], { tree:tree }) + '</div></details>';
+        + '</summary><div class="tv-dept-group-body">' + ptTimelineHtml(g.items||[], {tree:tree}) + '</div></details>';
     }).join('') : '<p class="tv-muted" style="margin:4px 0">暂无分包报价，点击右上角「+ 记分包」添加多位分包人员/单位的多轮报价。</p>';
-    subSec = '<details class="tv-dept-group" open><summary>'
-      + '<span>分包报价（' + esc(groups.length) + ' 位/家，合计 ' + ptMoney(tree.subcontract_total) + '）</span>'
-      + '<span style="flex:1"></span>'
+    subSec = '<details class="tv-dept-group" open><summary><span>分包报价（' + esc(groups.length) + ' 位/家，合计 ' + ptMoney(tree.subcontract_total) + '）</span><span style="flex:1"></span>'
       + (ptCanEdit() ? '<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-pt-add="subcontract:quote">+ 记分包</button>' : '')
       + '</summary><div class="tv-dept-group-body">' + inner + '</div></details>';
   }
-  return kpi + clientSec + subSec;
+  var alBar = (TV.projectTreeLink&&TV.projectTreeLink.aliasesBarHtml) ? TV.projectTreeLink.aliasesBarHtml(tree, ptCanEdit()) : '';
+  var linkSec = (TV.projectTreeLink&&TV.projectTreeLink.linkedFinanceHtml) ? TV.projectTreeLink.linkedFinanceHtml(tree) : '';
+  return kpi + alBar + clientSec + subSec + linkSec;
 }
 async function ptOpenDetail(projectId, projectName){
   var pid = Number(projectId || 0);
@@ -151,43 +146,43 @@ async function ptOpenDetail(projectId, projectName){
   try{
     var tree = await TV.api('GET', '/api/projects/' + (pid || 0) + '/tree' + qs);
     titleEl.textContent = (tree.project_name || pname) + (tree.client_name ? (' · ' + tree.client_name) : '');
+    var hBtns = '';
+    if(ptCanFin() && ptCanEdit() && (tree.project_id > 0 || tree.primary_quote_id > 0)){
+      hBtns += '<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" id="ptMergeBtn">并入某项目为分包</button>';
+      if(tree.project_id > 0) hBtns += '<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" id="ptLinkBtn">关联待归属合同/发票</button>';
+    }
+    actsEl.innerHTML = hBtns + '<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" id="ptBackAll">全部项目树</button>';
+    actsEl.querySelector('#ptBackAll').onclick = ptOpenOverview;
+    var mb = actsEl.querySelector('#ptMergeBtn');
+    if(mb) mb.onclick = function(){ TV.projectTreeLink.openMergeModal({ projectId: tree.project_id, quoteId: tree.primary_quote_id, projectName: tree.project_name, partyName: tree.client_name }, function(r){ var pt = r && r.tree; if(pt) ptOpenDetail(pt.project_id, pt.project_name); else ptOpenOverview(); }); };
+    var lb = actsEl.querySelector('#ptLinkBtn');
+    if(lb) lb.onclick = function(){ TV.projectTreeLink.openUnlinkedModal(tree.project_id, function(){ ptOpenDetail(tree.project_id, tree.project_name); }); };
     bodyEl.innerHTML = ptRenderDetailHtml(tree);
     bodyEl.onclick = function(ev){
+      var alAdd = ev.target && ev.target.closest ? ev.target.closest('[data-pt-al-add]') : null;
+      if(alAdd){
+        var ac = TV.modal('新增项目别名', '<label class="tv-model-row"><span class="tv-muted">别名（如旧项目名、分包名称）</span><input class="tv-input" id="ptAlInput"></label><div class="tv-row" style="justify-content:flex-end;margin-top:8px"><button type="button" class="tv-btn tv-btn-primary" id="ptAlSave">保存别名</button></div>');
+        if(ac) ac.querySelector('#ptAlSave').onclick = function(){
+          var v = String(ac.querySelector('#ptAlInput').value || '').trim(); if(!v) return;
+          TV.api('POST', '/api/projects/' + tree.project_id + '/aliases', { alias_name: v }).then(function(){ TV.toast('已添加别名', 'ok'); TV.closeModal(); ptOpenDetail(tree.project_id, tree.project_name); }).catch(function(e){ TV.toast((e && e.message) || '失败', 'err'); });
+        };
+        return;
+      }
+      var alDel = ev.target && ev.target.closest ? ev.target.closest('[data-pt-al-del]') : null;
+      if(alDel){ TV.api('DELETE', '/api/projects/aliases/' + Number(alDel.getAttribute('data-pt-al-del'))).then(function(){ TV.toast('已删除别名', 'ok'); ptOpenDetail(tree.project_id, tree.project_name); }).catch(function(e){ TV.toast((e&&e.message)||'失败','err'); }); return; }
       var addB = ev.target && ev.target.closest ? ev.target.closest('[data-pt-add]') : null;
       if(addB){
         ev.preventDefault(); ev.stopPropagation();
-        var parts = String(addB.getAttribute('data-pt-add') || 'client:quote').split(':');
-        ptOpenEntryModal({
-          projectId: tree.project_id,
-          projectName: tree.project_name,
-          side: parts[0],
-          kind: parts[1],
-          partyName: addB.getAttribute('data-pt-party') || (parts[0] === 'client' ? (tree.client_name || '') : '')
-        }, function(res){ ptOpenDetail((res && res.tree && res.tree.project_id) || tree.project_id, tree.project_name); });
+        var parts = String(addB.getAttribute('data-pt-add')||'client:quote').split(':');
+        ptOpenEntryModal({ projectId:tree.project_id, projectName:tree.project_name, side:parts[0], kind:parts[1], partyName:addB.getAttribute('data-pt-party')||(parts[0]==='client'?(tree.client_name||''):'') }, function(res){ ptOpenDetail((res&&res.tree&&res.tree.project_id)||tree.project_id, tree.project_name); });
         return;
       }
       var edB = ev.target && ev.target.closest ? ev.target.closest('[data-pt-edit]') : null;
-      if(edB){
-        var ex = null; try{ ex = JSON.parse(edB.getAttribute('data-pt-edit')); }catch(e){}
-        if(ex) ptOpenEntryModal({ projectId:tree.project_id, projectName:tree.project_name, existing:ex }, function(){ ptOpenDetail(tree.project_id, tree.project_name); });
-        return;
-      }
+      if(edB){ var ex=null; try{ ex=JSON.parse(edB.getAttribute('data-pt-edit')); }catch(e){} if(ex) ptOpenEntryModal({ projectId:tree.project_id, projectName:tree.project_name, existing:ex }, function(){ ptOpenDetail(tree.project_id, tree.project_name); }); return; }
       var fnB = ev.target && ev.target.closest ? ev.target.closest('[data-pt-final]') : null;
-      if(fnB){
-        TV.api('PUT', '/api/projects/quote-entries/' + Number(fnB.getAttribute('data-pt-final')), { is_final:true }).then(function(){
-          TV.toast('已设为当前生效', 'ok'); ptOpenDetail(tree.project_id, tree.project_name);
-        }).catch(function(e){ TV.toast((e && e.message) || '操作失败', 'err'); });
-        return;
-      }
+      if(fnB){ TV.api('PUT', '/api/projects/quote-entries/' + Number(fnB.getAttribute('data-pt-final')), { is_final:true }).then(function(){ TV.toast('已设为当前生效','ok'); ptOpenDetail(tree.project_id, tree.project_name); }).catch(function(e){ TV.toast((e&&e.message)||'操作失败','err'); }); return; }
       var dlB = ev.target && ev.target.closest ? ev.target.closest('[data-pt-del]') : null;
-      if(dlB){
-        TV.confirmDialog('删除报价记录', '确定删除这一轮报价记录吗？').then(function(yes){
-          if(!yes) return;
-          TV.api('DELETE', '/api/projects/quote-entries/' + Number(dlB.getAttribute('data-pt-del'))).then(function(){
-            TV.toast('已删除', 'ok'); ptOpenDetail(tree.project_id, tree.project_name);
-          }).catch(function(e){ TV.toast((e && e.message) || '删除失败', 'err'); });
-        });
-      }
+      if(dlB){ TV.confirmDialog('删除报价记录','确定删除这一轮报价记录吗？').then(function(yes){ if(!yes)return; TV.api('DELETE', '/api/projects/quote-entries/' + Number(dlB.getAttribute('data-pt-del'))).then(function(){ TV.toast('已删除','ok'); ptOpenDetail(tree.project_id, tree.project_name); }).catch(function(e){ TV.toast((e&&e.message)||'删除失败','err'); }); }); }
     };
   }catch(e){
     bodyEl.innerHTML = '<p class="tv-error">加载失败：' + esc((e && e.message) || '请稍后重试') + '</p>';
@@ -199,7 +194,12 @@ async function ptOpenOverview(){
   var actsEl = dr.querySelector('#ptHeadActs');
   var bodyEl = dr.querySelector('#ptBody');
   titleEl.textContent = '项目报价与分包树总览';
-  actsEl.innerHTML = ptCanEdit() ? '<button type="button" class="tv-btn tv-btn-primary tv-btn-sm" id="ptNewBtn">+ 记报价</button>' : '';
+  var ovBtns = '';
+  if(ptCanFin() && ptCanEdit()) ovBtns += '<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" id="ptUnlinkedBtn">关联待归属合同/发票</button>';
+  if(ptCanEdit()) ovBtns += '<button type="button" class="tv-btn tv-btn-primary tv-btn-sm" id="ptNewBtn">+ 记报价</button>';
+  actsEl.innerHTML = ovBtns;
+  var ub = actsEl.querySelector('#ptUnlinkedBtn');
+  if(ub) ub.onclick = function(){ TV.projectTreeLink.openUnlinkedModal(0, ptOpenOverview); };
   var nb = actsEl.querySelector('#ptNewBtn');
   if(nb) nb.onclick = function(){ ptOpenEntryModal({ projectId:0, side:'client', kind:'quote' }, function(res){ var t = res && res.tree; if(t) ptOpenDetail(t.project_id, t.project_name); else ptOpenOverview(); }); };
   bodyEl.innerHTML = '<p class="tv-muted">正在加载项目报价树汇总…</p>';
@@ -220,7 +220,9 @@ async function ptOpenOverview(){
         + (canFin ? ('<td class="num">' + ptMoney(p.subcontract_total) + (p.vendor_count ? ('<div class="tv-muted" style="font-size:10.5px">' + esc(p.vendor_count) + '位/家</div>') : '') + '</td><td class="num" style="color:' + (Number(p.margin || 0) < 0 ? 'var(--red)' : 'var(--primary)') + '">' + ptMoney(p.margin) + '</td>') : '')
         + '<td>' + esc(p.latest_cycle || '-') + '</td>'
         + '<td class="num"><span class="tv-badge blue">' + esc(p.revision_count || 0) + '</span></td>'
-        + '<td><button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-pt-open="' + esc(p.project_id || 0) + '" data-pt-name="' + esc(p.project_name || '') + '">展开树</button></td></tr>';
+        + '<td style="white-space:nowrap"><button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-pt-open="' + esc(p.project_id || 0) + '" data-pt-name="' + esc(p.project_name || '') + '">展开树</button>'
+        + ((canFin && ptCanEdit() && (p.project_id > 0 || p.primary_quote_id > 0)) ? (' <button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-pt-merge="' + esc(p.project_id || 0) + '" data-pt-mqid="' + esc(p.primary_quote_id || 0) + '" data-pt-mname="' + esc(p.project_name || '') + '" data-pt-mparty="' + esc(p.client_name || '') + '">并入某项目为分包</button>') : '')
+        + '</td></tr>';
     });
     bodyEl.innerHTML = h + '</tbody></table>';
   }catch(e){
@@ -266,6 +268,8 @@ if(typeof document !== 'undefined' && document.addEventListener){
       }).catch(function(e){ cf.disabled = false; TV.toast((e && e.message) || '写入失败', 'err'); });
       return;
     }
+  var mg = t.closest('[data-pt-merge]');
+  if(mg){ ev.preventDefault(); ev.stopPropagation(); TV.projectTreeLink.openMergeModal({ projectId: mg.getAttribute('data-pt-merge'), quoteId: mg.getAttribute('data-pt-mqid'), projectName: mg.getAttribute('data-pt-mname'), partyName: mg.getAttribute('data-pt-mparty') }, function(){ ptOpenOverview(); }); return; }
   var op = t.closest('[data-pt-open]');
   if(op){ ev.preventDefault(); ev.stopPropagation(); ptOpenDetail(op.getAttribute('data-pt-open'), op.getAttribute('data-pt-name')); return; }
   var ov = t.closest('[data-pt-overview]');

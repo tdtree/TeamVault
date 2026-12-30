@@ -70,6 +70,7 @@ import {
   findMatchingRecordedProjects,
   getProjectTree,
   listProjectTrees,
+  suggestProjectsForText,
   type MatchedRecordedProject,
   type ProjectTreeDetail,
 } from '../ledger/project-tree.js'
@@ -1477,14 +1478,33 @@ export async function executeTool(
             if (full) trees.push(full)
           }
         }
+        if (trees.length === 0 && (search || projectName)) {
+          const suggested = suggestProjectsForText(db, user, {
+            projectName: search || projectName,
+            limit: argInt(safeArgs, ['limit'], 1, 5) ?? 3,
+          })
+          for (const sg of suggested) {
+            const full = getProjectTree(db, user, { projectId: sg.project_id })
+            if (full) trees.push(full)
+          }
+        }
         const citations: Citation[] = trees.map((t, i) => {
           const parts = [`项目报价树：${t.project_name}`]
           if (t.client_name) parts.push(`甲方：${t.client_name}`)
+          if (t.aliases && t.aliases.length > 0) {
+            parts.push(`别名：${t.aliases.map((a) => a.alias_name).join('、')}`)
+          }
           if (t.latest_client_quote !== null) parts.push(`最新甲方报价：${fmtAmount(t.latest_client_quote)} 元`)
           if (t.final_deal_amount !== null) parts.push(`最终成交价：${fmtAmount(t.final_deal_amount)} 元`)
           if (t.can_view_finance && t.subcontract_total !== null) {
             parts.push(`分包总价：${fmtAmount(t.subcontract_total)} 元（${t.vendor_count ?? 0} 家/人）`)
             if (t.margin !== null) parts.push(`预估毛利：${fmtAmount(t.margin)} 元`)
+            if (t.linked_contracts && t.linked_contracts.length > 0) {
+              parts.push(`关联合同：${t.linked_contracts.length} 份`)
+            }
+            if (t.linked_invoices && t.linked_invoices.length > 0) {
+              parts.push(`销项发票：${fmtAmount(t.output_invoice_total ?? 0)} 元｜进项分包发票：${fmtAmount(t.input_invoice_total ?? 0)} 元`)
+            }
             for (const g of t.subcontract_groups) {
               parts.push(`分包-${g.party_name}${g.specialty ? `(${g.specialty})` : ''}：${fmtAmount(g.effective_amount)} 元/${g.round_count}轮${g.cycle_label ? `/${g.cycle_label}` : ''}`)
             }
@@ -1638,6 +1658,8 @@ const PQ_SOURCE_LABEL: Record<string, string> = {
   quote: '报价台账',
   subcontract: '分包台账',
   pending_draft: '近期草稿',
+  alias: '项目别名',
+  suggest: '智能相似匹配',
 }
 
 interface ParsedProjectQuoteUpdate {

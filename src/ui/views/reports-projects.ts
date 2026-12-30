@@ -14,7 +14,8 @@ function rpStageBadge(stage){
 }
 function rpGetTracks(hub){
   var p = (hub && hub.projects) || {};
-  return Array.isArray(p.items) ? p.items : (Array.isArray(p.tracks) ? p.tracks : []);
+  var raw = Array.isArray(p.items) ? p.items : (Array.isArray(p.tracks) ? p.tracks : []);
+  return raw.filter(function(r){ return !r || !r.merged_into_project_id; });
 }
 function rpProjKpisHtml(hub, activeFilter, tab){
   var proj = (hub && hub.projects) || {};
