@@ -186,7 +186,7 @@ function rpFinDepositsHtml(rows, filter, canEdit){
     + th('returned', '已退金额', 'num tv-col-sep') + th('unret', '未退余额', 'num') + th('status', '是否退回')
     + '<th class="tv-col-sep">凭证 / 操作</th></tr></thead><tbody>';
   if(!list.length){
-    return h + '<tr><td colspan="10" class="tv-muted" style="text-align:center;padding:18px">暂无保证金记录，可点击上方「+ 登记保证金」录入或从知识库同步提取。</td></tr></tbody></table>';
+    return h + '<tr><td colspan="10" class="tv-muted" style="text-align:center;padding:18px">暂无保证金记录，可点击上方「+ 登记保证金」录入，扫描或上传相关资料后也会自动提取同步。</td></tr></tbody></table>';
   }
   list.forEach(function(d){
     var unret = rpDepUnret(d);

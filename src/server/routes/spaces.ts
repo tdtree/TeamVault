@@ -842,7 +842,7 @@ export function registerSpacesRoutes(router: Router, _appCtx: AppContext): void 
             while (ctx.db.prepare(`SELECT 1 AS ok FROM mount_spaces WHERE code = ? LIMIT 1`).get(code)) {
               code = `${baseCode}_${suffix++}`
             }
-            const ingestMode = asText(folder.ingestMode ?? folder.ingest_mode) || 'kb_only'
+            const ingestMode = asText(folder.ingestMode ?? folder.ingest_mode) || 'both'
             if (!INGEST_MODES.includes(ingestMode)) {
               throw new Error('入库模式只能为 kb_only、ledger_inbox 或 both')
             }
@@ -1005,7 +1005,7 @@ export function registerSpacesRoutes(router: Router, _appCtx: AppContext): void 
         const itemMode =
           asText(item.ingestMode ?? item.ingest_mode) ||
           asText(body?.ingestMode ?? body?.ingest_mode) ||
-          'kb_only'
+          'both'
         if (!INGEST_MODES.includes(itemMode)) {
           throw new Error('入库模式只能为 kb_only、ledger_inbox 或 both')
         }
@@ -1178,11 +1178,23 @@ export function registerSpacesRoutes(router: Router, _appCtx: AppContext): void 
     const user = requireAdmin(ctx)
     const body = await ctx.readJson()
     try {
-      const code = asText(body?.code)
       const name = asText(body?.name)
-      if (!code) throw new Error('空间编码不能为空')
       if (!name) throw new Error('空间名称不能为空')
-      const ingestMode = asText(body?.ingest_mode ?? body?.ingestMode) || 'kb_only'
+      const rawCode = asText(body?.code)
+      let code = rawCode
+      if (!code) {
+        const cleaned = deriveSpaceCode(name, 0).replace(/^_+|_+$/g, '')
+        const base =
+          !cleaned || cleaned === 'space_1' || !/[0-9A-Za-z\u4e00-\u9fff]/.test(cleaned)
+            ? `sp_${sha256Text(name).slice(0, 6)}`
+            : cleaned
+        code = base
+        let suffix = 2
+        while (ctx.db.prepare(`SELECT 1 AS ok FROM mount_spaces WHERE code = ? LIMIT 1`).get(code)) {
+          code = `${base}_${suffix++}`
+        }
+      }
+      const ingestMode = asText(body?.ingest_mode ?? body?.ingestMode) || 'both'
       if (!INGEST_MODES.includes(ingestMode)) {
         throw new Error('入库模式只能为 kb_only、ledger_inbox 或 both')
       }

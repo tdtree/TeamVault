@@ -133,21 +133,11 @@ function renderHeader(root){
     +'<span class="tv-dept-brand-ico">'+ic((dept&&dept.icon)||'building','部')+'</span>'
     +'<b>'+esc(dept.name||'部门板块')+'</b></div>'
     +'<div class="tv-dept-tabs-inline" id="dpTabs"></div>'
-    +'<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" id="dpSyncBtn" title="从知识库同步提取最新台账">同步提取</button>'
     +'<select class="tv-select" id="dpSwitch" title="切换部门" style="height:26px;padding:1px 6px;max-width:130px">'+options+'</select>'
     +'<button type="button" class="tv-btn tv-btn-primary tv-btn-sm" id="dpMemoryBtn">'+ic('memory','记')+' 记忆</button>'
     +'</div>'
     +'<div id="dpPanel"></div>';
   renderTabs(root);
-  var syncBtn=$('#dpSyncBtn',root);
-  if(syncBtn)syncBtn.onclick=function(){
-    if(TV.sectorReports&&TV.sectorReports.syncKb){
-      syncBtn.disabled=true;
-      TV.sectorReports.syncKb(dp.dept&&dp.dept.id).then(function(){
-        syncBtn.disabled=false;renderPanel(root);
-      }).catch(function(){syncBtn.disabled=false});
-    }else TV.toast('同步组件暂不可用','warn');
-  };
   var memBtn=$('#dpMemoryBtn',root);
   if(memBtn)memBtn.onclick=function(){
     if(TV.deptMemory&&typeof TV.deptMemory.open==='function')TV.deptMemory.open(dp.dept);
