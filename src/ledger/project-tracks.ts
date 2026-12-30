@@ -611,6 +611,7 @@ export interface ListProjectTracksOptions {
   search?: string
   status?: string
   stage?: string
+  includeArchived?: boolean
   limit?: number
 }
 
@@ -631,12 +632,15 @@ export function listProjectTracksEnriched(
     _subsSet: Set<string>
   }
 
+  const includeArchived = Boolean(opts.includeArchived) || asText(opts.status) === 'archived'
+  const archivedKeys = new Set<string>()
   const mapByKey = new Map<string, Accum>()
   const ensure = (projectName: string, deptId: number | null = null): Accum | null => {
     const clean = asText(projectName)
     if (!clean) return null
     const key = normalizeName(clean)
     if (!key) return null
+    if (!includeArchived && archivedKeys.has(key)) return null
     let cur = mapByKey.get(key)
     if (!cur) {
       cur = {
@@ -684,9 +688,13 @@ export function listProjectTracksEnriched(
   const trackIdToKey = new Map<number, string>()
   for (const t of tracks) {
     if (Number((t as any).merged_into_project_id ?? 0) > 0) continue
-    if (!isAccessibleDeptId(allowedDeptIds, t.department_id, isAdmin)) continue
     const key = normalizeName(t.project_name)
     if (!key) continue
+    if (t.status === 'archived' && !includeArchived) {
+      archivedKeys.add(key)
+      continue
+    }
+    if (!isAccessibleDeptId(allowedDeptIds, t.department_id, isAdmin)) continue
     trackIdToKey.set(t.id, key)
     const acc = ensure(t.project_name, t.department_id)
     if (!acc) continue
@@ -951,6 +959,7 @@ export function getProjectTrackDetail(
   db: Db,
   user: AuthUser,
   query: { id?: number; projectName?: string },
+  opts: { includeArchived?: boolean } = {},
 ) {
   const isAdmin = Number(user.is_admin) === 1 && !isDefaultMemberUser(user)
   const canViewFinance = hasFeature(user, 'can_view_finance')
@@ -966,6 +975,9 @@ export function getProjectTrackDetail(
       .get(asText(query.projectName)) as ProjectTrackRow | undefined
   }
 
+  if (trackRow && trackRow.status === 'archived' && !opts.includeArchived) {
+    return null
+  }
   if (trackRow && !isAccessibleDeptId(allowedDeptIds, trackRow.department_id, isAdmin)) {
     return null
   }
@@ -973,7 +985,10 @@ export function getProjectTrackDetail(
   const targetName = trackRow?.project_name || asText(query.projectName)
   if (!targetName) return null
 
-  const enrichedList = listProjectTracksEnriched(db, user, { limit: 500 })
+  const enrichedList = listProjectTracksEnriched(db, user, {
+    limit: 500,
+    includeArchived: Boolean(opts.includeArchived),
+  })
   const targetNorm = normalizeName(targetName)
   const track = enrichedList.find((p) => (trackRow ? p.id === trackRow.id : normalizeName(p.project_name) === targetNorm)) ?? null
   if (!track && !trackRow) return null
