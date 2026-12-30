@@ -22,6 +22,9 @@ function findCitation(index){
   if(idx >= 0 && idx < list.length) return list[idx] || {};
   return null;
 }
+function canDl(){
+  return (typeof TV.canDownload === 'function') ? TV.canDownload() : Boolean(TV.can && (TV.can('is_admin') || TV.can('can_download')));
+}
 function previewUrl(ref, download){
   return '/api/files/preview?source_ref=' + encodeURIComponent(String(ref || '')) + (download ? '&download=1' : '');
 }
@@ -88,7 +91,7 @@ function render(c){
     html += '<div class="tv-row" style="margin-top:12px">'
       + '<button type="button" class="tv-btn tv-btn-primary" data-cit-preview="1">查看原件</button>'
       + '<button type="button" class="tv-btn tv-btn-ghost" data-cit-copy="1">复制局域网路径</button>'
-      + '<a class="tv-btn tv-btn-ghost tv-btn-sm" href="' + esc(previewUrl(ref, true)) + '" target="_blank" rel="noopener" download>下载原件</a>'
+      + (canDl() ? ('<a class="tv-btn tv-btn-ghost tv-btn-sm" href="' + esc(previewUrl(ref, true)) + '" target="_blank" rel="noopener" download>下载原件</a>') : '')
       + '</div>';
     if(String(ref).indexOf('nas:') === 0){
       var lp = lanPathFor(ref);
@@ -96,7 +99,7 @@ function render(c){
         + (lp ? esc(lp) : '未配置前缀') + '</div>';
     }
   }else{
-    html += '<div class="tv-muted" style="margin-top:10px">该条引用没有可下载的原件附件。</div>';
+    html += '<div class="tv-muted" style="margin-top:10px">该条引用没有可预览的原件附件。</div>';
   }
   if(list.length > 1){
     html += '<div class="tv-drawer-section" style="margin-top:14px"><h4>本次回答的其他引用</h4>';

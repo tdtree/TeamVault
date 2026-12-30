@@ -14,7 +14,7 @@ import {
   loadOrCreateSecretKey,
   maskSecret,
 } from '../../auth/crypto.js'
-import { PERMISSION_DENIED_ERROR } from '../../auth/permissions.js'
+import { hasFeature, PERMISSION_DENIED_ERROR } from '../../auth/permissions.js'
 import { canAccessDepartment } from '../../departments/service.js'
 import type { SessionUserRow } from '../../auth/session.js'
 import { reindexKnowledgeBase } from '../../kb/reindex.js'
@@ -2457,6 +2457,7 @@ export function registerSystemRoutes(router: Router, _appCtx: AppContext): void 
 
   router.add('GET', '/api/ai-ledger/download', async (ctx) => {
     const user = ctx.requireUser()
+    if (!hasFeature(user, 'can_download')) throw ctx.fail(403, PERMISSION_DENIED_ERROR)
     const name = asText(ctx.query.get('name'))
     if (!name) throw ctx.fail(400, '缺少文件名参数')
     let filePath = ''

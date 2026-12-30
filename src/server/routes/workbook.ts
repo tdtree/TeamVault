@@ -166,7 +166,8 @@ export function registerWorkbookRoutes(router: Router, _appCtx: AppContext): voi
 
   router.add('GET', '/api/departments/:deptId/private-ledger/export.csv', async (ctx) => {
     const deptId = parseId(ctx, 'deptId')
-    requirePrivateLedgerAccess(ctx, deptId, false)
+    const user = requirePrivateLedgerAccess(ctx, deptId, false)
+    if (!hasFeature(user, 'can_download')) throw ctx.fail(403, PERMISSION_DENIED_ERROR)
     const csv = exportPrivateLedgerCsv(ctx.db, deptId, parsePrivateFilter(ctx))
     ctx.res.statusCode = 200
     ctx.res.setHeader('Content-Type', 'text/csv; charset=utf-8')

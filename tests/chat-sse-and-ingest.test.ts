@@ -367,6 +367,7 @@ async function createMember(
     canViewAllQuotes?: number
     canEditLedger?: number
     canManageKb?: number
+    canDownload?: number
     spaceIds?: number[]
   } = {},
 ): Promise<MemberFixture> {
@@ -382,6 +383,7 @@ async function createMember(
       can_view_all_quotes: opts.canViewAllQuotes ?? 0,
       can_edit_ledger: opts.canEditLedger ?? 1,
       can_manage_kb: opts.canManageKb ?? 1,
+      can_download: opts.canDownload ?? 0,
       space_ids: opts.spaceIds ?? [],
     },
   })
@@ -2883,6 +2885,7 @@ describe('Phase 3 · 附件下载鉴权与安全', () => {
     const member = await createMember(w, adminCookie, 'attach1', {
       canViewFinance: 0,
       canEditLedger: 1,
+      canDownload: 1,
     })
     const memberDl = await api(w.base, 'GET', `/api/files/preview?source_ref=${ref}&download=1`, {
       cookie: member.cookie,

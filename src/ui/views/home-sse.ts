@@ -55,6 +55,7 @@ function hmWireCards(container,cards){
       return;
     }
     if(csvBtn){
+      if(!(TV.canDownload&&TV.canDownload())){TV.toast('权限不足，请联系管理员开通下载权限','warn');return}
       var c2=list[Number(csvBtn.getAttribute('data-card-csv'))];
       if(!c2)return;
       try{

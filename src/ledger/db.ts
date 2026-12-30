@@ -25,6 +25,7 @@ CREATE TABLE IF NOT EXISTS users (
   can_view_all_quotes INTEGER NOT NULL DEFAULT 0,
   can_edit_ledger INTEGER NOT NULL DEFAULT 1,
   can_manage_kb INTEGER NOT NULL DEFAULT 1,
+  can_download INTEGER NOT NULL DEFAULT 0,
   active INTEGER NOT NULL DEFAULT 1,
   must_change_pwd INTEGER NOT NULL DEFAULT 0,
   primary_department_id INTEGER,
@@ -1106,6 +1107,7 @@ const APP_SETTINGS_MIGRATE_COLUMNS: Array<[string, string]> = [
 const USERS_MIGRATE_COLUMNS: Array<[string, string]> = [
   ['primary_department_id', `INTEGER`],
   ['pending_approval', `INTEGER NOT NULL DEFAULT 0`],
+  ['can_download', `INTEGER NOT NULL DEFAULT 0`],
 ]
 
 const SESSIONS_MIGRATE_COLUMNS: Array<[string, string]> = [
@@ -1701,8 +1703,8 @@ export function ensureInitialAdmin(
   const info = db
     .prepare(
       `INSERT INTO users (username, display_name, password_hash, is_admin, can_view_finance, can_view_all_quotes,
-         can_edit_ledger, can_manage_kb, active, must_change_pwd, created_at)
-       VALUES (?, ?, ?, 1, 1, 1, 1, 1, 1, 1, ?)`,
+         can_edit_ledger, can_manage_kb, can_download, active, must_change_pwd, created_at)
+       VALUES (?, ?, ?, 1, 1, 1, 1, 1, 1, 1, 1, ?)`,
     )
     .run(username, (input.displayName ?? '').trim() || username, passwordHash, now)
   return { created: true, id: Number(info.lastInsertRowid) }

@@ -15,6 +15,7 @@ export type FeatureKey =
   | 'can_view_all_quotes'
   | 'can_edit_ledger'
   | 'can_manage_kb'
+  | 'can_download'
 
 export interface AuthUser {
   id: number
@@ -24,6 +25,7 @@ export interface AuthUser {
   can_view_all_quotes: number
   can_edit_ledger: number
   can_manage_kb: number
+  can_download?: number
   active?: number
   __default_member?: number
 }

@@ -18,6 +18,7 @@ export interface SessionUserRow {
   can_view_all_quotes: number
   can_edit_ledger: number
   can_manage_kb: number
+  can_download?: number
   active: number
   must_change_pwd: number
   created_at: number
@@ -119,6 +120,7 @@ export function buildDefaultMemberUser(): SessionUserRow {
     can_view_all_quotes: 0,
     can_edit_ledger: 0,
     can_manage_kb: 0,
+    can_download: 0,
     active: 1,
     must_change_pwd: 0,
     created_at: 0,

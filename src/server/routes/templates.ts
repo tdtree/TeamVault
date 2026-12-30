@@ -137,7 +137,8 @@ export function registerTemplatesRoutes(router: Router, _ctx: AppContext): void 
   })
 
   router.add('POST', '/api/templates/:id/render', async (ctx) => {
-    ctx.requireUser()
+    const user = ctx.requireUser()
+    if (!hasFeature(user, 'can_download')) throw ctx.fail(403, PERMISSION_DENIED_ERROR)
     const id = parseTemplateId(ctx)
     if (!getDocTemplate(ctx.db, id)) throw ctx.fail(404, `模板 #${id} 不存在`)
     const body = await ctx.readJson<Record<string, any>>()
