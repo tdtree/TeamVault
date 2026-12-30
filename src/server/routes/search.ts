@@ -10,6 +10,7 @@ import {
 import { maskIdCard } from '../../ledger/certs-staff.js'
 import { getDepartmentRole } from '../../departments/service.js'
 import { searchFts } from '../../kb/db.js'
+import { cachedStatement } from '../../perf/sqlite-stmt.js'
 import type { ApiContext, AppContext, Router } from '../http.js'
 
 type SearchKind = 'kb_doc' | 'company_cert' | 'registered_staff' | 'contract' | 'workspace_file'
@@ -102,7 +103,7 @@ function addKbDocs(
   const ftsHits = searchFts(db, query, allowedSpaceIds, 80, includeHistorical, allowedDeptIds)
   const docScores = new Map<number, number>()
   if (ftsHits.length > 0) {
-    const chunkStmt = db.prepare(`SELECT doc_id FROM kb_chunks WHERE id = ?`)
+    const chunkStmt = cachedStatement(db, `SELECT doc_id FROM kb_chunks WHERE id = ?`)
     for (const hit of ftsHits) {
       const chunk = chunkStmt.get(Number(hit.chunk_id)) as { doc_id: number } | undefined
       if (!chunk) continue

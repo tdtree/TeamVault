@@ -1,4 +1,5 @@
-import { readFileSync } from 'node:fs'
+import { createReadStream, statSync } from 'node:fs'
+import { pipeline } from 'node:stream/promises'
 import { hasFeature, PERMISSION_DENIED_ERROR } from '../../auth/permissions.js'
 import { canWriteDepartment } from '../../departments/service.js'
 import type { Db } from '../../ledger/db.js'
@@ -123,10 +124,13 @@ export function registerOutputsRoutes(router: Router, _ctx: AppContext): void {
       mapError(ctx, err, '无权下载该成果')
     }
     if (!row) throw ctx.fail(404, `成果 #${id} 不存在`)
-    let buffer: Buffer
+    let physicalPath: string
+    let fileSize = 0
     try {
-      const physicalPath = resolveStoredOutputPath(ctx.dataDir, row)
-      buffer = readFileSync(physicalPath)
+      physicalPath = resolveStoredOutputPath(ctx.dataDir, row)
+      const st = statSync(physicalPath)
+      if (!st.isFile()) throw new Error('not a file')
+      fileSize = st.size
     } catch {
       throw ctx.fail(404, '成果文件不存在或已清理')
     }
@@ -149,8 +153,16 @@ export function registerOutputsRoutes(router: Router, _ctx: AppContext): void {
     )
     res.setHeader('X-Content-Type-Options', 'nosniff')
     res.setHeader('Cache-Control', 'no-store')
-    res.setHeader('Content-Length', String(buffer.length))
-    res.end(buffer)
+    res.setHeader('Content-Length', String(fileSize))
+    if ((ctx.req.method ?? 'GET').toUpperCase() === 'HEAD') {
+      res.end()
+      return
+    }
+    try {
+      await pipeline(createReadStream(physicalPath), res)
+    } catch {
+      if (!res.writableEnded) res.end()
+    }
   })
 
   router.add('POST', '/api/outputs/merge', async (ctx) => {

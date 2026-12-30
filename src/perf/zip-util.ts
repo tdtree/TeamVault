@@ -19,6 +19,13 @@ export interface ZipReadOptions {
   maxEntries?: number
   maxTotalBytes?: number
   maxEntryBytes?: number
+  /** 可选条目过滤：返回 false 时跳过解压（避免为图片/样式等无关条目分配内存） */
+  filter?: (name: string) => boolean
+}
+
+export interface ZipReadStreamOptions extends ZipReadOptions {
+  /** 逐条处理已解压条目；返回 false 可提前结束并关闭 ZIP */
+  onEntry: (entry: ZipEntryData) => boolean | void | Promise<boolean | void>
 }
 
 const DEFAULT_MAX_ENTRIES = 4096
@@ -132,7 +139,17 @@ export function createZipBuffer(entries: ZipEntryInput[]): Buffer {
   eocd.writeUInt32LE(offset, 16)
   eocd.writeUInt16LE(0, 20) // comment length
 
-  return Buffer.concat([...localChunks, ...centralChunks, eocd])
+  const totalLen = offset + centralSize + eocd.length
+  const out = Buffer.allocUnsafe(totalLen)
+  let pos = 0
+  for (let i = 0; i < localChunks.length; i++) {
+    pos += localChunks[i].copy(out, pos)
+  }
+  for (let i = 0; i < centralChunks.length; i++) {
+    pos += centralChunks[i].copy(out, pos)
+  }
+  eocd.copy(out, pos)
+  return out
 }
 
 const utf8Decoder = new TextDecoder('utf-8', { fatal: true })
@@ -155,11 +172,13 @@ function decodeZipEntryName(entry: Entry): string {
   }
 }
 
-// 安全读取 ZIP 全部条目：路径穿越拦截 + 条目数/单条/总大小上限，防 Zip Bomb
-export function readZipEntries(buffer: Buffer, opts: ZipReadOptions = {}): Promise<ZipEntryData[]> {
+// 按需流式读取 ZIP 条目：支持 filter 跳过无关条目、逐条消费即释放，避免整包解压常驻堆内
+export function readZipEntriesStream(buffer: Buffer, opts: ZipReadStreamOptions): Promise<void> {
   const maxEntries = opts.maxEntries ?? DEFAULT_MAX_ENTRIES
   const maxTotalBytes = opts.maxTotalBytes ?? DEFAULT_MAX_TOTAL_BYTES
   const maxEntryBytes = opts.maxEntryBytes ?? DEFAULT_MAX_ENTRY_BYTES
+  const filter = opts.filter
+  const onEntry = opts.onEntry
 
   return new Promise((resolve, reject) => {
     if (!Buffer.isBuffer(buffer) || buffer.length === 0) {
@@ -174,7 +193,7 @@ export function readZipEntries(buffer: Buffer, opts: ZipReadOptions = {}): Promi
           reject(err ?? new Error('无法打开 ZIP 数据'))
           return
         }
-        const results: ZipEntryData[] = []
+        let matchedCount = 0
         let totalBytes = 0
         let pending = 0
         let settled = false
@@ -196,7 +215,7 @@ export function readZipEntries(buffer: Buffer, opts: ZipReadOptions = {}): Promi
           if (settled || pending > 0) return
           settled = true
           closeZip()
-          resolve(results)
+          resolve()
         }
 
         zipfile.on('error', (e: Error) => fail(e))
@@ -213,15 +232,19 @@ export function readZipEntries(buffer: Buffer, opts: ZipReadOptions = {}): Promi
             fail(new Error(`ZIP 条目已加密，无法读取：${rawName}`))
             return
           }
-          if (results.length + pending >= maxEntries) {
-            fail(new Error(`ZIP 条目数量超过上限（${maxEntries}）`))
-            return
-          }
           let safeName: string
           try {
             safeName = assertSafeArchiveEntryPath(rawName)
           } catch (pathErr: any) {
             fail(new Error(String(pathErr?.message ?? pathErr)))
+            return
+          }
+          if (filter && !filter(safeName)) {
+            zipfile.readEntry()
+            return
+          }
+          if (matchedCount + pending >= maxEntries) {
+            fail(new Error(`ZIP 条目数量超过上限（${maxEntries}）`))
             return
           }
           if (entry.uncompressedSize > maxEntryBytes) {
@@ -266,14 +289,31 @@ export function readZipEntries(buffer: Buffer, opts: ZipReadOptions = {}): Promi
             stream.on('end', () => {
               if (settled || streamDone) return
               streamDone = true
-              pending--
               totalBytes += entryBytes
               if (totalBytes > maxTotalBytes) {
+                pending--
                 fail(new Error(`ZIP 解压总大小超过上限（${maxTotalBytes} 字节）`))
                 return
               }
-              results.push({ name: safeName, data: Buffer.concat(chunks, entryBytes), method })
-              if (pending === 0) zipfile.readEntry()
+              const data = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, entryBytes)
+              matchedCount++
+              Promise.resolve()
+                .then(() => onEntry({ name: safeName, data, method }))
+                .then((cont) => {
+                  pending--
+                  if (settled) return
+                  if (cont === false) {
+                    settled = true
+                    closeZip()
+                    resolve()
+                    return
+                  }
+                  if (pending === 0) zipfile.readEntry()
+                })
+                .catch((cbErr) => {
+                  pending--
+                  fail(cbErr instanceof Error ? cbErr : new Error(String(cbErr)))
+                })
             })
           })
         })
@@ -281,4 +321,16 @@ export function readZipEntries(buffer: Buffer, opts: ZipReadOptions = {}): Promi
       },
     )
   })
+}
+
+// 安全读取 ZIP 全部条目：路径穿越拦截 + 条目数/单条/总大小上限，防 Zip Bomb
+export async function readZipEntries(buffer: Buffer, opts: ZipReadOptions = {}): Promise<ZipEntryData[]> {
+  const results: ZipEntryData[] = []
+  await readZipEntriesStream(buffer, {
+    ...opts,
+    onEntry(entry) {
+      results.push(entry)
+    },
+  })
+  return results
 }

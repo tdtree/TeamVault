@@ -18,7 +18,7 @@ import { extractEntryToBuffer, isArchivePath, listArchiveEntries } from '../inge
 import { getOutputFile, resolveStoredOutputPath, readTableFromSourceRef } from '../ledger/workspace-outputs.js'
 import { resolveBlobPath } from '../perf/stream-blob.js'
 import { hasWorkerBinary, runWorkerJson } from '../perf/worker-bridge.js'
-import { readZipEntries } from '../perf/zip-util.js'
+import { readZipEntriesStream } from '../perf/zip-util.js'
 
 export class PreviewError extends Error {
   status: number
@@ -314,24 +314,31 @@ function resolveWorkbookTarget(target: string): string {
   return posix.normalize(t).replace(/^\.\//, '')
 }
 
+const XLSX_PREVIEW_ENTRY_RE = /^xl\/(sharedStrings\.xml|workbook\.xml|_rels\/workbook\.xml\.rels|worksheets\/[^/]+\.xml)$/i
+
 export async function parseXlsxSheets(buffer: Buffer): Promise<PreviewSheet[]> {
   if (!Buffer.isBuffer(buffer) || buffer.length === 0) throw new Error('XLSX 文件为空')
-  const entries = await readZipEntries(buffer, {
+  // 仅解压工作簿结构与工作表 XML，跳过图片/图表/样式等无关条目，且解析完即 delete 释放 Buffer
+  const byName = new Map<string, Buffer>()
+  await readZipEntriesStream(buffer, {
     maxEntries: 4096,
     maxEntryBytes: 8 * 1024 * 1024,
     maxTotalBytes: 16 * 1024 * 1024,
+    filter: (name) => XLSX_PREVIEW_ENTRY_RE.test(String(name ?? '').replace(/\\/g, '/').replace(/^\/+/, '')),
+    onEntry(entry) {
+      const key = String(entry.name ?? '').replace(/\\/g, '/').replace(/^\/+/, '')
+      byName.set(key, entry.data)
+    },
   })
-  const byName = new Map<string, Buffer>()
-  for (const e of entries) {
-    const key = String(e.name ?? '').replace(/\\/g, '/').replace(/^\/+/, '')
-    byName.set(key, e.data)
-  }
 
-  const sharedXml = byName.get('xl/sharedStrings.xml')?.toString('utf8') ?? ''
-  const shared = sharedXml ? parseSharedStrings(sharedXml) : []
+  const sharedBuf = byName.get('xl/sharedStrings.xml')
+  byName.delete('xl/sharedStrings.xml')
+  const shared = sharedBuf ? parseSharedStrings(sharedBuf.toString('utf8')) : []
 
   const rels = new Map<string, string>()
-  const relsXml = byName.get('xl/_rels/workbook.xml.rels')?.toString('utf8') ?? ''
+  const relsBuf = byName.get('xl/_rels/workbook.xml.rels')
+  byName.delete('xl/_rels/workbook.xml.rels')
+  const relsXml = relsBuf?.toString('utf8') ?? ''
   const relRe = /<Relationship\b([^>]*?)\/?>/g
   let relM: RegExpExecArray | null
   while ((relM = relRe.exec(relsXml))) {
@@ -341,7 +348,9 @@ export async function parseXlsxSheets(buffer: Buffer): Promise<PreviewSheet[]> {
     if (id && target) rels.set(id, resolveWorkbookTarget(target))
   }
 
-  const workbookXml = byName.get('xl/workbook.xml')?.toString('utf8') ?? ''
+  const workbookBuf = byName.get('xl/workbook.xml')
+  byName.delete('xl/workbook.xml')
+  const workbookXml = workbookBuf?.toString('utf8') ?? ''
   const sheetDefs: Array<{ name: string; target: string }> = []
   const sheetRe = /<sheet\b([^>]*?)\/?>/g
   let sheetM: RegExpExecArray | null
@@ -371,9 +380,11 @@ export async function parseXlsxSheets(buffer: Buffer): Promise<PreviewSheet[]> {
   const sheets: PreviewSheet[] = []
   for (const def of sheetDefs) {
     const data = byName.get(def.target)
+    byName.delete(def.target)
     const rows = data ? parseWorksheetRows(data.toString('utf8'), shared) : []
     sheets.push(sheetFromRows(def.name, rows))
   }
+  byName.clear()
   return sheets
 }
 
@@ -444,25 +455,30 @@ function parseMarkdownFirstTable(markdown: string): string[][] {
 }
 
 async function extractOfdText(buffer: Buffer): Promise<string> {
+  const parts: string[] = []
+  let totalChars = 0
   try {
-    const entries = await readZipEntries(buffer, {
+    await readZipEntriesStream(buffer, {
       maxEntries: 5000,
       maxEntryBytes: 8 * 1024 * 1024,
       maxTotalBytes: 16 * 1024 * 1024,
+      filter: (name) => /\.xml$/i.test(name),
+      onEntry(e) {
+        const raw = e.data.toString('utf8')
+        const stripped = decodeXmlEntities(raw.replace(/<[^>]+>/g, ' '))
+          .replace(/\s+/g, ' ')
+          .trim()
+        if (stripped) {
+          parts.push(stripped)
+          totalChars += stripped.length + 1
+        }
+        if (totalChars >= MAX_TEXT_CHARS) return false
+      },
     })
-    const parts: string[] = []
-    for (const e of entries) {
-      if (!/\.xml$/i.test(e.name)) continue
-      const raw = e.data.toString('utf8')
-      const stripped = decodeXmlEntities(raw.replace(/<[^>]+>/g, ' '))
-        .replace(/\s+/g, ' ')
-        .trim()
-      if (stripped) parts.push(stripped)
-    }
-    return parts.join('\n').slice(0, MAX_TEXT_CHARS)
   } catch {
-    return ''
+    /* 已提取的部分仍可降级返回 */
   }
+  return parts.join('\n').slice(0, MAX_TEXT_CHARS)
 }
 
 function canReadBlobMeta(

@@ -277,6 +277,7 @@ function collectCandidates(
       if (!dimCheck.consistent) {
         opts.onNotice?.(dimCheck.message)
         if (!warnedDimNotices.has(dimCheck.message)) {
+          if (warnedDimNotices.size >= 64) warnedDimNotices.clear()
           warnedDimNotices.add(dimCheck.message)
           console.warn(`[检索] ${dimCheck.message}`)
         }

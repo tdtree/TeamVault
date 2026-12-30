@@ -8,7 +8,7 @@ import {
   statSync,
   unlinkSync,
 } from 'node:fs'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import { createGzip } from 'node:zlib'
 import { pipeline } from 'node:stream/promises'
 import type { Db } from '../ledger/db.js'
@@ -85,7 +85,30 @@ async function gzipFileTo(sourcePath: string, targetPath: string): Promise<void>
   )
 }
 
+// 进程内按 dataDir 串行互斥：防止手动热备与定时热备并发覆盖同名 .tmp-YYYYMMDD.sqlite 或翻倍占内存
+const activeBackupLocks = new Map<string, Promise<unknown>>()
+
+async function withBackupLock<T>(dataDir: string, fn: () => Promise<T>): Promise<T> {
+  const key = resolve(dataDir)
+  const prev = activeBackupLocks.get(key) ?? Promise.resolve()
+  const next = prev.catch(() => {}).then(fn)
+  activeBackupLocks.set(key, next)
+  try {
+    return await next
+  } finally {
+    if (activeBackupLocks.get(key) === next) activeBackupLocks.delete(key)
+  }
+}
+
 export async function runBackup(
+  db: Db,
+  dataDir: string,
+  opts: RunBackupOptions = {},
+): Promise<BackupResult> {
+  return withBackupLock(dataDir, () => runBackupLocked(db, dataDir, opts))
+}
+
+async function runBackupLocked(
   db: Db,
   dataDir: string,
   opts: RunBackupOptions = {},

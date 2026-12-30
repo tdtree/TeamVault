@@ -2,6 +2,7 @@ import { handleChatSend, type ChatMode, type InputMode } from '../../ai/chat-rou
 import { getPendingDraft } from '../../ai/pending-draft-state.js'
 import type { SessionUserRow } from '../../auth/session.js'
 import type { ChatMessageRow, ChatSessionRow } from '../../ledger/types.js'
+import { cachedStatement } from '../../perf/sqlite-stmt.js'
 import type { ApiContext, AppContext, Router } from '../http.js'
 import { parseMultipart } from '../multipart.js'
 
@@ -24,7 +25,7 @@ function safeParseArray(text: unknown): unknown[] {
 }
 
 function loadOwnedSession(ctx: ApiContext, user: SessionUserRow, sessionId: number): ChatSessionRow {
-  const session = ctx.db.prepare(`SELECT * FROM chat_sessions WHERE id = ?`).get(sessionId) as
+  const session = cachedStatement(ctx.db, `SELECT * FROM chat_sessions WHERE id = ?`).get(sessionId) as
     | ChatSessionRow
     | undefined
   if (!session) throw ctx.fail(404, '对话不存在')
@@ -120,36 +121,85 @@ async function parseSendInput(ctx: ApiContext): Promise<SendInput> {
   return { sessionId, message, file: null, chatMode, inputMode, departmentId, department, useDeptMemory }
 }
 
-function writeSseEvent(ctx: ApiContext, event: string, data: unknown): boolean {
+const MAX_SSE_BUFFER_BYTES = 4 * 1024 * 1024
+const MAX_SSE_TOTAL_BYTES = 16 * 1024 * 1024
+
+interface SseWriter {
+  write(event: string, data: unknown): boolean
+  dispose(): void
+}
+
+function createSseWriter(ctx: ApiContext, onOverflow: () => void): SseWriter {
   const res = ctx.res
-  if (res.writableEnded || res.destroyed) return false
-  try {
-    const payload = JSON.stringify(data ?? null)
-    const ok = res.write(`event: ${event || 'message'}\ndata: ${payload}\n\n`)
-    if (!ok && !res.destroyed && !res.writableEnded) {
-      // 背压：等待 drain 释放（绑定 once 并避免泄漏）
-      res.once('drain', () => {})
-    }
-    return true
-  } catch {
-    return false
+  let waitingDrain = false
+  let bytesSent = 0
+  let closed = false
+
+  const onDrain = (): void => {
+    waitingDrain = false
   }
+
+  const dispose = (): void => {
+    if (closed) return
+    closed = true
+    if (waitingDrain) {
+      waitingDrain = false
+      res.off('drain', onDrain)
+    }
+  }
+
+  const write = (event: string, data: unknown): boolean => {
+    if (closed || res.writableEnded || res.destroyed) return false
+    try {
+      const chunk = `event: ${event || 'message'}\ndata: ${JSON.stringify(data ?? null)}\n\n`
+      const chunkBytes = Buffer.byteLength(chunk, 'utf8')
+      if (bytesSent + chunkBytes > MAX_SSE_TOTAL_BYTES || res.writableLength > MAX_SSE_BUFFER_BYTES) {
+        dispose()
+        onOverflow()
+        return false
+      }
+      bytesSent += chunkBytes
+      const ok = res.write(chunk)
+      if (!ok && !waitingDrain && !res.destroyed && !res.writableEnded) {
+        waitingDrain = true
+        res.once('drain', onDrain)
+      }
+      return true
+    } catch {
+      dispose()
+      onOverflow()
+      return false
+    }
+  }
+
+  return { write, dispose }
 }
 
 export function registerChatRoutes(router: Router, _appCtx: AppContext): void {
   // ---------- 会话列表 ----------
   router.add('GET', '/api/chat/sessions', async (ctx) => {
     const user = ctx.requireUser()
-    const rows = ctx.db
-      .prepare(
-        `SELECT s.*,
-           (SELECT content FROM chat_messages m WHERE m.session_id = s.id ORDER BY m.id DESC LIMIT 1) AS last_message,
-           (SELECT COUNT(*) FROM chat_messages m WHERE m.session_id = s.id) AS message_count
-         FROM chat_sessions s
-         WHERE s.user_id = ?
-         ORDER BY s.updated_at DESC, s.id DESC`,
-      )
-      .all(Number(user.id)) as unknown[]
+    const rawLimit = Number(ctx.query.get('limit') ?? '200')
+    const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(500, Math.floor(rawLimit)) : 200
+    const rawOffset = Number(ctx.query.get('offset') ?? '0')
+    const offset = Number.isFinite(rawOffset) && rawOffset > 0 ? Math.floor(rawOffset) : 0
+    const uid = Number(user.id)
+    const totalRow = cachedStatement(ctx.db, `SELECT COUNT(*) AS c FROM chat_sessions WHERE user_id = ?`).get(uid) as
+      | { c?: number }
+      | undefined
+    const rows = cachedStatement(
+      ctx.db,
+      `SELECT s.*,
+         (SELECT content FROM chat_messages m WHERE m.session_id = s.id ORDER BY m.id DESC LIMIT 1) AS last_message,
+         (SELECT COUNT(*) FROM chat_messages m WHERE m.session_id = s.id) AS message_count
+       FROM chat_sessions s
+       WHERE s.user_id = ?
+       ORDER BY s.updated_at DESC, s.id DESC
+       LIMIT ? OFFSET ?`,
+    ).all(uid, limit, offset) as unknown[]
+    const total = Number(totalRow?.c ?? 0)
+    ctx.res.setHeader('X-Total-Count', String(total))
+    ctx.res.setHeader('X-Has-More', String(offset + rows.length < total))
     ctx.ok(rows)
   })
 
@@ -287,6 +337,7 @@ export function registerChatRoutes(router: Router, _appCtx: AppContext): void {
       clientClosed = true
       abortController.abort()
     }
+    const sseWriter = createSseWriter(ctx, onClientClose)
     ctx.req.on('close', onClientClose)
     ctx.res.on('close', onClientClose)
     sendArgs.signal = abortController.signal
@@ -298,7 +349,7 @@ export function registerChatRoutes(router: Router, _appCtx: AppContext): void {
       if (clientClosed) return
       eventCount++
       if (event === 'done') sawDone = true
-      writeSseEvent(ctx, event, data)
+      sseWriter.write(event, data)
     }
 
     sendArgs.onEvent = (ev: { event?: string; data?: any } | string, maybeData?: any): void => {
@@ -335,6 +386,7 @@ export function registerChatRoutes(router: Router, _appCtx: AppContext): void {
         }
       }
     } finally {
+      sseWriter.dispose()
       ctx.req.off('close', onClientClose)
       ctx.res.off('close', onClientClose)
     }
