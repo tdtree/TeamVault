@@ -153,17 +153,6 @@ export function registerOutputsRoutes(router: Router, _ctx: AppContext): void {
     res.end(buffer)
   })
 
-  router.add('GET', '/api/outputs/:id/table', async (ctx) => {
-    const user = ctx.requireUser()
-    const id = parseId(ctx)
-    try {
-      const table = await readTableFromSourceRef(ctx.db, ctx.dataDir, user, `output:${id}`)
-      ctx.ok({ columns: table.columns, rows: table.rows })
-    } catch (err: any) {
-      mapError(ctx, err, '读取成果表格失败')
-    }
-  })
-
   router.add('POST', '/api/outputs/merge', async (ctx) => {
     const user = ctx.requireUser()
     const body = await ctx.readJson<any>()

@@ -4,17 +4,13 @@ import type { SessionUserRow } from '../../auth/session.js'
 import { canAccessDepartment, canWriteDepartment } from '../../departments/service.js'
 import {
   createDeposit,
-  deleteDeposit,
   listDeposits,
   markDepositReturned,
   updateDeposit,
 } from '../../ledger/deposits.js'
 import {
   createProjectChange,
-  deleteProjectChange,
-  deleteProjectTrack,
   getProjectTrackDetail,
-  listProjectChanges,
   listProjectTracksEnriched,
   updateProjectChange,
   updateProjectTrack,
@@ -183,16 +179,6 @@ export function registerSectorReportsRoutes(router: Router, _appCtx: AppContext)
     }
   })
 
-  router.add('DELETE', '/api/deposits/:id', async (ctx) => {
-    const user = requireFinanceWriter(ctx)
-    const id = parseId(ctx)
-    if (!deleteDeposit(ctx.db, id, user.username, ctx.nowMs())) {
-      throw ctx.fail(404, `保证金 #${id} 不存在`)
-    }
-    maybeRefreshAiLedgerWorkbooks(ctx.db, ctx.dataDir, user.username)
-    ctx.ok({ deleted: true, id })
-  })
-
   // ==================== 项目持续跟进 ====================
 
   router.add('GET', '/api/projects/tracks', async (ctx) => {
@@ -253,45 +239,7 @@ export function registerSectorReportsRoutes(router: Router, _appCtx: AppContext)
     }
   })
 
-  router.add('DELETE', '/api/projects/tracks/:id', async (ctx) => {
-    const id = parseId(ctx)
-    const existing = ctx.db.prepare(`SELECT department_id FROM project_tracks WHERE id = ?`).get(id) as
-      | { department_id: number | null }
-      | undefined
-    if (!existing) throw ctx.fail(404, `项目跟进 #${id} 不存在`)
-    const user = requireProjectWriter(ctx, existing.department_id)
-    deleteProjectTrack(ctx.db, id, user.username, ctx.nowMs())
-    ctx.ok({ deleted: true, id })
-  })
-
   // ==================== 项目多次变更 ====================
-
-  router.add('GET', '/api/projects/changes', async (ctx) => {
-    const user = requireActiveReader(ctx)
-    const isAdmin = Number(user.is_admin) === 1
-    const projectId = queryOptionalId(ctx, 'projectId', 'project_id')
-    const projectName = (ctx.query.get('projectName') ?? ctx.query.get('project_name') ?? '').trim() || undefined
-    if (projectId) {
-      const proj = ctx.db.prepare(`SELECT department_id FROM project_tracks WHERE id = ?`).get(projectId) as
-        | { department_id: number | null }
-        | undefined
-      if (!proj) throw ctx.fail(404, `项目 #${projectId} 不存在`)
-      if (!isAdmin && proj.department_id && !canAccessDepartment(ctx.db, user, proj.department_id)) {
-        throw ctx.fail(403, PERMISSION_DENIED_ERROR)
-      }
-    }
-    const items = listProjectChanges(ctx.db, {
-      projectId,
-      projectName,
-      search: ctx.query.get('search') ?? undefined,
-      limit: Number(ctx.query.get('limit') ?? '200') || 200,
-    })
-    ctx.ok(
-      isAdmin
-        ? items
-        : items.filter((r) => !r.department_id || canAccessDepartment(ctx.db, user, Number(r.department_id))),
-    )
-  })
 
   router.add('POST', '/api/projects/changes', async (ctx) => {
     const body = await ctx.readJson()
@@ -335,20 +283,5 @@ export function registerSectorReportsRoutes(router: Router, _appCtx: AppContext)
       if (err?.status) throw err
       throw ctx.fail(400, String(err?.message ?? '更新项目变更失败'))
     }
-  })
-
-  router.add('DELETE', '/api/projects/changes/:id', async (ctx) => {
-    const id = parseId(ctx)
-    const existing = ctx.db
-      .prepare(
-        `SELECT p.department_id AS department_id
-         FROM project_changes ch JOIN project_tracks p ON p.id = ch.project_id
-         WHERE ch.id = ?`,
-      )
-      .get(id) as { department_id: number | null } | undefined
-    if (!existing) throw ctx.fail(404, `项目变更 #${id} 不存在`)
-    const user = requireProjectWriter(ctx, existing.department_id)
-    deleteProjectChange(ctx.db, id, user.username, ctx.nowMs())
-    ctx.ok({ deleted: true, id })
   })
 }

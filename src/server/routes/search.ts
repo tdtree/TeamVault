@@ -152,10 +152,53 @@ function addKbDocs(
   }
 }
 
+interface DeptRouteMeta {
+  code: string
+  enabled?: number
+  enabled_plugins_json?: string
+}
+
+function queryDeptRouteRows(db: Database.Database): DeptRouteMeta[] {
+  try {
+    return db
+      .prepare(`SELECT code, enabled, enabled_plugins_json FROM departments ORDER BY id ASC LIMIT 200`)
+      .all() as DeptRouteMeta[]
+  } catch {
+    return []
+  }
+}
+
+function pickDeptRoute(
+  depts: DeptRouteMeta[],
+  preferredCodes: string[],
+  fallback: string,
+  pluginCode?: string,
+): string {
+  const active = depts.filter((d) => Number(d.enabled ?? 1) === 1 && str(d.code))
+  if (active.length === 0) return fallback
+  for (const code of preferredCodes) {
+    const hit = active.find((d) => str(d.code).toLowerCase() === code.toLowerCase())
+    if (hit) return `#/dept/${encodeURIComponent(str(hit.code))}`
+  }
+  if (pluginCode) {
+    const hit = active.find((d) => {
+      try {
+        const arr = JSON.parse(String(d.enabled_plugins_json ?? '[]'))
+        return Array.isArray(arr) && arr.includes(pluginCode)
+      } catch {
+        return false
+      }
+    })
+    if (hit) return `#/dept/${encodeURIComponent(str(hit.code))}`
+  }
+  return fallback
+}
+
 function addCompanyCerts(
   ctx: ApiContext,
   query: string,
   includeHistorical: boolean,
+  deptRouteRows: DeptRouteMeta[],
   items: SearchItem[],
 ): void {
   const pattern = `%${escapeLike(query)}%`
@@ -184,7 +227,7 @@ function addCompanyCerts(
       versionLabel: str(row.version_label),
       isLatest: Number(row.is_latest ?? 1) === 1,
       sourceRef: str(row.source_ref) || `company_cert:${id}`,
-      route: '#/dept/admin_ops',
+      route: pickDeptRoute(deptRouteRows, ['admin_ops'], '#/ledger', 'company_certs'),
       updatedAt: Number(row.created_at ?? 0) || 0,
       score: 40,
     })
@@ -195,6 +238,7 @@ function addRegisteredStaff(
   ctx: ApiContext,
   query: string,
   includeHistorical: boolean,
+  deptRouteRows: DeptRouteMeta[],
   items: SearchItem[],
 ): void {
   const pattern = `%${escapeLike(query)}%`
@@ -224,7 +268,7 @@ function addRegisteredStaff(
       versionLabel: str(row.version_label),
       isLatest: Number(row.is_latest ?? 1) === 1,
       sourceRef: `registered_staff:${id}`,
-      route: '#/dept/admin_ops',
+      route: pickDeptRoute(deptRouteRows, ['admin_ops'], '#/ledger', 'registered_staff'),
       updatedAt: Number(row.created_at ?? 0) || 0,
       score: 40,
     })
@@ -235,6 +279,7 @@ function addContracts(
   ctx: ApiContext,
   query: string,
   includeHistorical: boolean,
+  deptRouteRows: DeptRouteMeta[],
   items: SearchItem[],
 ): void {
   const pattern = `%${escapeLike(query)}%`
@@ -267,7 +312,7 @@ function addContracts(
       versionLabel: '',
       isLatest: true,
       sourceRef: `contract:${id}`,
-      route: `#/contracts?id=${id}`,
+      route: pickDeptRoute(deptRouteRows, ['finance', 'business'], `#/contracts?id=${id}`, 'contracts'),
       updatedAt: Number(row.created_at ?? 0) || 0,
       score: 35,
     })
@@ -527,10 +572,11 @@ function collectFastItems(
     name: string
     enabled: number
     nas_space_ids_json: string
+    enabled_plugins_json: string
   }> = []
   try {
     const depts = db
-      .prepare(`SELECT id, code, name, enabled, nas_space_ids_json FROM departments ORDER BY id ASC LIMIT 200`)
+      .prepare(`SELECT id, code, name, enabled, nas_space_ids_json, enabled_plugins_json FROM departments ORDER BY id ASC LIMIT 200`)
       .all() as typeof deptRows
     deptRows.push(...depts)
   } catch {
@@ -885,7 +931,7 @@ function collectFastItems(
           size: 0,
           mtimeMs: Number(row.created_at ?? 0) || 0,
           sourceRef: str(row.source_ref) || `company_cert:${id}`,
-          route: '#/dept/admin_ops',
+          route: pickDeptRoute(deptRows, ['admin_ops'], '#/ledger', 'company_certs'),
           isLatest: Number(row.is_latest ?? 1) === 1,
           versionLabel: str(row.version_label),
         })
@@ -929,7 +975,7 @@ function collectFastItems(
           size: 0,
           mtimeMs: Number(row.created_at ?? 0) || 0,
           sourceRef: `registered_staff:${id}`,
-          route: '#/dept/admin_ops',
+          route: pickDeptRoute(deptRows, ['admin_ops'], '#/ledger', 'registered_staff'),
           isLatest: Number(row.is_latest ?? 1) === 1,
           versionLabel: str(row.version_label),
         })
@@ -975,7 +1021,7 @@ function collectFastItems(
           size: 0,
           mtimeMs: Number(row.created_at ?? 0) || 0,
           sourceRef: str(row.source_ref) || `contract:${id}`,
-          route: `#/contracts?id=${id}`,
+          route: pickDeptRoute(deptRows, ['finance', 'business'], `#/contracts?id=${id}`, 'contracts'),
           isLatest: true,
           versionLabel: '',
         })
@@ -1059,6 +1105,7 @@ export function registerSearchRoutes(router: Router, _appCtx: AppContext): void 
     const limit = parseLimit(ctx)
 
     const items: SearchItem[] = []
+    const deptRouteRows = queryDeptRouteRows(ctx.db)
     const allowedSpaceIds = getSpaceScope(ctx.db, user)
     const allowedDeptIds =
       Number(user.is_admin) === 1 && !isDefaultMemberUser(user)
@@ -1068,13 +1115,13 @@ export function registerSearchRoutes(router: Router, _appCtx: AppContext): void 
       addKbDocs(ctx, query, includeHistorical, allowedSpaceIds, allowedDeptIds, items)
     }
     if (hasDepartmentPlugin(ctx.db, user, 'company_certs')) {
-      addCompanyCerts(ctx, query, includeHistorical, items)
+      addCompanyCerts(ctx, query, includeHistorical, deptRouteRows, items)
     }
     if (hasDepartmentPlugin(ctx.db, user, 'registered_staff')) {
-      addRegisteredStaff(ctx, query, includeHistorical, items)
+      addRegisteredStaff(ctx, query, includeHistorical, deptRouteRows, items)
     }
     if (hasFeature(user, 'can_view_finance')) {
-      addContracts(ctx, query, includeHistorical, items)
+      addContracts(ctx, query, includeHistorical, deptRouteRows, items)
     }
     addWorkspaceFiles(ctx, user, query, includeHistorical, items)
 

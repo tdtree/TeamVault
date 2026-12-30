@@ -27,7 +27,7 @@ function rpCompactMoney(v){ var n = Math.abs(Number(v||0)); return n >= 10000 ? 
 var rpState = {
   hub: null, aiHub: null, tab: 'ai_briefing', finSub: 'milestones', deptId: 0, filter: '', search: '',
   activePid: 0, activeCid: 0, activeAiRowId: 0, loading: false, timer: null, verTimer: null,
-  lastVersion: '', verOk: false, container: null, allowedTabs: null, lastAt: ''
+  lastVersion: '', verOk: false, container: null, allowedTabs: null, singleSheet: false, lastAt: ''
 };
 var RP_TAB_META = [
   ['dept_overview', '部门总览', false],
@@ -85,6 +85,7 @@ function rpStartTimers(){
   rpState.timer = setInterval(function(){ if(!document.hidden && rpState.container && document.body.contains(rpState.container) && !rpState.verOk) rpLoadData(rpState.container, true); }, 30000);
 }
 function rpRenderSheetsBar(root){
+  if(rpState.singleSheet) return;
   var bar = $('#rpSheets', root); if(!bar) return;
   var aiBoards = (!rpState.allowedTabs && rpState.aiHub && Array.isArray(rpState.aiHub.boards)) ? rpState.aiHub.boards : [];
   var builtin = rpVisibleBuiltinTabs();
@@ -204,7 +205,8 @@ function rpMount(root, opts){
   opts = opts || {};
   rpState.container = root;
   rpState.deptId = Number(opts.deptId || 0);
-  rpState.allowedTabs = opts.allowedTabs || null;
+  rpState.allowedTabs = Array.isArray(opts.allowedTabs) ? opts.allowedTabs : null;
+  rpState.singleSheet = Boolean(opts.singleSheet && rpState.allowedTabs && rpState.allowedTabs.length === 1);
   rpState.filter = ''; rpState.search = ''; rpState.lastVersion = '';
   if(opts.defaultTab) rpState.tab = opts.defaultTab;
   else if(rpState.allowedTabs && rpState.allowedTabs.length) rpState.tab = rpState.allowedTabs[0];
@@ -220,7 +222,9 @@ function rpMount(root, opts){
     + aiBar + '<span id="rpCtxActs" style="display:inline-flex;gap:5px"></span><span style="flex:1"></span>'
     + '<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" id="rpRefreshBtn" title="扫描或上传资料后自动同步提取台账，点击可立即刷新">刷新</button>'
     + '<span class="tv-live-pill" id="rpLivePill" title="扫描或上传资料后自动同步提取台账"><span class="tv-live-dot"></span><span>实时 · --:--:--</span></span></div>'
-    + '<div class="tv-wb-kpis" id="rpKpis"></div><div class="tv-wb-grid" id="rpGrid"></div><div class="tv-wb-sheets" id="rpSheets"></div></div>';
+    + '<div class="tv-wb-kpis" id="rpKpis"></div><div class="tv-wb-grid" id="rpGrid"></div>'
+    + (rpState.singleSheet ? '' : '<div class="tv-wb-sheets" id="rpSheets"></div>')
+    + '</div>';
   var si = $('#rpSearch', root), timer = null;
   if(si) si.oninput = function(){ clearTimeout(timer); timer = setTimeout(function(){ rpState.search = String(si.value||'').trim(); rpLoadData(root); }, 260); };
   var go = $('#rpAiGoBtn', root);
@@ -269,7 +273,20 @@ if(typeof document !== 'undefined' && document.addEventListener){
   document.addEventListener('visibilitychange', function(){ if(!document.hidden && rpState.container && document.body.contains(rpState.container)){ rpCheckVersion(); rpLoadData(rpState.container, true); } });
 }
 TV.sectorReports = {
-  renderDeptPanel: function(panel, dept, forceTab){ var tabs = rpDeptTabsFor(dept); if(forceTab && tabs.indexOf(forceTab) < 0) tabs = [forceTab].concat(tabs); rpMount(panel, { embed:true, deptId:(dept && dept.id) || 0, allowedTabs:tabs, defaultTab:forceTab || tabs[0] }); },
+  renderDeptPanel: function(panel, dept, forceTabOrOpts){
+    if(forceTabOrOpts && typeof forceTabOrOpts === 'object'){
+      var optTabs = Array.isArray(forceTabOrOpts.allowedTabs) && forceTabOrOpts.allowedTabs.length ? forceTabOrOpts.allowedTabs : rpDeptTabsFor(dept);
+      rpMount(panel, {
+        embed: true, deptId: Number(forceTabOrOpts.deptId || (dept && dept.id) || 0),
+        allowedTabs: optTabs, defaultTab: forceTabOrOpts.defaultTab || optTabs[0],
+        singleSheet: Boolean(forceTabOrOpts.singleSheet && optTabs.length === 1)
+      });
+      return;
+    }
+    var tabs = rpDeptTabsFor(dept);
+    if(forceTabOrOpts && tabs.indexOf(forceTabOrOpts) < 0) tabs = [forceTabOrOpts].concat(tabs);
+    rpMount(panel, { embed:true, deptId:(dept && dept.id) || 0, allowedTabs:tabs, defaultTab:forceTabOrOpts || tabs[0], singleSheet:false });
+  },
   openHub: function(root){ rpMount(root, { embed:false }); },
   syncKb: rpSyncKb, openProjectDrawer: rpOpenProjectDrawer, openContractDrawer: rpOpenContractDrawer,
   openDepositModal: rpOpenDepositModal, openDepositReturnModal: rpOpenDepositReturnModal,

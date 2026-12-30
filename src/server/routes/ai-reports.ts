@@ -5,7 +5,6 @@ import { getAiCallTelemetry } from '../../ai/llm-json.js'
 import { evolveSkillFromFeedback, runAiReportPipeline } from '../../ai/report-pipeline.js'
 import {
   createReportSkill,
-  deleteReportSkill,
   getReportSkillById,
   listReportFeedback,
   listReportSkills,
@@ -133,43 +132,6 @@ export function registerAiReportsRoutes(router: Router, _appCtx: AppContext): vo
       dataDir: ctx.dataDir,
     })
     ctx.ok(result)
-  })
-
-  router.add('POST', '/api/ai-reports/ask-board', async (ctx) => {
-    const user = requireActiveUser(ctx)
-    const body = await ctx.readJson()
-    const instruction = String(body?.instruction ?? '').trim()
-    if (!instruction) throw ctx.fail(400, '请描述你想生成的报表或分析目标')
-    const result = await runAiReportPipeline(ctx.db, user, {
-      mode: 'ask_board',
-      instruction,
-      maxDocs: Number(body?.maxDocs ?? 80) || 80,
-      allowFinancialDrafts: true,
-      llm: ctx.llm,
-      secretKey: ctx.secretKey,
-      fetchImpl: ctx.fetchImpl,
-      dataDir: ctx.dataDir,
-    })
-    ctx.ok(result)
-  })
-
-  router.add('GET', '/api/ai-reports/runs', async (ctx) => {
-    requireActiveUser(ctx)
-    const rows = ctx.db
-      .prepare(`SELECT * FROM ai_report_runs ORDER BY id DESC LIMIT 30`)
-      .all() as any[]
-    ctx.ok(
-      rows.map((r) => ({
-        ...r,
-        stats: (() => {
-          try {
-            return JSON.parse(r.stats_json || '{}')
-          } catch {
-            return {}
-          }
-        })(),
-      })),
-    )
   })
 
   // ==================== 行级人工纠偏 & 锁定保护 ====================
@@ -327,13 +289,6 @@ export function registerAiReportsRoutes(router: Router, _appCtx: AppContext): vo
     const updated = updateReportSkill(ctx.db, id, body ?? {}, user.username, { dataDir: ctx.dataDir, now: ctx.nowMs() })
     if (!updated) throw ctx.fail(404, '分析技能不存在')
     ctx.ok(updated)
-  })
-
-  router.add('DELETE', '/api/ai-reports/skills/:id', async (ctx) => {
-    const user = requireEditor(ctx)
-    const id = parseId(ctx)
-    if (!deleteReportSkill(ctx.db, id, user.username, ctx.nowMs())) throw ctx.fail(404, '分析技能不存在')
-    ctx.ok({ deleted: true, id })
   })
 
   router.add('GET', '/api/ai-reports/skills/:id/versions', async (ctx) => {

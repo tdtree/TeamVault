@@ -100,13 +100,39 @@ function deptNameOf(r){
   }
   return (r.cat==='overdueMilestones'||r.cat==='overdueInvoices'||r.cat==='overdueDeposits')?'财务部':'综合部';
 }
+function deptList(){return (TV.state&&Array.isArray(TV.state.departments))?TV.state.departments:[]}
+function hasDepts(){return deptList().length>0}
+function pickDeptRoute(preferredCodes,pluginCode,fallback){
+  var list=deptList();
+  if(!list.length)return fallback;
+  for(var i=0;i<preferredCodes.length;i++){
+    var c=String(preferredCodes[i]||'');
+    for(var j=0;j<list.length;j++){if(String(list[j].code||'')===c)return '#/dept/'+encodeURIComponent(c)}
+  }
+  if(pluginCode){
+    for(var k=0;k<list.length;k++){
+      var ps=list[k].enabledPlugins;
+      if(Array.isArray(ps)&&ps.indexOf(pluginCode)>=0)return '#/dept/'+encodeURIComponent(String(list[k].code||''));
+    }
+  }
+  return fallback;
+}
 function alertLink(r){
-  if(r.cat==='overdueDeposits')return '#/reports';
-  return (r.cat==='overdueMilestones'||r.cat==='overdueInvoices')?'#/contracts':'#/dept/admin_ops';
+  if(r.cat==='overdueDeposits')return pickDeptRoute(['finance','business'],'deposits','#/reports');
+  if(r.cat==='overdueMilestones'||r.cat==='overdueInvoices'){
+    var prefs=r.deptCode?[String(r.deptCode),'finance','business']:['finance','business'];
+    return pickDeptRoute(prefs,r.cat==='overdueInvoices'?'invoices':'contracts','#/contracts');
+  }
+  var plugin=r.cat==='registeredStaff'?'registered_staff':r.cat==='employees'?'employees':r.cat==='companyCerts'?'company_certs':'';
+  return pickDeptRoute(['admin_ops'],plugin,'#/ledger');
 }
 function handleLink(r){
-  if(r.cat==='overdueDeposits')return '#/dept/finance';
-  return (r.cat==='overdueMilestones'||r.cat==='overdueInvoices')?'#/dept/finance':'';
+  if(!hasDepts())return '';
+  if(r.cat==='overdueDeposits'||r.cat==='overdueMilestones'||r.cat==='overdueInvoices'){
+    var target=pickDeptRoute(['finance','business'],r.cat==='overdueDeposits'?'deposits':'contracts','');
+    return target&&target!==alertLink(r)?target:'';
+  }
+  return '';
 }
 function catCount(d,key){
   if(key==='all')return Number((d&&d.totalAlerts)||0);

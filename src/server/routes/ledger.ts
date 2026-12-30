@@ -28,7 +28,6 @@ import type {
   InvoiceRow,
   PaymentRow,
   QuoteRow,
-  SessionRow,
 } from '../../ledger/types.js'
 import type { SessionUserRow } from '../../auth/session.js'
 import type { ApiContext, AppContext, Router } from '../http.js'
@@ -1357,6 +1356,3 @@ export function registerLedgerRoutes(router: Router, _appCtx: AppContext): void 
     sendCsv(ctx, csv, 'cards.csv')
   })
 }
-
-// 供路由文件内部复用但避免未使用导入
-export type { SessionRow }

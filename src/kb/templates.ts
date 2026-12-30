@@ -104,11 +104,3 @@ export const KB_TEMPLATES: KbTemplate[] = [
     contentMd: DATA_SECURITY,
   },
 ]
-
-export function listTemplates(): KbTemplate[] {
-  return KB_TEMPLATES.slice()
-}
-
-export function getTemplateBySlug(slug: string): KbTemplate | undefined {
-  return KB_TEMPLATES.find((t) => t.slug === slug)
-}
