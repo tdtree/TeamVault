@@ -161,9 +161,10 @@ interface DeptRouteMeta {
 
 function queryDeptRouteRows(db: Database.Database): DeptRouteMeta[] {
   try {
-    return db
-      .prepare(`SELECT code, enabled, enabled_plugins_json FROM departments ORDER BY id ASC LIMIT 200`)
-      .all() as DeptRouteMeta[]
+    return cachedStatement(
+      db,
+      `SELECT code, enabled, enabled_plugins_json FROM departments ORDER BY id ASC LIMIT 200`,
+    ).all() as DeptRouteMeta[]
   } catch {
     return []
   }
@@ -333,9 +334,10 @@ function addWorkspaceFiles(
   let deptIds: number[] = []
   const deptMeta = new Map<number, { code: string; name: string }>()
   try {
-    const depts = db
-      .prepare(`SELECT id, code, name, enabled FROM departments ORDER BY id ASC`)
-      .all() as Array<{ id: number; code: string; name: string; enabled: number }>
+    const depts = cachedStatement(
+      db,
+      `SELECT id, code, name, enabled FROM departments ORDER BY id ASC`,
+    ).all() as Array<{ id: number; code: string; name: string; enabled: number }>
     for (const dept of depts) {
       deptMeta.set(Number(dept.id), { code: str(dept.code), name: str(dept.name) })
       if (isAdmin) {
@@ -576,9 +578,10 @@ function collectFastItems(
     enabled_plugins_json: string
   }> = []
   try {
-    const depts = db
-      .prepare(`SELECT id, code, name, enabled, nas_space_ids_json, enabled_plugins_json FROM departments ORDER BY id ASC LIMIT 200`)
-      .all() as typeof deptRows
+    const depts = cachedStatement(
+      db,
+      `SELECT id, code, name, enabled, nas_space_ids_json, enabled_plugins_json FROM departments ORDER BY id ASC LIMIT 200`,
+    ).all() as typeof deptRows
     deptRows.push(...depts)
   } catch {
     /* ignore */

@@ -1,10 +1,11 @@
+import { readFile, stat } from 'node:fs/promises'
 import { handleChatSend, type ChatMode, type InputMode } from '../../ai/chat-router.js'
 import { getPendingDraft } from '../../ai/pending-draft-state.js'
 import type { SessionUserRow } from '../../auth/session.js'
 import type { ChatMessageRow, ChatSessionRow } from '../../ledger/types.js'
 import { cachedStatement } from '../../perf/sqlite-stmt.js'
 import type { ApiContext, AppContext, Router } from '../http.js'
-import { parseMultipart } from '../multipart.js'
+import { parseMultipartToFiles } from '../multipart.js'
 
 function parseIdParam(ctx: ApiContext, key = 'id'): number {
   const raw = ctx.params[key] ?? ''
@@ -72,35 +73,51 @@ function parseUseDeptMemory(raw: unknown): boolean {
   return !(s === '0' || s === 'false' || s === 'no' || s === 'off')
 }
 
+const MAX_CHAT_FILE_BYTES = 20 * 1024 * 1024
+const MAX_CHAT_TOTAL_BYTES = 24 * 1024 * 1024
+
 async function parseSendInput(ctx: ApiContext): Promise<SendInput> {
   const contentType = String(ctx.req.headers['content-type'] ?? '').toLowerCase()
   if (contentType.includes('multipart/form-data')) {
     let parsed
     try {
-      parsed = await parseMultipart(ctx.req, { maxFileBytes: 20 * 1024 * 1024 })
+      parsed = await parseMultipartToFiles(ctx.req, {
+        maxFileBytes: MAX_CHAT_FILE_BYTES,
+        maxTotalBytes: MAX_CHAT_TOTAL_BYTES,
+      })
     } catch (err: any) {
       const status = Number(err?.status) || 400
       throw ctx.fail(status, String(err?.message ?? '上传表单解析失败'))
     }
-    const fields = parsed.fields
-    const message = String(fields.message ?? fields.text ?? fields.prompt ?? '').trim()
-    const sessionRaw = String(fields.sessionId ?? fields.session_id ?? '').trim()
-    let sessionId: number | undefined
-    if (sessionRaw) {
-      const n = Number(sessionRaw)
-      if (Number.isInteger(n) && n > 0) sessionId = n
+    try {
+      const fields = parsed.fields
+      const message = String(fields.message ?? fields.text ?? fields.prompt ?? '').trim()
+      const sessionRaw = String(fields.sessionId ?? fields.session_id ?? '').trim()
+      let sessionId: number | undefined
+      if (sessionRaw) {
+        const n = Number(sessionRaw)
+        if (Number.isInteger(n) && n > 0) sessionId = n
+      }
+      const fileEntry = parsed.files.find((f) => f.field === 'file') ?? parsed.files[0]
+      let file: SendInput['file'] = null
+      if (fileEntry) {
+        const st = await stat(fileEntry.tmpPath)
+        if (st.size > MAX_CHAT_FILE_BYTES) {
+          throw ctx.fail(413, `单个文件超过大小上限（${MAX_CHAT_FILE_BYTES} 字节）`)
+        }
+        const buffer = await readFile(fileEntry.tmpPath)
+        file = { buffer, filename: fileEntry.filename, mimeType: fileEntry.mimeType }
+      }
+      if (!message && !file) throw ctx.fail(400, '请输入消息内容或上传文件')
+      const chatMode = parseChatMode(ctx, fields.chatMode ?? fields.chat_mode)
+      const inputMode = parseInputMode(ctx, fields.inputMode ?? fields.input_mode)
+      const departmentId = parseDepartmentId(ctx, fields.departmentId ?? fields.department_id)
+      const department = String(fields.department ?? '').trim()
+      const useDeptMemory = parseUseDeptMemory(fields.useDeptMemory ?? fields.use_dept_memory)
+      return { sessionId, message: message || '请识别并解析该文件内容', file, chatMode, inputMode, departmentId, department, useDeptMemory }
+    } finally {
+      await parsed.cleanup()
     }
-    const fileEntry = parsed.files.find((f) => f.field === 'file') ?? parsed.files[0]
-    const file = fileEntry
-      ? { buffer: fileEntry.buffer, filename: fileEntry.filename, mimeType: fileEntry.mimeType }
-      : null
-    if (!message && !file) throw ctx.fail(400, '请输入消息内容或上传文件')
-    const chatMode = parseChatMode(ctx, fields.chatMode ?? fields.chat_mode)
-    const inputMode = parseInputMode(ctx, fields.inputMode ?? fields.input_mode)
-    const departmentId = parseDepartmentId(ctx, fields.departmentId ?? fields.department_id)
-    const department = String(fields.department ?? '').trim()
-    const useDeptMemory = parseUseDeptMemory(fields.useDeptMemory ?? fields.use_dept_memory)
-    return { sessionId, message: message || '请识别并解析该文件内容', file, chatMode, inputMode, departmentId, department, useDeptMemory }
   }
 
   const body = await ctx.readJson()
@@ -209,12 +226,13 @@ export function registerChatRoutes(router: Router, _appCtx: AppContext): void {
     const body = await ctx.readJson()
     const title = String(body?.title ?? '').trim() || '新对话'
     const now = ctx.nowMs()
-    const info = ctx.db
-      .prepare(`INSERT INTO chat_sessions (user_id, title, updated_at, created_at) VALUES (?, ?, ?, ?)`)
-      .run(Number(user.id), title, now, now)
-    const session = ctx.db
-      .prepare(`SELECT * FROM chat_sessions WHERE id = ?`)
-      .get(Number(info.lastInsertRowid)) as ChatSessionRow
+    const info = cachedStatement(
+      ctx.db,
+      `INSERT INTO chat_sessions (user_id, title, updated_at, created_at) VALUES (?, ?, ?, ?)`,
+    ).run(Number(user.id), title, now, now)
+    const session = cachedStatement(ctx.db, `SELECT * FROM chat_sessions WHERE id = ?`).get(
+      Number(info.lastInsertRowid),
+    ) as ChatSessionRow
     ctx.ok(session)
   })
 
@@ -223,7 +241,7 @@ export function registerChatRoutes(router: Router, _appCtx: AppContext): void {
     const user = ctx.requireUser()
     const sessionId = parseIdParam(ctx)
     loadOwnedSession(ctx, user, sessionId)
-    ctx.db.prepare(`DELETE FROM chat_sessions WHERE id = ?`).run(sessionId)
+    cachedStatement(ctx.db, `DELETE FROM chat_sessions WHERE id = ?`).run(sessionId)
     ctx.ok({ deleted: true, id: sessionId })
   })
 
@@ -236,13 +254,15 @@ export function registerChatRoutes(router: Router, _appCtx: AppContext): void {
     const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(1000, Math.floor(rawLimit)) : 200
     const rawOffset = Number(ctx.query.get('offset') ?? '0')
     const offset = Number.isFinite(rawOffset) && rawOffset > 0 ? Math.floor(rawOffset) : 0
-    const totalRow = ctx.db
-      .prepare(`SELECT COUNT(*) AS c FROM chat_messages WHERE session_id = ?`)
-      .get(sessionId) as { c?: number } | undefined
+    const totalRow = cachedStatement(
+      ctx.db,
+      `SELECT COUNT(*) AS c FROM chat_messages WHERE session_id = ?`,
+    ).get(sessionId) as { c?: number } | undefined
     const rows = (
-      ctx.db
-        .prepare(`SELECT * FROM chat_messages WHERE session_id = ? ORDER BY id DESC LIMIT ? OFFSET ?`)
-        .all(sessionId, limit, offset) as ChatMessageRow[]
+      cachedStatement(
+        ctx.db,
+        `SELECT * FROM chat_messages WHERE session_id = ? ORDER BY id DESC LIMIT ? OFFSET ?`,
+      ).all(sessionId, limit, offset) as ChatMessageRow[]
     ).reverse()
     const total = Number(totalRow?.c ?? 0)
     ctx.res.setHeader('X-Total-Count', String(total))
@@ -302,9 +322,10 @@ export function registerChatRoutes(router: Router, _appCtx: AppContext): void {
       const id = Number(sessionId)
       if (!Number.isInteger(id) || id <= 0) return
       try {
-        ctx.db
-          .prepare(`UPDATE chat_sessions SET department_id = ?, chat_mode = ? WHERE id = ?`)
-          .run(input.departmentId, input.chatMode, id)
+        cachedStatement(
+          ctx.db,
+          `UPDATE chat_sessions SET department_id = ?, chat_mode = ? WHERE id = ?`,
+        ).run(input.departmentId, input.chatMode, id)
       } catch {
         /* 旧库缺列时忽略（不影响对话） */
       }
@@ -318,6 +339,10 @@ export function registerChatRoutes(router: Router, _appCtx: AppContext): void {
       } catch (err: any) {
         const status = typeof err?.status === 'number' ? err.status : 400
         throw ctx.fail(status, String(err?.message ?? '对话处理失败'))
+      } finally {
+        sendArgs.file = null
+        sendArgs.fileBuffer = null
+        input.file = null
       }
       return
     }
@@ -386,6 +411,9 @@ export function registerChatRoutes(router: Router, _appCtx: AppContext): void {
         }
       }
     } finally {
+      sendArgs.file = null
+      sendArgs.fileBuffer = null
+      input.file = null
       sseWriter.dispose()
       ctx.req.off('close', onClientClose)
       ctx.res.off('close', onClientClose)
@@ -403,32 +431,30 @@ export function registerChatRoutes(router: Router, _appCtx: AppContext): void {
     if (rating !== 'up' && rating !== 'down') throw ctx.fail(400, '反馈类型只能为 up 或 down')
     const note = String(body?.note ?? '').trim()
 
-    const message = ctx.db.prepare(`SELECT * FROM chat_messages WHERE id = ?`).get(messageId) as
+    const message = cachedStatement(ctx.db, `SELECT * FROM chat_messages WHERE id = ?`).get(messageId) as
       | ChatMessageRow
       | undefined
     if (!message) throw ctx.fail(404, '消息不存在')
     // 校验消息所属会话归当前用户所有，防跨用户反馈或复制他人提问
     loadOwnedSession(ctx, user, Number(message.session_id))
 
-    const prev = ctx.db
-      .prepare(
-        `SELECT content FROM chat_messages
-         WHERE session_id = ? AND id < ? AND role = 'user'
-         ORDER BY id DESC LIMIT 1`,
-      )
-      .get(Number(message.session_id), messageId) as { content: string } | undefined
+    const prev = cachedStatement(
+      ctx.db,
+      `SELECT content FROM chat_messages
+       WHERE session_id = ? AND id < ? AND role = 'user'
+       ORDER BY id DESC LIMIT 1`,
+    ).get(Number(message.session_id), messageId) as { content: string } | undefined
     const question = String(prev?.content ?? note ?? '')
 
     const now = ctx.nowMs()
-    const info = ctx.db
-      .prepare(
-        `INSERT INTO qa_feedback (message_id, username, question, rating, note, resolved, created_at)
-         VALUES (?, ?, ?, ?, ?, 0, ?)`,
-      )
-      .run(messageId, user.username, question, rating, note, now)
-    const row = ctx.db
-      .prepare(`SELECT * FROM qa_feedback WHERE id = ?`)
-      .get(Number(info.lastInsertRowid))
+    const info = cachedStatement(
+      ctx.db,
+      `INSERT INTO qa_feedback (message_id, username, question, rating, note, resolved, created_at)
+       VALUES (?, ?, ?, ?, ?, 0, ?)`,
+    ).run(messageId, user.username, question, rating, note, now)
+    const row = cachedStatement(ctx.db, `SELECT * FROM qa_feedback WHERE id = ?`).get(
+      Number(info.lastInsertRowid),
+    )
     ctx.ok(row)
   })
 }

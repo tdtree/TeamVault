@@ -3,7 +3,26 @@ import { EventEmitter } from 'node:events'
 import { mkdtempSync, readdirSync, rmdirSync, unlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { Readable } from 'node:stream'
 import { createZipBuffer, readZipEntries, readZipEntriesStream } from '../src/perf/zip-util.js'
+
+const fsMockState = vi.hoisted(() => ({
+  createReadStreamHook: null as ((...args: any[]) => any) | null,
+}))
+
+vi.mock('node:fs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs')>()
+  return {
+    ...actual,
+    createReadStream: (...args: any[]) => {
+      if (fsMockState.createReadStreamHook) {
+        const res = fsMockState.createReadStreamHook(...args)
+        if (res) return res
+      }
+      return (actual.createReadStream as any)(...args)
+    },
+  }
+})
 import { openDatabase, type Db } from '../src/ledger/db.js'
 import { createApp } from '../src/server/http.js'
 import { createSession } from '../src/auth/session.js'
@@ -127,6 +146,9 @@ async function invokeHandler(
     getHeader(k: string) {
       return headerMap.get(String(k).toLowerCase())
     },
+    removeHeader(k: string) {
+      headerMap.delete(String(k).toLowerCase())
+    },
     flushHeaders() {
       res.headersSent = true
     },
@@ -136,6 +158,10 @@ async function invokeHandler(
       chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, 'utf8'))
       if (opts.onWrite) return opts.onWrite(str, resEmitter)
       return true
+    },
+    destroy() {
+      res.destroyed = true
+      doneResolve()
     },
     end(chunk?: Buffer | string) {
       if (ended) return
@@ -407,5 +433,150 @@ describe('mem-audit fixes', () => {
     expect(res.indexed).toBe(6)
     expect(res.errors).toBe(0)
     expect(ledgerCalls).toBe(2)
+  })
+
+  it('outputs download: destroys response instead of ending cleanly on mid-stream read error', async () => {
+    const { db, dataDir, adminUser, cookie, handler } = setupAppFixture()
+    const dept = createDepartment(db, { code: 'stream_err_dept', name: '流错误部' })
+    const row = createOutputFile(db, dataDir, adminUser, {
+      departmentId: Number(dept.id),
+      fileName: 'fail-mid-stream.csv',
+      format: 'csv',
+      sheets: [
+        {
+          name: 's1',
+          columns: ['col'],
+          rows: Array.from({ length: 200 }, (_, i) => [`row-${i}-payload-data`]),
+        },
+      ],
+    })
+
+    const server = (await import('node:http')).createServer(handler)
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const addr = server.address() as { port: number }
+    const origHook = fsMockState.createReadStreamHook
+    fsMockState.createReadStreamHook = (...args: any[]) => {
+      if (String(args[0] ?? '').includes('fail-mid-stream.csv')) {
+        let sent = false
+        return new Readable({
+          read() {
+            if (!sent) {
+              sent = true
+              this.push(Buffer.from('partial-data-', 'utf8'))
+              // 等待首包与 HTTP 200 响应头真正发往客户端后，再模拟读盘中断
+              setTimeout(() => this.destroy(new Error('disk read failure')), 20)
+            }
+          },
+        })
+      }
+      return null
+    }
+
+    try {
+      const http = await import('node:http')
+      const outcome = await new Promise<{ status: number; aborted: boolean; body: string }>((resolve) => {
+        let body = ''
+        let status = 0
+        const req = http.request(
+          {
+            hostname: '127.0.0.1',
+            port: addr.port,
+            path: `/api/outputs/${row.id}/download`,
+            method: 'GET',
+            headers: { cookie },
+          },
+          (res) => {
+            status = res.statusCode ?? 0
+            res.on('data', (c) => {
+              body += c.toString('utf8')
+            })
+            res.on('end', () => resolve({ status, aborted: !res.complete, body }))
+            res.on('close', () => {
+              if (!res.complete) resolve({ status, aborted: true, body })
+            })
+            res.on('error', () => resolve({ status, aborted: true, body }))
+          },
+        )
+        req.on('error', () => resolve({ status, aborted: true, body }))
+        req.end()
+      })
+      expect(outcome.status).toBe(200)
+      expect(outcome.aborted).toBe(true)
+      expect(outcome.body).toContain('partial-data-')
+    } finally {
+      fsMockState.createReadStreamHook = origHook
+      await new Promise<void>((resolve) => server.close(() => resolve()))
+    }
+  })
+
+  it('multipart routes (chat / finance-ext / templates): stream to disk, clean up tmp files, reject oversized/invalid', async () => {
+    const { cookie, handler } = setupAppFixture()
+    const server = (await import('node:http')).createServer(handler)
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const addr = server.address() as { port: number }
+    const base = `http://127.0.0.1:${addr.port}`
+    const uploadTmpDir = join(tmpdir(), 'teamvault')
+    const listPartFiles = () => {
+      try {
+        return readdirSync(uploadTmpDir).filter((n) => n.startsWith(`tv-up-${process.pid}-`))
+      } catch {
+        return []
+      }
+    }
+
+    vi.mocked(handleChatSend).mockImplementationOnce(async (args: any) => {
+      expect(args.file?.filename).toBe('note.txt')
+      expect(args.file?.buffer?.toString('utf8')).toBe('chat-stream-content')
+      return { sessionId: 1, messageId: 1, events: [] } as any
+    })
+
+    try {
+      // 1) chat multipart upload
+      const fdChat = new FormData()
+      fdChat.append('message', '识别附件')
+      fdChat.append('file', new Blob(['chat-stream-content'], { type: 'text/plain' }), 'note.txt')
+      const chatRes = await fetch(`${base}/api/chat/send`, { method: 'POST', headers: { cookie }, body: fdChat })
+      expect(chatRes.status).toBe(200)
+      expect(listPartFiles()).toEqual([])
+
+      // 2) finance-ext bank-flows import multipart upload
+      const csvBody = '交易日期,交易金额,对方户名,收支方向,交易流水号\n2026-12-01,100.00,测试客户,收入,TX-MEM-1\n'
+      const fdBank = new FormData()
+      fdBank.append('file', new Blob([csvBody], { type: 'text/csv' }), 'flows.csv')
+      const bankRes = await fetch(`${base}/api/bank-flows/import`, { method: 'POST', headers: { cookie }, body: fdBank })
+      expect(bankRes.status).toBe(200)
+      expect((await bankRes.json() as any).data.imported).toBe(1)
+      expect(listPartFiles()).toEqual([])
+
+      // 3) templates multipart upload: rejects non-.docx & cleans up tmp file
+      const fdBadTpl = new FormData()
+      fdBadTpl.append('file', new Blob(['not a docx'], { type: 'text/plain' }), 'bad.txt')
+      const badTplRes = await fetch(`${base}/api/templates`, { method: 'POST', headers: { cookie }, body: fdBadTpl })
+      expect(badTplRes.status).toBe(400)
+      expect(listPartFiles()).toEqual([])
+
+      // 4) templates multipart upload: accepts valid minimal .docx & cleans up tmp file
+      const minimalDocx = createZipBuffer([
+        {
+          name: 'word/document.xml',
+          data: Buffer.from('<w:document><w:body><w:p><w:r><w:t>{{甲方名称}}</w:t></w:r></w:p></w:body></w:document>', 'utf8'),
+        },
+      ])
+      const fdTpl = new FormData()
+      fdTpl.append('name', '测试流式模板')
+      fdTpl.append('file', new Blob([new Uint8Array(minimalDocx)], { type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' }), 'tpl.docx')
+      const tplRes = await fetch(`${base}/api/templates`, { method: 'POST', headers: { cookie }, body: fdTpl })
+      expect(tplRes.status).toBe(201)
+      expect(listPartFiles()).toEqual([])
+
+      // 5) templates multipart upload: rejects >10MB file with 413 & cleans up tmp file
+      const fdHugeTpl = new FormData()
+      fdHugeTpl.append('file', new Blob([new Uint8Array(10 * 1024 * 1024 + 128)]), 'huge.docx')
+      const hugeTplRes = await fetch(`${base}/api/templates`, { method: 'POST', headers: { cookie }, body: fdHugeTpl })
+      expect(hugeTplRes.status).toBe(413)
+      expect(listPartFiles()).toEqual([])
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()))
+    }
   })
 })

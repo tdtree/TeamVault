@@ -1,4 +1,5 @@
 import { hasFeature, PERMISSION_DENIED_ERROR } from '../../auth/permissions.js'
+import { cachedStatement } from '../../perf/sqlite-stmt.js'
 import { exportCardsCsv, exportContractsCsv } from '../../ledger/csv-export.js'
 import { computeBusinessFp } from '../../ledger/dedup.js'
 import {
@@ -141,7 +142,7 @@ const EXPIRATION_STATUSES = ['active', 'renewed', 'archived']
 
 function requireContractExists(ctx: ApiContext, contractId: number | null): void {
   if (contractId === null) return
-  const row = ctx.db.prepare(`SELECT id FROM contracts WHERE id = ?`).get(contractId)
+  const row = cachedStatement(ctx.db, `SELECT id FROM contracts WHERE id = ?`).get(contractId)
   if (!row) throw new Error(`指定的合同 #${contractId} 不存在`)
 }
 
@@ -255,7 +256,7 @@ export function registerLedgerRoutes(router: Router, _appCtx: AppContext): void 
         },
         now,
       )
-      const row = ctx.db.prepare(`SELECT * FROM contracts WHERE id = ?`).get(id) as ContractRow
+      const row = cachedStatement(ctx.db, `SELECT * FROM contracts WHERE id = ?`).get(id) as ContractRow
       maybeRefreshAiLedgerWorkbooks(ctx.db, ctx.dataDir, user.username)
       ctx.ok(row)
     } catch (err: any) {
@@ -266,7 +267,7 @@ export function registerLedgerRoutes(router: Router, _appCtx: AppContext): void 
   router.add('PUT', '/api/contracts/:id', async (ctx) => {
     const user = requireEditor(ctx)
     const id = parseId(ctx)
-    const existing = ctx.db.prepare(`SELECT * FROM contracts WHERE id = ?`).get(id) as
+    const existing = cachedStatement(ctx.db, `SELECT * FROM contracts WHERE id = ?`).get(id) as
       | ContractRow
       | undefined
     if (!existing) throw ctx.fail(404, `合同 #${id} 不存在`)
@@ -341,7 +342,7 @@ export function registerLedgerRoutes(router: Router, _appCtx: AppContext): void 
         now,
       )
       maybeRefreshAiLedgerWorkbooks(ctx.db, ctx.dataDir, user.username)
-      ctx.ok(ctx.db.prepare(`SELECT * FROM contracts WHERE id = ?`).get(id))
+      ctx.ok(cachedStatement(ctx.db, `SELECT * FROM contracts WHERE id = ?`).get(id))
     } catch (err: any) {
       throw ctx.fail(400, String(err?.message ?? '更新合同失败'))
     }
@@ -352,7 +353,7 @@ export function registerLedgerRoutes(router: Router, _appCtx: AppContext): void 
   router.add('POST', '/api/contracts/:id/milestones', async (ctx) => {
     const user = requireEditor(ctx)
     const contractId = parseId(ctx)
-    const contract = ctx.db.prepare(`SELECT id FROM contracts WHERE id = ?`).get(contractId)
+    const contract = cachedStatement(ctx.db, `SELECT id FROM contracts WHERE id = ?`).get(contractId)
     if (!contract) throw ctx.fail(404, `合同 #${contractId} 不存在`)
     const body = await ctx.readJson()
     try {
@@ -404,7 +405,7 @@ export function registerLedgerRoutes(router: Router, _appCtx: AppContext): void 
         },
         now,
       )
-      ctx.ok(ctx.db.prepare(`SELECT * FROM contract_milestones WHERE id = ?`).get(id))
+      ctx.ok(cachedStatement(ctx.db, `SELECT * FROM contract_milestones WHERE id = ?`).get(id))
     } catch (err: any) {
       throw ctx.fail(400, String(err?.message ?? '新增收款节点失败'))
     }
@@ -413,9 +414,7 @@ export function registerLedgerRoutes(router: Router, _appCtx: AppContext): void 
   router.add('PUT', '/api/contracts/milestones/:mid', async (ctx) => {
     const user = requireEditor(ctx)
     const mid = parseId(ctx, 'mid')
-    const existing = ctx.db
-      .prepare(`SELECT * FROM contract_milestones WHERE id = ?`)
-      .get(mid) as ContractMilestoneRow | undefined
+    const existing = cachedStatement(ctx.db, `SELECT * FROM contract_milestones WHERE id = ?`).get(mid) as ContractMilestoneRow | undefined
     if (!existing) throw ctx.fail(404, `收款节点 #${mid} 不存在`)
     const body = await ctx.readJson()
     try {
@@ -471,7 +470,7 @@ export function registerLedgerRoutes(router: Router, _appCtx: AppContext): void 
         },
         now,
       )
-      ctx.ok(ctx.db.prepare(`SELECT * FROM contract_milestones WHERE id = ?`).get(mid))
+      ctx.ok(cachedStatement(ctx.db, `SELECT * FROM contract_milestones WHERE id = ?`).get(mid))
     } catch (err: any) {
       throw ctx.fail(400, String(err?.message ?? '更新收款节点失败'))
     }
@@ -562,7 +561,7 @@ export function registerLedgerRoutes(router: Router, _appCtx: AppContext): void 
         now,
       )
       maybeRefreshAiLedgerWorkbooks(ctx.db, ctx.dataDir, user.username)
-      ctx.ok(ctx.db.prepare(`SELECT * FROM invoices WHERE id = ?`).get(id) as InvoiceRow)
+      ctx.ok(cachedStatement(ctx.db, `SELECT * FROM invoices WHERE id = ?`).get(id) as InvoiceRow)
     } catch (err: any) {
       throw ctx.fail(400, String(err?.message ?? '新建发票失败'))
     }
@@ -571,7 +570,7 @@ export function registerLedgerRoutes(router: Router, _appCtx: AppContext): void 
   router.add('PUT', '/api/invoices/:id', async (ctx) => {
     const user = requireEditor(ctx)
     const id = parseId(ctx)
-    const existing = ctx.db.prepare(`SELECT * FROM invoices WHERE id = ?`).get(id) as
+    const existing = cachedStatement(ctx.db, `SELECT * FROM invoices WHERE id = ?`).get(id) as
       | InvoiceRow
       | undefined
     if (!existing) throw ctx.fail(404, `发票 #${id} 不存在`)
@@ -655,7 +654,7 @@ export function registerLedgerRoutes(router: Router, _appCtx: AppContext): void 
         now,
       )
       maybeRefreshAiLedgerWorkbooks(ctx.db, ctx.dataDir, user.username)
-      ctx.ok(ctx.db.prepare(`SELECT * FROM invoices WHERE id = ?`).get(id))
+      ctx.ok(cachedStatement(ctx.db, `SELECT * FROM invoices WHERE id = ?`).get(id))
     } catch (err: any) {
       throw ctx.fail(400, String(err?.message ?? '更新发票失败'))
     }
@@ -755,7 +754,7 @@ export function registerLedgerRoutes(router: Router, _appCtx: AppContext): void 
         now,
       )
       maybeRefreshAiLedgerWorkbooks(ctx.db, ctx.dataDir, user.username)
-      ctx.ok(ctx.db.prepare(`SELECT * FROM payments WHERE id = ?`).get(id) as PaymentRow)
+      ctx.ok(cachedStatement(ctx.db, `SELECT * FROM payments WHERE id = ?`).get(id) as PaymentRow)
     } catch (err: any) {
       throw ctx.fail(400, String(err?.message ?? '新建收款失败'))
     }
@@ -764,7 +763,7 @@ export function registerLedgerRoutes(router: Router, _appCtx: AppContext): void 
   router.add('PUT', '/api/payments/:id', async (ctx) => {
     const user = requireEditor(ctx)
     const id = parseId(ctx)
-    const existing = ctx.db.prepare(`SELECT * FROM payments WHERE id = ?`).get(id) as
+    const existing = cachedStatement(ctx.db, `SELECT * FROM payments WHERE id = ?`).get(id) as
       | PaymentRow
       | undefined
     if (!existing) throw ctx.fail(404, `收款记录 #${id} 不存在`)
@@ -834,7 +833,7 @@ export function registerLedgerRoutes(router: Router, _appCtx: AppContext): void 
         now,
       )
       maybeRefreshAiLedgerWorkbooks(ctx.db, ctx.dataDir, user.username)
-      ctx.ok(ctx.db.prepare(`SELECT * FROM payments WHERE id = ?`).get(id))
+      ctx.ok(cachedStatement(ctx.db, `SELECT * FROM payments WHERE id = ?`).get(id))
     } catch (err: any) {
       throw ctx.fail(400, String(err?.message ?? '更新收款失败'))
     }
@@ -953,7 +952,7 @@ export function registerLedgerRoutes(router: Router, _appCtx: AppContext): void 
         now,
       )
       maybeRefreshAiLedgerWorkbooks(ctx.db, ctx.dataDir, user.username)
-      ctx.ok(ctx.db.prepare(`SELECT * FROM quotes WHERE id = ?`).get(id) as QuoteRow)
+      ctx.ok(cachedStatement(ctx.db, `SELECT * FROM quotes WHERE id = ?`).get(id) as QuoteRow)
     } catch (err: any) {
       throw ctx.fail(400, String(err?.message ?? '新建报价失败'))
     }
@@ -962,7 +961,7 @@ export function registerLedgerRoutes(router: Router, _appCtx: AppContext): void 
   router.add('PUT', '/api/quotes/:id', async (ctx) => {
     const user = requireEditor(ctx)
     const id = parseId(ctx)
-    const existing = ctx.db.prepare(`SELECT * FROM quotes WHERE id = ?`).get(id) as QuoteRow | undefined
+    const existing = cachedStatement(ctx.db, `SELECT * FROM quotes WHERE id = ?`).get(id) as QuoteRow | undefined
     if (!existing) throw ctx.fail(404, `报价 #${id} 不存在`)
     const canEditOthers =
       hasFeature(user, 'can_view_all_quotes') || Number(user.is_admin) === 1
@@ -1049,7 +1048,7 @@ export function registerLedgerRoutes(router: Router, _appCtx: AppContext): void 
         now,
       )
       maybeRefreshAiLedgerWorkbooks(ctx.db, ctx.dataDir, user.username)
-      ctx.ok(ctx.db.prepare(`SELECT * FROM quotes WHERE id = ?`).get(id))
+      ctx.ok(cachedStatement(ctx.db, `SELECT * FROM quotes WHERE id = ?`).get(id))
     } catch (err: any) {
       throw ctx.fail(400, String(err?.message ?? '更新报价失败'))
     }
@@ -1131,7 +1130,7 @@ export function registerLedgerRoutes(router: Router, _appCtx: AppContext): void 
         now,
       )
       maybeRefreshAiLedgerWorkbooks(ctx.db, ctx.dataDir, user.username)
-      ctx.ok(ctx.db.prepare(`SELECT * FROM expirations WHERE id = ?`).get(id) as ExpirationRow)
+      ctx.ok(cachedStatement(ctx.db, `SELECT * FROM expirations WHERE id = ?`).get(id) as ExpirationRow)
     } catch (err: any) {
       throw ctx.fail(400, String(err?.message ?? '新建到期记录失败'))
     }
@@ -1140,7 +1139,7 @@ export function registerLedgerRoutes(router: Router, _appCtx: AppContext): void 
   router.add('PUT', '/api/expirations/:id', async (ctx) => {
     const user = requireEditor(ctx)
     const id = parseId(ctx)
-    const existing = ctx.db.prepare(`SELECT * FROM expirations WHERE id = ?`).get(id) as
+    const existing = cachedStatement(ctx.db, `SELECT * FROM expirations WHERE id = ?`).get(id) as
       | ExpirationRow
       | undefined
     if (!existing) throw ctx.fail(404, `到期记录 #${id} 不存在`)
@@ -1187,7 +1186,7 @@ export function registerLedgerRoutes(router: Router, _appCtx: AppContext): void 
         now,
       )
       maybeRefreshAiLedgerWorkbooks(ctx.db, ctx.dataDir, user.username)
-      ctx.ok(ctx.db.prepare(`SELECT * FROM expirations WHERE id = ?`).get(id))
+      ctx.ok(cachedStatement(ctx.db, `SELECT * FROM expirations WHERE id = ?`).get(id))
     } catch (err: any) {
       throw ctx.fail(400, String(err?.message ?? '更新到期记录失败'))
     }
@@ -1232,8 +1231,8 @@ export function registerLedgerRoutes(router: Router, _appCtx: AppContext): void 
     })
     if (!result.ok) throw ctx.fail(400, '别名无效（与标准名相同或形成循环）')
     let row = result.id
-      ? (ctx.db.prepare(`SELECT * FROM entity_aliases WHERE id = ?`).get(result.id) as any)
-      : (ctx.db.prepare(`SELECT * FROM entity_aliases WHERE alias_name = ?`).get(aliasName) as any)
+      ? (cachedStatement(ctx.db, `SELECT * FROM entity_aliases WHERE id = ?`).get(result.id) as any)
+      : (cachedStatement(ctx.db, `SELECT * FROM entity_aliases WHERE alias_name = ?`).get(aliasName) as any)
     const created = row ?? { ok: true }
     writeAuditLog(
       ctx.db,
@@ -1253,7 +1252,7 @@ export function registerLedgerRoutes(router: Router, _appCtx: AppContext): void 
   router.add('PUT', '/api/aliases/:id', async (ctx) => {
     const user = requireEditor(ctx)
     const id = parseId(ctx)
-    const existing = ctx.db.prepare(`SELECT * FROM entity_aliases WHERE id = ?`).get(id) as
+    const existing = cachedStatement(ctx.db, `SELECT * FROM entity_aliases WHERE id = ?`).get(id) as
       | EntityAliasRow
       | undefined
     if (!existing) throw ctx.fail(404, `别名 #${id} 不存在`)
@@ -1282,7 +1281,7 @@ export function registerLedgerRoutes(router: Router, _appCtx: AppContext): void 
       entity_type: entityType,
     })
     if (!result.ok) throw ctx.fail(400, result.error ?? '更新别名失败')
-    const updated = ctx.db.prepare(`SELECT * FROM entity_aliases WHERE id = ?`).get(id) as
+    const updated = cachedStatement(ctx.db, `SELECT * FROM entity_aliases WHERE id = ?`).get(id) as
       | EntityAliasRow
       | undefined
     if (!updated) throw ctx.fail(404, `别名 #${id} 不存在`)
@@ -1304,7 +1303,7 @@ export function registerLedgerRoutes(router: Router, _appCtx: AppContext): void 
   router.add('DELETE', '/api/aliases/:id', async (ctx) => {
     const user = requireEditor(ctx)
     const id = parseId(ctx)
-    const existing = ctx.db.prepare(`SELECT * FROM entity_aliases WHERE id = ?`).get(id) as
+    const existing = cachedStatement(ctx.db, `SELECT * FROM entity_aliases WHERE id = ?`).get(id) as
       | { id: number; canonical_name: string; alias_name: string }
       | undefined
     if (!existing) throw ctx.fail(404, `别名 #${id} 不存在`)
