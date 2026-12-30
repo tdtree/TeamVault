@@ -529,10 +529,92 @@ describe('project-tree · 历史记录详情接口与点击查看 UI', () => {
         .run(now).lastInsertRowid,
     )
     db.prepare(`INSERT OR IGNORE INTO user_spaces (user_id, space_id) VALUES (?, ?)`).run(salesUser.id, spPublic)
+    const viewerRow = db.prepare(`SELECT id FROM users WHERE username = 'viewer'`).get() as { id: number }
+    db.prepare(`INSERT OR IGNORE INTO user_spaces (user_id, space_id) VALUES (?, ?)`).run(viewerRow.id, spPublic)
     db.prepare(
       `INSERT INTO kb_documents (space_id, indexed_file_id, title, category, source_path, file_mtime_date, content_md, content_hash, chunk_count, enabled, created_by, updated_at)
-       VALUES (?, NULL, '机密报价原件.pdf', '报价', ?, '2026-12-18', 'secret', 'h-sec', 0, 1, 'admin', ?)`,
-    ).run(spSecret, `nas:${spSecret}:secret/quote.pdf`, now)
+       VALUES (?, NULL, '机密报价原件.pdf', '报价', 'secret/quote.pdf', '2026-12-18', 'secret', 'h-sec', 0, 1, 'admin', ?)`,
+    ).run(spSecret, now)
+
+    // 公开空间下存在受限部门文档（source_path 为真实相对路径）
+    const financeDept = db.prepare(`SELECT id FROM departments WHERE code = 'finance'`).get() as { id: number }
+    const pubDocId = Number(
+      db
+        .prepare(
+          `INSERT INTO kb_documents (space_id, indexed_file_id, title, category, source_path, file_mtime_date, content_md, content_hash, chunk_count, enabled, department_id, created_by, updated_at)
+           VALUES (?, NULL, '部门机密报价单.pdf', '报价', 'dept-fin/quote.pdf', '2026-12-18', 'fin-secret', 'h-fin', 0, 1, ?, 'admin', ?)`,
+        )
+        .run(spPublic, financeDept.id, now).lastInsertRowid,
+    )
+    const pubDeptQuoteId = Number(
+      db
+        .prepare(
+          `INSERT INTO quotes (customer_name, project_or_product, amount, tax_note, quoted_date, owner_name, source_ref, business_fp, note, created_by, created_at)
+           VALUES ('部门客户', '受限部门附件报价', 88000, '', '2026-12-18', 'admin', ?, 'fp-dept-doc', '附件在财务部门', 'admin', ?)`,
+        )
+        .run(`nas:${spPublic}:dept-fin/quote.pdf`, now).lastInsertRowid,
+    )
+    // admin 可查到真实相对路径匹配的 doc_id/doc_title
+    const qPubAdmin = await req('GET', `/api/projects/history-detail?origin=quote&id=${pubDeptQuoteId}`, adminToken)
+    expect(qPubAdmin.status).toBe(200)
+    expect(qPubAdmin.json.data.source_info.doc_id).toBe(pubDocId)
+    expect(qPubAdmin.json.data.source_info.doc_title).toBe('部门机密报价单.pdf')
+    // viewer 有 spPublic 访问权但无 finance 部门权：应被拦截脱敏，不泄漏路径与标题
+    const qPubViewer = await req('GET', `/api/projects/history-detail?origin=quote&id=${pubDeptQuoteId}`, viewerToken)
+    expect(qPubViewer.status).toBe(200)
+    expect(qPubViewer.json.data.source_ref).toBe('')
+    expect(qPubViewer.json.data.source_info.previewable).toBe(false)
+    expect(qPubViewer.json.data.source_info.space_allowed).toBe(false)
+    expect(JSON.stringify(qPubViewer.json.data)).not.toContain('部门机密报价单')
+    expect(JSON.stringify(qPubViewer.json.data)).not.toContain('dept-fin/quote.pdf')
+
+    // blob: 与 output: 来源权限校验
+    db.prepare(
+      `INSERT INTO file_blobs (hash, original_name, file_ext, mime_type, byte_size, space_id, department_id, origin, created_by, created_at)
+       VALUES ('deadbeef0123456789abcdef0123456789abcdef', '受限上传附件.pdf', 'pdf', 'application/pdf', 123, ?, ?, 'upload', 'admin', ?)`,
+    ).run(spPublic, financeDept.id, now)
+    const outFileId = Number(
+      db
+        .prepare(
+          `INSERT INTO workspace_files (department_id, file_name, rel_path, file_ext, mime_type, byte_size, created_by, updated_at, created_at)
+           VALUES (?, 'fin-report.xlsx', 'fin/fin-report.xlsx', 'xlsx', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', 456, 'admin', ?, ?)`,
+        )
+        .run(financeDept.id, now, now).lastInsertRowid,
+    )
+    const blobQuoteId = Number(
+      db
+        .prepare(
+          `INSERT INTO quotes (customer_name, project_or_product, amount, tax_note, quoted_date, owner_name, source_ref, business_fp, note, created_by, created_at)
+           VALUES ('上传客户', '受限Blob报价', 50000, '', '2026-12-18', 'admin', 'blob:deadbeef0123456789abcdef0123456789abcdef', 'fp-blob', '', 'admin', ?)`,
+        )
+        .run(now).lastInsertRowid,
+    )
+    const outQuoteId = Number(
+      db
+        .prepare(
+          `INSERT INTO quotes (customer_name, project_or_product, amount, tax_note, quoted_date, owner_name, source_ref, business_fp, note, created_by, created_at)
+           VALUES ('成果客户', '受限Output报价', 60000, '', '2026-12-18', 'admin', ?, 'fp-out', '', 'admin', ?)`,
+        )
+        .run(`output:${outFileId}`, now).lastInsertRowid,
+    )
+    const qbViewer = await req('GET', `/api/projects/history-detail?origin=quote&id=${blobQuoteId}`, viewerToken)
+    expect(qbViewer.status).toBe(200)
+    expect(qbViewer.json.data.source_ref).toBe('')
+    expect(qbViewer.json.data.source_info.previewable).toBe(false)
+    expect(qbViewer.json.data.source_info.space_allowed).toBe(false)
+    expect(JSON.stringify(qbViewer.json.data)).not.toContain('受限上传附件')
+    const qoViewer = await req('GET', `/api/projects/history-detail?origin=quote&id=${outQuoteId}`, viewerToken)
+    expect(qoViewer.status).toBe(200)
+    expect(qoViewer.json.data.source_ref).toBe('')
+    expect(qoViewer.json.data.source_info.previewable).toBe(false)
+    expect(qoViewer.json.data.source_info.space_allowed).toBe(false)
+    expect(JSON.stringify(qoViewer.json.data)).not.toContain('fin-report.xlsx')
+    const qbAdmin = await req('GET', `/api/projects/history-detail?origin=quote&id=${blobQuoteId}`, adminToken)
+    expect(qbAdmin.json.data.source_info.previewable).toBe(true)
+    expect(qbAdmin.json.data.source_info.label).toBe('受限上传附件.pdf')
+    const qoAdmin = await req('GET', `/api/projects/history-detail?origin=quote&id=${outQuoteId}`, adminToken)
+    expect(qoAdmin.json.data.source_info.previewable).toBe(true)
+    expect(qoAdmin.json.data.source_info.label).toBe('fin-report.xlsx')
 
     // 1) 用户原话示例：报价台账 quote 记录（含税率、完整占位符说明、明细与扩展字段、NAS 来源）
     const noteText =

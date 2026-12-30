@@ -74,11 +74,12 @@ function ptdKv(label, val, mono){
 }
 function ptdSourceBlock(label, ref, info){
   var raw = String((info && info.raw) || ref || '').trim();
-  if(!raw && !(info && info.kind === 'nas' && info.space_allowed === false)){
+  var deniedRef = info && info.space_allowed === false && (info.kind === 'nas' || info.kind === 'upload' || info.kind === 'output');
+  if(!raw && !deniedRef){
     return '<div class="tv-muted" style="font-size:12px">' + esc(label) + '：暂无关联原件或来源附件</div>';
   }
-  if(info && info.kind === 'nas' && info.space_allowed === false){
-    return '<div class="tv-pt-det-note" style="color:var(--muted)">' + esc(label) + '：' + esc(info.label || '原件位于未授权资料空间') + '</div>';
+  if(deniedRef){
+    return '<div class="tv-pt-det-note" style="color:var(--muted)">' + esc(label) + '：' + esc(info.label || '原件位于未授权位置') + '</div>';
   }
   var isPv = info ? Boolean(info.previewable) : (TV.fpExt && TV.fpExt.isPreviewableRef ? TV.fpExt.isPreviewableRef(raw) : false);
   var title = (info && info.label) || raw;

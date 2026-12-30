@@ -19,6 +19,7 @@ import {
   suggestProjectsForText,
   updateProjectQuoteEntry,
 } from '../../ledger/project-tree.js'
+import { getOutputFile } from '../../ledger/workspace-outputs.js'
 import type { ApiContext, AppContext, Router } from '../http.js'
 
 const HISTORY_ORIGINS = new Set(['entry', 'quote', 'contract', 'subcontract', 'invoice'])
@@ -87,24 +88,42 @@ function inspectSourceRef(
       : ''
     let docId: number | undefined
     let docTitle: string | undefined
+    let doc: { id: number; space_id: number; title: string; department_id?: number | null } | undefined
     try {
-      const doc = db
-        .prepare(`SELECT id, space_id, title, department_id FROM kb_documents WHERE space_id = ? AND source_path = ? LIMIT 1`)
-        .get(spaceId, ref) as { id: number; space_id: number; title: string; department_id?: number | null } | undefined
-      if (doc && canAccessKbDocument(db, user, doc)) {
-        docId = Number(doc.id)
-        docTitle = String(doc.title || '')
-      }
+      doc = db
+        .prepare(
+          `SELECT id, space_id, title, department_id FROM kb_documents
+           WHERE space_id = ? AND source_path IN (?, ?, ?)
+           ORDER BY COALESCE(is_latest, 1) DESC, id DESC LIMIT 1`,
+        )
+        .get(spaceId, ref, relFull, relMain) as
+        | { id: number; space_id: number; title: string; department_id?: number | null }
+        | undefined
     } catch {
       try {
-        const doc = db
-          .prepare(`SELECT id, space_id, title FROM kb_documents WHERE space_id = ? AND source_path = ? LIMIT 1`)
-          .get(spaceId, ref) as { id: number; space_id: number; title: string } | undefined
-        if (doc && canAccessKbDocument(db, user, doc)) {
-          docId = Number(doc.id)
-          docTitle = String(doc.title || '')
+        doc = db
+          .prepare(
+            `SELECT id, space_id, title FROM kb_documents
+             WHERE space_id = ? AND source_path IN (?, ?, ?)
+             ORDER BY id DESC LIMIT 1`,
+          )
+          .get(spaceId, ref, relFull, relMain) as { id: number; space_id: number; title: string } | undefined
+      } catch {
+        doc = undefined
+      }
+    }
+    if (doc) {
+      if (!canAccessKbDocument(db, user, doc)) {
+        return {
+          raw: '',
+          kind: 'nas',
+          label: '原件位于未授权部门或资料空间',
+          previewable: false,
+          space_allowed: false,
         }
-      } catch { /* ignore */ }
+      }
+      docId = Number(doc.id)
+      docTitle = String(doc.title || '')
     }
     return {
       raw: ref,
@@ -117,10 +136,59 @@ function inspectSourceRef(
     }
   }
   if (/^blob:/i.test(ref)) {
-    return { raw: ref, kind: 'upload', label: '上传附件原件', previewable: true, space_allowed: true }
+    const blobRest = ref.slice(5)
+    const innerSplit = blobRest.indexOf('::')
+    const hash = (innerSplit >= 0 ? blobRest.slice(0, innerSplit) : blobRest).trim()
+    let blobMeta: { original_name?: string; space_id?: number | null; department_id?: number | null } | undefined
+    try {
+      blobMeta = db
+        .prepare(`SELECT original_name, space_id, department_id FROM file_blobs WHERE hash = ?`)
+        .get(hash.toLowerCase()) as any
+    } catch {
+      blobMeta = undefined
+    }
+    const spaceId = Number(blobMeta?.space_id ?? 0)
+    const deptId = Number(blobMeta?.department_id ?? 0)
+    let canRead = isAdmin
+    if (!canRead) {
+      const checks: boolean[] = []
+      if (Number.isInteger(spaceId) && spaceId > 0) checks.push(canAccessSpace(db, user, spaceId))
+      if (Number.isInteger(deptId) && deptId > 0) checks.push(canAccessDepartment(db, user, deptId))
+      if (checks.length > 0) canRead = checks.every(Boolean)
+      else canRead = hasFeature(user, 'can_view_finance') || hasFeature(user, 'can_edit_ledger')
+    }
+    if (!canRead) {
+      return { raw: '', kind: 'upload', label: '原件位于未授权位置', previewable: false, space_allowed: false }
+    }
+    return {
+      raw: ref,
+      kind: 'upload',
+      label: String(blobMeta?.original_name || '上传附件原件'),
+      previewable: true,
+      space_allowed: true,
+    }
   }
   if (ref.startsWith('output:')) {
-    return { raw: ref, kind: 'output', label: '导出结果文件', previewable: true, space_allowed: true }
+    const idRaw = ref.slice(7).trim()
+    if (!/^\d+$/.test(idRaw)) {
+      return { raw: '', kind: 'output', label: '无效的成果文件引用', previewable: false, space_allowed: false }
+    }
+    let outRow: any = null
+    try {
+      outRow = getOutputFile(db, user, Number(idRaw))
+    } catch {
+      outRow = null
+    }
+    if (!outRow || !canAccessDepartment(db, user, Number(outRow.department_id))) {
+      return { raw: '', kind: 'output', label: '原件位于未授权位置', previewable: false, space_allowed: false }
+    }
+    return {
+      raw: ref,
+      kind: 'output',
+      label: String(outRow.file_name || '导出结果文件'),
+      previewable: true,
+      space_allowed: true,
+    }
   }
   if (ref.startsWith('chat:')) {
     const sid = Number(ref.slice(5).trim())
@@ -493,8 +561,14 @@ export function registerProjectTreeRoutes(router: Router, _appCtx: AppContext): 
       let originQuote: Record<string, any> | null = null
       if (row.origin_quote_id) {
         const oq = ctx.db.prepare(`SELECT * FROM quotes WHERE id = ?`).get(Number(row.origin_quote_id)) as any
+        const oqProj = oq && oq.project_id && Number(oq.project_id) !== Number(row.project_id)
+          ? resolveProj(oq.project_id)
+          : null
+        const allowOqDept =
+          !oqProj || !oqProj.department_id || isAdmin || canAccessDepartment(ctx.db, user, Number(oqProj.department_id))
         const allowOq =
           oq &&
+          allowOqDept &&
           (oq.quote_side !== 'subcontract' || canFin) &&
           (canAllQuotes || oq.created_by === user.username)
         if (allowOq) {
