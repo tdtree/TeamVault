@@ -19,6 +19,7 @@ import { resolveBlobPath, sha256Buffer } from '../perf/stream-blob.js'
 import { cachedStatement } from '../perf/sqlite-stmt.js'
 import { runExternalCli } from '../perf/worker-bridge.js'
 import { parseFileToMarkdown, type ParseOptions } from './parser.js'
+import { loadSpaceIndexRules, resolveIndexPolicy, toPolicySpaceInput } from './index-policy.js'
 import {
   buildCadMetadataMarkdown,
   isCadMetadataExt,
@@ -1329,7 +1330,12 @@ async function processBlobImport(
     const parsedCheck = applyCheckpoint(null, null)
     if (parsedCheck !== 'ok') return parsedCheck
 
-    if (mode === 'ledger_inbox' || mode === 'both') {
+    const uploadPolicy = resolveIndexPolicy(
+      { relPath, fileExt: ext, fileSize },
+      toPolicySpaceInput(space, allowCloudOcr),
+      loadSpaceIndexRules(db, spaceId),
+    )
+    if (uploadPolicy.allowLedgerExtract) {
       try {
         const callback = createNasLedgerCallback(db, {
           dataDir: opts.dataDir,

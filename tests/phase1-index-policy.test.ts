@@ -133,15 +133,16 @@ describe('Phase 1 · 四级索引策略（resolveIndexPolicy）与 ignore 转换
     expect(pOvr.matchedRuleSource).toBe('file_override')
   })
 
-  it('file-tagger 仅在 L2 text_only 空间自动升档 L3；图片与不支持格式默认降级 L1', () => {
-    const bizSpace = { ingestMode: 'both', indexMode: 'text_only', allowCloudOcr: 1, autoPromoteByTag: 1, allowImageOcr: 0 }
+  it('L2 text_only 不再隐式自动升档；L3 统一识字开关同时覆盖 PDF 与图片；不支持格式降级 L1', () => {
+    const bizSpace = { ingestMode: 'both', indexMode: 'text_only', allowCloudOcr: 1, autoPromoteByTag: 0, allowImageOcr: 0 }
     const designSpace = { ingestMode: 'kb_only', indexMode: 'meta_only', allowCloudOcr: 1, autoPromoteByTag: 0, allowImageOcr: 0 }
 
+    // L2 空间即使命中合同标签也保持 L2，不隐式升档 L3 或自动入账
     const pContract = resolveIndexPolicy({ relPath: '2026/某客户项目合同.pdf', fileExt: 'pdf' }, bizSpace, [])
-    expect(pContract.level).toBe('full_rag')
-    expect(pContract.allowEmbed).toBe(true)
-    expect(pContract.allowLedgerExtract).toBe(true)
-    expect(pContract.matchedRuleSource).toBe('file_tagger')
+    expect(pContract.level).toBe('text_only')
+    expect(pContract.allowEmbed).toBe(false)
+    expect(pContract.allowLedgerExtract).toBe(false)
+    expect(pContract.matchedRuleSource).toBe('space_default')
 
     const pNotes = resolveIndexPolicy({ relPath: '2026/周会纪要.md', fileExt: 'md' }, bizSpace, [])
     expect(pNotes.level).toBe('text_only')
@@ -149,30 +150,32 @@ describe('Phase 1 · 四级索引策略（resolveIndexPolicy）与 ignore 转换
     expect(pNotes.allowEmbed).toBe(false)
     expect(pNotes.allowLedgerExtract).toBe(false)
 
-    // 设计部渲染图 -> L1；即使 L3 空间关闭 allowImageOcr -> 仍降级 L1
+    // 设计部渲染图 -> L1；L3 空间关闭统一识字开关 (allowCloudOcr=0) -> 降级 L1
     const pImgDesign = resolveIndexPolicy({ relPath: '效果图/大厅.jpg', fileExt: 'jpg' }, designSpace, [])
     expect(pImgDesign.level).toBe('meta_only')
     const pImgNoFlag = resolveIndexPolicy(
       { relPath: '发票/扫描.png', fileExt: 'png' },
-      { ingestMode: 'both', indexMode: 'full_rag', allowCloudOcr: 1, autoPromoteByTag: 1, allowImageOcr: 0 },
+      { ingestMode: 'kb_only', indexMode: 'full_rag', allowCloudOcr: 0, autoPromoteByTag: 0, allowImageOcr: 0 },
       [],
     )
     expect(pImgNoFlag.level).toBe('meta_only')
 
-    // 财务 L3 且开启 allowImageOcr -> 允许图片 OCR
+    // L3 空间开启统一识字开关 (allowCloudOcr=1) -> 同时允许扫描 PDF 与图片 OCR，不再受 ingest_mode 门控
     const pImgFin = resolveIndexPolicy(
       { relPath: '发票/扫描.png', fileExt: 'png' },
-      { ingestMode: 'both', indexMode: 'full_rag', allowCloudOcr: 1, autoPromoteByTag: 1, allowImageOcr: 1 },
+      { ingestMode: 'kb_only', indexMode: 'full_rag', allowCloudOcr: 1, autoPromoteByTag: 0, allowImageOcr: 0 },
       [],
     )
     expect(pImgFin.level).toBe('full_rag')
+    expect(pImgFin.allowOcr).toBe(true)
     expect(pImgFin.allowImageOcr).toBe(true)
+    expect(pImgFin.allowLedgerExtract).toBe(true)
 
     // Node 不支持的格式一律回落 L1
     for (const ext of ['tif', 'tiff', 'bmp', 'xlsb', 'ofd']) {
       const p = resolveIndexPolicy(
         { relPath: `archive/file.${ext}`, fileExt: ext },
-        { ingestMode: 'both', indexMode: 'full_rag', allowCloudOcr: 1, autoPromoteByTag: 1, allowImageOcr: 1 },
+        { ingestMode: 'both', indexMode: 'full_rag', allowCloudOcr: 1, autoPromoteByTag: 0, allowImageOcr: 1 },
         [],
       )
       expect(p.level).toBe('meta_only')

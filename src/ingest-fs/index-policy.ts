@@ -361,13 +361,14 @@ export function loadDetailedTagMapForSpace(
 }
 
 export function toPolicySpaceInput(space: Partial<MountSpaceRow>, overrideAllowCloudOcr?: boolean): PolicySpaceInput {
+  const allowOcr =
+    overrideAllowCloudOcr !== undefined ? overrideAllowCloudOcr : Number(space.allow_cloud_ocr ?? 1) === 1
   return {
     ingestMode: space.ingest_mode ?? 'kb_only',
     indexMode: space.index_mode ?? 'text_only',
-    allowCloudOcr:
-      overrideAllowCloudOcr !== undefined ? overrideAllowCloudOcr : Number(space.allow_cloud_ocr ?? 1) === 1,
-    autoPromoteByTag: Number(space.auto_promote_by_tag ?? 1) === 1,
-    allowImageOcr: Number(space.allow_image_ocr ?? 0) === 1,
+    allowCloudOcr: allowOcr,
+    autoPromoteByTag: false,
+    allowImageOcr: allowOcr,
   }
 }
 
@@ -381,11 +382,8 @@ export function resolveIndexPolicy(
   const ext = String(file.fileExt ?? '').toLowerCase().replace(/^\./, '').trim()
   const isImage = IMAGE_CANDIDATE_EXTS.has(ext)
   const isUnsupported = UNSUPPORTED_META_ONLY_EXTS.has(ext)
-  const ingestMode = String(space.ingestMode ?? 'kb_only')
-  const spaceAllowsLedger = ingestMode === 'ledger_inbox' || ingestMode === 'both'
-  const spaceAllowsCloudOcr = space.allowCloudOcr === true || Number(space.allowCloudOcr) === 1
-  const spaceAllowsImageOcr = space.allowImageOcr === true || Number(space.allowImageOcr) === 1
-  const autoPromote = space.autoPromoteByTag === true || Number(space.autoPromoteByTag ?? 1) === 1
+  // 统一识字开关：以 allowCloudOcr 为准（同时覆盖扫描 PDF 与图片），不再受 ingest_mode 门控
+  const spaceAllowsOcr = space.allowCloudOcr === true || Number(space.allowCloudOcr) === 1
   const spaceDefaultLevel = normalizeSpaceIndexMode(space.indexMode, 'text_only')
 
   const compiled: CompiledSpaceRule[] =
@@ -413,7 +411,7 @@ export function resolveIndexPolicy(
       allowEmbed = false
       allowLedgerExtract = false
     }
-    // 图片候选：非显式单文件覆写时，仅 L3 + allowImageOcr 才送 OCR，其余一律降级 L1
+    // 图片候选：非显式单文件覆写时，仅 L3 + 允许识字 才送 OCR，其余一律降级 L1
     if (isImage && !isExplicitFileOverride && level !== 'ignore') {
       if (!(level === 'full_rag' && allowImageOcr)) {
         level = 'meta_only'
@@ -469,9 +467,9 @@ export function resolveIndexPolicy(
       {
         level: 'full_rag',
         allowOcr: true,
-        allowImageOcr: isImage ? true : spaceAllowsImageOcr,
+        allowImageOcr: true,
         allowEmbed: true,
-        allowLedgerExtract: spaceAllowsLedger && hasLedgerTag,
+        allowLedgerExtract: hasLedgerTag,
         matchedRuleSource: 'file_override',
       },
       true,
@@ -497,33 +495,21 @@ export function resolveIndexPolicy(
     return finalize({
       level: ruleLevel,
       allowOcr,
-      allowImageOcr: allowOcr && spaceAllowsImageOcr,
+      allowImageOcr: allowOcr,
       allowEmbed: ruleLevel === 'full_rag',
-      allowLedgerExtract: spaceAllowsLedger && Number(matchedRule.allow_ledger) === 1 && hasLedgerTag,
+      allowLedgerExtract: Number(matchedRule.allow_ledger) === 1 && hasLedgerTag,
       matchedRuleSource: 'space_rule',
     })
   }
 
-  // 3) file-tagger 自动业务标签晋升（仅对 L2 text_only 空间生效，避免设计部 L1 被误升档）
-  if (spaceDefaultLevel === 'text_only' && autoPromote && hasLedgerTag && !isImage && !isUnsupported) {
-    return finalize({
-      level: 'full_rag',
-      allowOcr: spaceAllowsCloudOcr,
-      allowImageOcr: false,
-      allowEmbed: true,
-      allowLedgerExtract: spaceAllowsLedger && hasLedgerTag,
-      matchedRuleSource: 'file_tagger',
-    })
-  }
-
-  // 4) 空间默认级别
+  // 3) 空间默认级别（L2 严格全文检索，不再隐式自动升档 L3）
   if (spaceDefaultLevel === 'full_rag') {
     return finalize({
       level: 'full_rag',
-      allowOcr: spaceAllowsCloudOcr,
-      allowImageOcr: spaceAllowsCloudOcr && spaceAllowsImageOcr,
+      allowOcr: spaceAllowsOcr,
+      allowImageOcr: spaceAllowsOcr,
       allowEmbed: true,
-      allowLedgerExtract: spaceAllowsLedger && hasLedgerTag,
+      allowLedgerExtract: hasLedgerTag,
       matchedRuleSource: 'space_default',
     })
   }

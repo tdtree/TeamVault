@@ -1362,24 +1362,28 @@ export async function autoSyncSectorReportsAfterScan(
   try {
     const spaces = opts.spaceId && Number.isInteger(opts.spaceId) && opts.spaceId > 0
       ? (db
-          .prepare(`SELECT id, ingest_mode FROM mount_spaces WHERE id = ? AND enabled = 1`)
-          .all(opts.spaceId) as Array<{ id: number; ingest_mode: string }>)
+          .prepare(`SELECT id, index_mode FROM mount_spaces WHERE id = ? AND enabled = 1`)
+          .all(opts.spaceId) as Array<{ id: number; index_mode?: string }>)
       : (db
-          .prepare(`SELECT id, ingest_mode FROM mount_spaces WHERE enabled = 1 ORDER BY id ASC LIMIT 50`)
-          .all() as Array<{ id: number; ingest_mode: string }>)
+          .prepare(`SELECT id, index_mode FROM mount_spaces WHERE enabled = 1 ORDER BY id ASC LIMIT 50`)
+          .all() as Array<{ id: number; index_mode?: string }>)
 
+    const hasL3RuleStmt = db.prepare(
+      `SELECT 1 FROM space_index_rules WHERE space_id = ? AND enabled = 1 AND target_level = 'full_rag' LIMIT 1`,
+    )
     const dataDir = opts.dataDir ?? process.env.DATA_DIR
     for (const sp of spaces) {
-      const mode = String(sp.ingest_mode ?? 'kb_only')
-      const allowFinancialDrafts = mode === 'both' || mode === 'ledger_inbox'
+      const spId = Number(sp.id)
+      const allowFinancialDrafts =
+        String(sp.index_mode ?? 'text_only') === 'full_rag' || Boolean(hasL3RuleStmt.get(spId))
       await syncReportsFromMountedKb(db, SYSTEM_SYNC_USER, {
-        spaceId: Number(sp.id),
+        spaceId: spId,
         allowFinancialDrafts,
         useLlm: false,
         dataDir,
       })
       // 若已配置在线大模型，顺带触发轻量增量 AI 规划/分类/抽取（无模型时零开销静默跳过）
-      await autoRunAiReportsAfterScan(db, { spaceId: Number(sp.id), dataDir })
+      await autoRunAiReportsAfterScan(db, { spaceId: spId, dataDir })
     }
   } catch {
     /* 自动同步异常绝不影响扫描/入库主流程 */

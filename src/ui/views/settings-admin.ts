@@ -240,11 +240,12 @@ function stEnsureBackfillButton(){
   if(!exp||$('#stBackfillLedger'))return;
   var btn=document.createElement('button');
   btn.type='button';btn.className='tv-btn tv-btn-ghost tv-btn-sm';btn.id='stBackfillLedger';
-  btn.textContent='补提存量挂载文件';
+  btn.textContent='补提存量挂载文件';btn.title='重新扫描 L3 智能识字与入账空间内尚未提取的存量文件';
   btn.onclick=function(){stBackfillLedgerNow(btn)};
   exp.parentNode.insertBefore(btn,exp.nextSibling);
   var res=document.createElement('div');
   res.id='stBackfillResult';res.className='tv-muted';res.style.marginTop='6px';
+  res.textContent='仅补提已设为「L3 智能识字与入账」的挂载空间内的存量文件。';
   exp.parentNode.parentNode.insertBefore(res,exp.parentNode.nextSibling);
 }
 function stWireAdmin(){

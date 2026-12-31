@@ -19,7 +19,7 @@ describe('Track B: autoTagFiles, whitelist & unified labels', () => {
     }
     const pBranch = resolveIndexPolicy(
       { relPath: '财务/2026分公司管理费结算表.xlsx', fileExt: 'xlsx' },
-      { ingestMode: 'both', indexMode: 'text_only', autoPromoteByTag: true, allowCloudOcr: false },
+      { ingestMode: 'kb_only', indexMode: 'full_rag', allowCloudOcr: false },
       [],
     )
     expect(pBranch.level).toBe('full_rag')
@@ -27,7 +27,7 @@ describe('Track B: autoTagFiles, whitelist & unified labels', () => {
 
     const pStaff = resolveIndexPolicy(
       { relPath: '综合/一级建造师注册人员清单.xlsx', fileExt: 'xlsx' },
-      { ingestMode: 'both', indexMode: 'text_only', autoPromoteByTag: true, allowCloudOcr: false },
+      { ingestMode: 'kb_only', indexMode: 'full_rag', allowCloudOcr: false },
       [],
     )
     expect(pStaff.level).toBe('full_rag')

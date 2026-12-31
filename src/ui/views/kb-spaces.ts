@@ -34,22 +34,16 @@ function kbBatchSpaceSettingsModal(){
   if(!ids.length){TV.toast('请先勾选至少 1 个挂载空间','warn');return}
   var html='<div style="display:grid;gap:10px">'
     +'<div class="tv-muted">已选 <b>'+ids.length+'</b> 个挂载空间；只修改勾选了左侧复选框的参数，未勾选的保持原值不变。</div>'
-    +'<label class="tv-row"><input type="checkbox" id="bsChkIdx" checked><span style="width:120px">默认索引级别</span><select class="tv-select" id="bsValIdx"><option value="meta_only">L1 仅文件（最省算力）</option><option value="text_only">L2 全文（不耗模型）</option><option value="full_rag">L3 核心问答</option></select></label>'
+    +'<label class="tv-row"><input type="checkbox" id="bsChkIdx" checked><span style="width:120px">默认索引级别</span><select class="tv-select" id="bsValIdx"><option value="meta_only">L1 仅建目录（0 成本）</option><option value="text_only">L2 全文检索（不调 AI）</option><option value="full_rag">L3 智能识字与入账</option></select></label>'
     +'<label class="tv-row"><input type="checkbox" id="bsChkEn"><span style="width:120px">启用状态</span><select class="tv-select" id="bsValEn"><option value="1">启用</option><option value="0">停用</option></select></label>'
-    +'<details style="border:1px solid var(--border);border-radius:8px;padding:6px 10px"><summary style="cursor:pointer;color:var(--muted);font-weight:600">高级选项</summary><div style="display:grid;gap:8px;margin-top:8px">'
-    +'<label class="tv-row"><input type="checkbox" id="bsChkPromo"><span style="width:120px">标签自动升 L3</span><select class="tv-select" id="bsValPromo"><option value="0">关闭</option><option value="1">开启</option></select></label>'
-    +'<label class="tv-row"><input type="checkbox" id="bsChkImg"><span style="width:120px">允许图片识字</span><select class="tv-select" id="bsValImg"><option value="0">关闭</option><option value="1">开启</option></select></label>'
-    +'<label class="tv-row"><input type="checkbox" id="bsChkOcr"><span style="width:120px">允许云端识字</span><select class="tv-select" id="bsValOcr"><option value="0">关闭（仅文本层）</option><option value="1">开启</option></select></label>'
-    +'</div></details>'
+    +'<label class="tv-row"><input type="checkbox" id="bsChkOcr"><span style="width:120px">允许识字</span><select class="tv-select" id="bsValOcr"><option value="1">开启（扫描 PDF 与图片）</option><option value="0">关闭（仅文本层）</option></select></label>'
     +'<div class="tv-row" style="justify-content:flex-end;gap:8px;margin-top:6px"><button type="button" class="tv-btn tv-btn-primary" id="bsSave">应用到所选 '+ids.length+' 个空间</button></div></div>';
   var c=TV.modal('批量设置挂载空间参数',html);if(!c)return;
   var btn=c.querySelector('#bsSave');if(!btn)return;
   btn.onclick=function(){
     var patch={};
     if(c.querySelector('#bsChkIdx').checked)patch.index_mode=c.querySelector('#bsValIdx').value;
-    if(c.querySelector('#bsChkOcr').checked)patch[F_ALLOW_OCR]=Number(c.querySelector('#bsValOcr').value);
-    if(c.querySelector('#bsChkPromo').checked)patch.auto_promote_by_tag=Number(c.querySelector('#bsValPromo').value);
-    if(c.querySelector('#bsChkImg').checked)patch.allow_image_ocr=Number(c.querySelector('#bsValImg').value);
+    if(c.querySelector('#bsChkOcr').checked){var ov=Number(c.querySelector('#bsValOcr').value);patch[F_ALLOW_OCR]=ov;patch.allow_image_ocr=ov;patch.allow_ocr=ov}
     if(c.querySelector('#bsChkEn').checked)patch.enabled=Number(c.querySelector('#bsValEn').value);
     if(!Object.keys(patch).length){TV.toast('请至少勾选 1 项要修改的参数','warn');return}
     btn.disabled=true;btn.textContent='应用中…';
@@ -67,7 +61,8 @@ function kbSpaceCardHtml(s){
   var pathText=srcType==='local'?(s.host_mount_path||'（站内文档库）'):((srcType==='smb'?'SMB ':'WebDAV ')+(s.remote_host||'')+(s.remote_share?('/'+s.remote_share):'')+(s.remote_subpath?('/'+s.remote_subpath):''));
   var html='<div class="tv-card tv-space-row'+(sel?' selected':'')+'" data-space-card="'+esc(s.id)+'" style="padding:8px 12px">';
   html+='<div class="tv-row" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">'+(can('is_admin')?'<input type="checkbox" data-sp-chk="'+esc(s.id)+'"'+(chk?' checked':'')+' aria-label="选择空间">':'')+'<b>'+esc(s.name||'')+'</b>'+kbIndexBadge(s.index_mode||'text_only');
-  html+='<span class="tv-badge '+(Number(s.enabled)?'green':'red')+'">'+(Number(s.enabled)?'已启用':'已停用')+'</span><span class="tv-badge">'+(Number(s[F_ALLOW_OCR])?'允许云端识字':'仅解析文本层')+'</span>';
+  html+='<span class="tv-badge '+(Number(s.enabled)?'green':'red')+'">'+(Number(s.enabled)?'已启用':'已停用')+'</span>'
+    +(String(s.index_mode||'text_only')==='full_rag'?'<span class="tv-badge">'+(Number(s[F_ALLOW_OCR])?'允许识字':'仅文本层(不识字)')+'</span>':'');
   if(Number(s.rule_count||0)>0)html+='<span class="tv-badge">规则 '+Number(s.rule_count)+'</span>';
   html+='<span style="flex:1"></span>';
   if(manage)html+='<button type="button" class="tv-btn tv-btn-primary tv-btn-sm" data-sp-scan="'+esc(s.id)+'">立即同步</button>';
@@ -156,9 +151,10 @@ function kbPickLocalDir(onPick){
 }
 async function kbSpaceModal(space){
   await kbEnsureDepts();
-  var isEdit=Boolean(space&&space.id),s=space||{enabled:1,source_type:'local',auto_promote_by_tag:1,allow_image_ocr:0};
-  if(!space)s[F_ALLOW_OCR]=1;
-  var curIdx=String(s.index_mode||'text_only');
+  var isEdit=Boolean(space&&space.id),s=space||{enabled:1,source_type:'local',auto_promote_by_tag:0,allow_image_ocr:0};
+  if(!space)s[F_ALLOW_OCR]=0;
+  var curIdx=String(s.index_mode||'text_only'),origL3Ocr=Boolean(isEdit&&curIdx==='full_rag'&&!Number(s[F_ALLOW_OCR]));
+  var ocrInit=curIdx==='full_rag'&&!origL3Ocr;
   var curSrc=String(s.source_type||'local');
   var curDept=isEdit?(s.department_id?String(s.department_id):'public'):'';
   function idxOpt(val,label){return '<option value="'+esc(val)+'"'+(curIdx===val?' selected':'')+'>'+label+'</option>'}
@@ -179,15 +175,19 @@ async function kbSpaceModal(space){
    +'<label class="tv-row"><span class="tv-muted">账号</span><input class="tv-input" data-k="remote_user" value="'+esc(s.remote_user||'')+'"></label>'
    +'<label class="tv-row"><span class="tv-muted">密码</span><input class="tv-input" type="password" autocomplete="new-password" data-k="remote_pass" placeholder="'+(s.has_remote_pass?'已保存，留空表示不修改':'可选')+'"></label></div>'
    +'<label class="tv-row"><span class="tv-muted">局域网路径前缀（复制路径时用）</span><input class="tv-input" data-k="lan_path_prefix" value="'+esc(s.lan_path_prefix||'')+'"></label>'
-   +'<label class="tv-row"><span class="tv-muted">默认索引级别</span><select class="tv-select" data-k="index_mode">'+idxOpt('meta_only','L1 仅文件（最省算力）')+idxOpt('text_only','L2 全文（不耗模型）')+idxOpt('full_rag','L3 核心问答')+'</select></label>'
+   +'<label class="tv-row"><span class="tv-muted">默认索引级别</span><select class="tv-select" data-k="index_mode" id="kbSpIdxMode">'+idxOpt('meta_only','L1 仅建目录（0 成本）')+idxOpt('text_only','L2 全文检索（不调 AI）')+idxOpt('full_rag','L3 智能识字与入账')+'</select></label>'
+   +'<label class="tv-row" id="kbSpOcrRow" style="'+(curIdx==='full_rag'?'':'opacity:.55')+'"><input type="checkbox" id="kbSpAllowOcr"'+(ocrInit?' checked':'')+(curIdx==='full_rag'?'':' disabled')+'> <span>允许识字（扫描 PDF 与图片）</span><span class="tv-muted" id="kbSpOcrHint">'+(curIdx==='full_rag'?'':'仅 L3 生效')+'</span></label>'
    +'<label class="tv-row"><input type="checkbox" id="kbSpEnabled"'+(Number(s.enabled)?' checked':'')+'> <span>启用该空间</span></label>'
-   +'<details style="border:1px solid var(--border);border-radius:8px;padding:6px 10px"><summary style="cursor:pointer;color:var(--muted);font-weight:600">高级选项</summary><div style="display:grid;gap:6px;margin-top:8px">'
-   +'<label class="tv-row"><input type="checkbox" id="kbSpAutoPromote"'+(Number(s.auto_promote_by_tag===undefined?1:s.auto_promote_by_tag)?' checked':'')+'> <span>命中核心业务标签（合同/发票/流水/报价/证照）自动升至 L3</span></label>'
-   +'<label class="tv-row"><input type="checkbox" id="kbSpAllowImgOcr"'+(Number(s.allow_image_ocr||0)?' checked':'')+'> <span>允许图片自动识字（仅 L3 生效；设计部建议关闭）</span></label>'
-   +'<label class="tv-row"><input type="checkbox" id="kbSpAllowOcr"'+(Number(s[F_ALLOW_OCR])?' checked':'')+'> <span>允许云端识字（扫描页自动识字）</span></label></div></details>'
    +'</div><div class="tv-row" style="margin-top:10px;gap:8px"><button type="button" class="tv-btn tv-btn-primary" id="kbSpSave">保存空间</button>'
    +(isEdit?'<button type="button" class="tv-btn tv-btn-ghost" id="kbSpOpenRules">管理目录规则</button>':'')+'</div>';
   var content=TV.modal(isEdit?'编辑挂载空间':'新增挂载空间',html);if(!content)return;
+  var idxSel=content.querySelector('#kbSpIdxMode'),ocrChk=content.querySelector('#kbSpAllowOcr'),ocrRow=content.querySelector('#kbSpOcrRow'),ocrHint=content.querySelector('#kbSpOcrHint');
+  if(idxSel&&ocrChk)idxSel.onchange=function(){
+    var isL3=idxSel.value==='full_rag';
+    ocrChk.disabled=!isL3;ocrChk.checked=isL3?!origL3Ocr:false;
+    if(ocrRow)ocrRow.style.opacity=isL3?'':'0.55';
+    if(ocrHint)ocrHint.textContent=isL3?'':'仅 L3 生效';
+  };
   var srcSel=content.querySelector('#kbSpSrcType');
   if(srcSel)srcSel.onchange=function(){
     var v=srcSel.value||'local';
@@ -209,9 +209,9 @@ async function kbSpaceModal(space){
     payload.department_id=payload.department_id==='public'?null:Number(payload.department_id);
     if(isEdit&&!payload.remote_pass)delete payload.remote_pass;
     var allow=content.querySelector('#kbSpAllowOcr'),enabled=content.querySelector('#kbSpEnabled');
-    var promo=content.querySelector('#kbSpAutoPromote'),imgOcr=content.querySelector('#kbSpAllowImgOcr');
-    payload[F_ALLOW_OCR]=allow&&allow.checked?1:0;payload.enabled=enabled&&enabled.checked?1:0;
-    payload.auto_promote_by_tag=promo&&promo.checked?1:0;payload.allow_image_ocr=imgOcr&&imgOcr.checked?1:0;
+    var ocrOn=payload.index_mode==='full_rag'&&Boolean(allow&&allow.checked)?1:0;
+    payload[F_ALLOW_OCR]=ocrOn;payload.allow_image_ocr=ocrOn;payload.allow_ocr=ocrOn;payload.auto_promote_by_tag=0;
+    payload.enabled=enabled&&enabled.checked?1:0;
     if(!payload.code)delete payload.code;
     if(!payload.name){TV.toast('请填写空间名称','warn');return}
     btn.disabled=true;btn.textContent='保存中…';

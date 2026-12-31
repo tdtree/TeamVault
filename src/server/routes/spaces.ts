@@ -111,12 +111,12 @@ function inferSpaceIndexBaseline(
   }
   const combined = `${name} ${deptLabel}`
   if (/财务|综合|finance|admin|general/i.test(combined)) {
-    return { index_mode: 'full_rag', auto_promote_by_tag: 1, allow_image_ocr: 1 }
+    return { index_mode: 'full_rag', auto_promote_by_tag: 0, allow_image_ocr: 1 }
   }
   if (/设计|design/i.test(combined)) {
     return { index_mode: 'meta_only', auto_promote_by_tag: 0, allow_image_ocr: 0 }
   }
-  return { index_mode: 'text_only', auto_promote_by_tag: 1, allow_image_ocr: 0 }
+  return { index_mode: 'text_only', auto_promote_by_tag: 0, allow_image_ocr: 0 }
 }
 
 interface PolicyApplyResult {
@@ -859,10 +859,15 @@ export function registerSpacesRoutes(router: Router, _appCtx: AppContext): void 
               folder.remotePass ?? folder.remote_pass ?? folder.password ?? '',
             )
             const remotePassEnc = remotePassRaw ? encryptSecret(remotePassRaw, key) : ''
-            const allowCloudOcr = asFlag(
-              folder.allowCloudOcr ?? folder.allow_cloud_ocr ?? body?.allowCloudOcr ?? body?.allow_cloud_ocr,
-              1,
-            )
+            const unifiedOcrRaw =
+              folder.allowOcr ?? folder.allow_ocr ?? body?.allowOcr ?? body?.allow_ocr
+            const hasUnifiedOcr = unifiedOcrRaw !== undefined
+            const allowCloudOcr = hasUnifiedOcr
+              ? asFlag(unifiedOcrRaw, 1)
+              : asFlag(
+                  folder.allowCloudOcr ?? folder.allow_cloud_ocr ?? body?.allowCloudOcr ?? body?.allow_cloud_ocr,
+                  1,
+                )
             const deptRaw = Array.isArray(folder.departmentIds)
               ? folder.departmentIds
               : Array.isArray(folder.department_ids)
@@ -886,15 +891,17 @@ export function registerSpacesRoutes(router: Router, _appCtx: AppContext): void 
                 folder.auto_promote_by_tag ??
                 body?.autoPromoteByTag ??
                 body?.auto_promote_by_tag,
-              baseline.auto_promote_by_tag,
+              0,
             )
-            const allowImageOcr = asFlag(
-              folder.allowImageOcr ??
-                folder.allow_image_ocr ??
-                body?.allowImageOcr ??
-                body?.allow_image_ocr,
-              baseline.allow_image_ocr,
-            )
+            const allowImageOcr = hasUnifiedOcr
+              ? allowCloudOcr
+              : asFlag(
+                  folder.allowImageOcr ??
+                    folder.allow_image_ocr ??
+                    body?.allowImageOcr ??
+                    body?.allow_image_ocr,
+                  baseline.allow_image_ocr,
+                )
             const info = ctx.db
               .prepare(
                 `INSERT INTO mount_spaces (
@@ -1206,8 +1213,15 @@ export function registerSpacesRoutes(router: Router, _appCtx: AppContext): void 
         throw new Error('索引级别只能为 meta_only、text_only 或 full_rag')
       }
       const indexMode: SpaceIndexMode = rawIndexMode ? normalizeSpaceIndexMode(rawIndexMode) : baseline.index_mode
-      const autoPromoteByTag = asFlag(body?.auto_promote_by_tag ?? body?.autoPromoteByTag, baseline.auto_promote_by_tag)
-      const allowImageOcr = asFlag(body?.allow_image_ocr ?? body?.allowImageOcr, baseline.allow_image_ocr)
+      const hasUnifiedOcr = hasOwn(body, 'allow_ocr') || hasOwn(body, 'allowOcr')
+      const unifiedOcr = hasUnifiedOcr ? asFlag(body?.allow_ocr ?? body?.allowOcr, 1) : 1
+      const autoPromoteByTag = asFlag(body?.auto_promote_by_tag ?? body?.autoPromoteByTag, 0)
+      const allowCloudOcr = hasUnifiedOcr
+        ? unifiedOcr
+        : asFlag(body?.allow_cloud_ocr ?? body?.allowCloudOcr, 1)
+      const allowImageOcr = hasUnifiedOcr
+        ? unifiedOcr
+        : asFlag(body?.allow_image_ocr ?? body?.allowImageOcr, baseline.allow_image_ocr)
       const now = ctx.nowMs()
       const info = ctx.db
         .prepare(
@@ -1223,7 +1237,7 @@ export function registerSpacesRoutes(router: Router, _appCtx: AppContext): void 
           asText(body?.lan_path_prefix ?? body?.lanPathPrefix),
           ingestMode,
           asText(body?.inbox_hints ?? body?.inboxHints) || 'contract,invoice,payment,quote,expiration',
-          asFlag(body?.allow_cloud_ocr ?? body?.allowCloudOcr, 1),
+          allowCloudOcr,
           asFlag(body?.enabled, 1),
           departmentId,
           now,
@@ -1277,14 +1291,18 @@ export function registerSpacesRoutes(router: Router, _appCtx: AppContext): void 
       if (!SPACE_INDEX_MODES.includes(indexModeRaw)) {
         throw new Error('索引级别只能为 meta_only、text_only 或 full_rag')
       }
+      const hasUnifiedOcr = hasOwn(body, 'allow_ocr') || hasOwn(body, 'allowOcr')
+      const unifiedOcr = hasUnifiedOcr ? asFlag(body?.allow_ocr ?? body?.allowOcr, Number(existing.allow_cloud_ocr)) : 0
       const autoPromoteByTag = asFlag(
         body?.auto_promote_by_tag ?? body?.autoPromoteByTag,
-        Number(existing.auto_promote_by_tag ?? 1),
+        Number(existing.auto_promote_by_tag ?? 0),
       )
-      const allowImageOcr = asFlag(
-        body?.allow_image_ocr ?? body?.allowImageOcr,
-        Number(existing.allow_image_ocr ?? 0),
-      )
+      const allowImageOcr = hasUnifiedOcr
+        ? unifiedOcr
+        : asFlag(
+            body?.allow_image_ocr ?? body?.allowImageOcr,
+            Number(existing.allow_image_ocr ?? 0),
+          )
       const hostMountPath =
         hasOwn(body, 'host_mount_path') || hasOwn(body, 'hostMountPath')
           ? asText(body?.host_mount_path ?? body?.hostMountPath)
@@ -1297,10 +1315,12 @@ export function registerSpacesRoutes(router: Router, _appCtx: AppContext): void 
         hasOwn(body, 'inbox_hints') || hasOwn(body, 'inboxHints')
           ? asText(body?.inbox_hints ?? body?.inboxHints)
           : existing.inbox_hints
-      const allowCloudOcr = asFlag(
-        body?.allow_cloud_ocr ?? body?.allowCloudOcr,
-        Number(existing.allow_cloud_ocr),
-      )
+      const allowCloudOcr = hasUnifiedOcr
+        ? unifiedOcr
+        : asFlag(
+            body?.allow_cloud_ocr ?? body?.allowCloudOcr,
+            Number(existing.allow_cloud_ocr),
+          )
       const enabled = asFlag(body?.enabled, Number(existing.enabled))
       const rawSourceType =
         hasOwn(body, 'source_type') || hasOwn(body, 'sourceType')
@@ -1469,20 +1489,30 @@ export function registerSpacesRoutes(router: Router, _appCtx: AppContext): void 
       vals.push(mode)
       appliedKeys.push('ingest_mode')
     }
-    if (has('allow_cloud_ocr') || has('allowCloudOcr')) {
+    if (has('allow_ocr') || has('allowOcr')) {
+      const v = asFlag(patch.allow_ocr ?? patch.allowOcr, 0)
       sets.push('allow_cloud_ocr = ?')
-      vals.push(asFlag(patch.allow_cloud_ocr ?? patch.allowCloudOcr, 0))
+      vals.push(v)
       appliedKeys.push('allow_cloud_ocr')
+      sets.push('allow_image_ocr = ?')
+      vals.push(v)
+      appliedKeys.push('allow_image_ocr')
+    } else {
+      if (has('allow_cloud_ocr') || has('allowCloudOcr')) {
+        sets.push('allow_cloud_ocr = ?')
+        vals.push(asFlag(patch.allow_cloud_ocr ?? patch.allowCloudOcr, 0))
+        appliedKeys.push('allow_cloud_ocr')
+      }
+      if (has('allow_image_ocr') || has('allowImageOcr')) {
+        sets.push('allow_image_ocr = ?')
+        vals.push(asFlag(patch.allow_image_ocr ?? patch.allowImageOcr, 0))
+        appliedKeys.push('allow_image_ocr')
+      }
     }
     if (has('auto_promote_by_tag') || has('autoPromoteByTag')) {
       sets.push('auto_promote_by_tag = ?')
       vals.push(asFlag(patch.auto_promote_by_tag ?? patch.autoPromoteByTag, 0))
       appliedKeys.push('auto_promote_by_tag')
-    }
-    if (has('allow_image_ocr') || has('allowImageOcr')) {
-      sets.push('allow_image_ocr = ?')
-      vals.push(asFlag(patch.allow_image_ocr ?? patch.allowImageOcr, 0))
-      appliedKeys.push('allow_image_ocr')
     }
     if (has('enabled')) {
       sets.push('enabled = ?')
@@ -2331,9 +2361,14 @@ export function registerSpacesRoutes(router: Router, _appCtx: AppContext): void 
        LIMIT 1`,
     )
 
+    const hasL3RuleStmt = ctx.db.prepare(
+      `SELECT 1 FROM space_index_rules WHERE space_id = ? AND enabled = 1 AND target_level = 'full_rag' LIMIT 1`,
+    )
     for (const space of targetSpaces) {
-      const mode = String(space.ingest_mode ?? 'kb_only')
-      if (mode !== 'ledger_inbox' && mode !== 'both') {
+      const spaceId = Number(space.id)
+      const isL3Eligible =
+        String(space.index_mode ?? 'text_only') === 'full_rag' || Boolean(hasL3RuleStmt.get(spaceId))
+      if (!isL3Eligible) {
         skippedKbOnlySpaces++
         continue
       }
@@ -2341,7 +2376,6 @@ export function registerSpacesRoutes(router: Router, _appCtx: AppContext): void 
       spacesProcessed++
       if (remaining <= 0) continue
 
-      const spaceId = Number(space.id)
       const compiled = compileSpaceRules(loadSpaceIndexRules(ctx.db, spaceId))
       const policySpace = toPolicySpaceInput(space)
       const tagMap = loadDetailedTagMapForSpace(ctx.db, spaceId)
@@ -2397,7 +2431,7 @@ export function registerSpacesRoutes(router: Router, _appCtx: AppContext): void 
               job_type: 'space_scan',
               space_id: spaceId,
               department_id: (space as any).department_id ?? null,
-              ingest_mode: mode,
+              ingest_mode: String(space.ingest_mode ?? 'kb_only'),
               created_by: user.username,
               priority: 10,
               nowMs: now,
@@ -2411,8 +2445,8 @@ export function registerSpacesRoutes(router: Router, _appCtx: AppContext): void 
 
     const message =
       spacesProcessed === 0
-        ? `未找到开启台账收件箱（both / ledger_inbox）的挂载空间；已跳过 ${skippedKbOnlySpaces} 个仅知识库（kb_only）空间。请先在空间设置中将读取模式切换为 both 或 ledger_inbox。`
-        : `已扫描 ${scanned} 个文件，标记 ${queued} 个文件待重提并排队扫描任务；跳过 ${skipped} 个不满足台账策略的文件（另跳过 ${skippedKbOnlySpaces} 个 kb_only 空间）。提取结果将按系统设置进入待确认草稿箱或自动入账。`
+        ? `未找到开启「L3 智能识字与入账」的挂载空间；已跳过 ${skippedKbOnlySpaces} 个非 L3 空间。请先在空间设置中将默认级别切换为 L3 智能识字与入账（或配置 L3 目录规则）。`
+        : `已扫描 ${scanned} 个文件，标记 ${queued} 个文件待重提并排队扫描任务；跳过 ${skipped} 个不满足台账策略的文件（另跳过 ${skippedKbOnlySpaces} 个非 L3 空间）。提取结果将按系统设置进入待确认草稿箱或自动入账。`
 
     writeAuditLog(
       ctx.db,

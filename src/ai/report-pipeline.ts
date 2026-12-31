@@ -1368,8 +1368,17 @@ export async function autoRunAiReportsAfterScan(
     const activeBoards = listAiReportBoards(db)
     let allowFinancialDrafts = false
     if (opts.spaceId) {
-      const sp = db.prepare(`SELECT ingest_mode FROM mount_spaces WHERE id = ?`).get(opts.spaceId) as { ingest_mode?: string } | undefined
-      allowFinancialDrafts = sp?.ingest_mode === 'both' || sp?.ingest_mode === 'ledger_inbox'
+      const sp = db.prepare(`SELECT index_mode FROM mount_spaces WHERE id = ?`).get(opts.spaceId) as
+        | { index_mode?: string }
+        | undefined
+      const hasL3Rule = Boolean(
+        db
+          .prepare(
+            `SELECT 1 FROM space_index_rules WHERE space_id = ? AND enabled = 1 AND target_level = 'full_rag' LIMIT 1`,
+          )
+          .get(opts.spaceId),
+      )
+      allowFinancialDrafts = String(sp?.index_mode ?? 'text_only') === 'full_rag' || hasL3Rule
     }
     if (activeBoards.length > 0) {
       await runAiReportPipeline(db, SYSTEM_AI_USER, {

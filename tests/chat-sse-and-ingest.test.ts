@@ -572,15 +572,15 @@ function insertMilestoneRow(
 
 function insertSpaceRow(
   db: Db,
-  v: { code: string; name: string; host_mount_path?: string; ingest_mode?: string; enabled?: number },
+  v: { code: string; name: string; host_mount_path?: string; ingest_mode?: string; index_mode?: string; enabled?: number },
 ): number {
   const info = db
     .prepare(
-      `INSERT INTO mount_spaces (code, name, host_mount_path, lan_path_prefix, ingest_mode, inbox_hints,
+      `INSERT INTO mount_spaces (code, name, host_mount_path, lan_path_prefix, ingest_mode, index_mode, inbox_hints,
          allow_cloud_ocr, enabled, last_scan_at, created_at)
-       VALUES (?, ?, ?, '', ?, 'contract,invoice,payment,quote,expiration', 0, ?, 0, ?)`,
+       VALUES (?, ?, ?, '', ?, ?, 'contract,invoice,payment,quote,expiration', 0, ?, 0, ?)`,
     )
-    .run(v.code, v.name, v.host_mount_path ?? '', v.ingest_mode ?? 'kb_only', v.enabled ?? 1, Date.now())
+    .run(v.code, v.name, v.host_mount_path ?? '', v.ingest_mode ?? 'kb_only', v.index_mode ?? 'text_only', v.enabled ?? 1, Date.now())
   return Number(info.lastInsertRowid)
 }
 
@@ -1319,6 +1319,7 @@ describe('Phase 3 · NAS 三模式扫描与自动草稿', () => {
       name: 'NAS-同时模式',
       host_mount_path: bothDir,
       ingest_mode: 'both',
+      index_mode: 'full_rag',
     })
     const kbSpaceId = insertSpaceRow(w.db, {
       code: 'nas-kb',
@@ -1331,6 +1332,7 @@ describe('Phase 3 · NAS 三模式扫描与自动草稿', () => {
       name: 'NAS-台账收件箱',
       host_mount_path: inboxDir,
       ingest_mode: 'ledger_inbox',
+      index_mode: 'full_rag',
     })
 
     w.llmState.extractHandler = (messages) => {

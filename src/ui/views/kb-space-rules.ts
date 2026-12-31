@@ -4,16 +4,16 @@
  */
 export const kbSpaceRulesJs = String.raw`
 var INDEX_MODE_LABEL = {
-  meta_only: 'L1 仅文件',
-  text_only: 'L2 全文',
-  full_rag: 'L3 核心RAG',
+  meta_only: 'L1 仅建目录',
+  text_only: 'L2 全文检索',
+  full_rag: 'L3 智能识字与入账',
   ignore: 'L0 忽略'
 };
 var RULE_SRC_LABEL = {
   file_override: '单文件手动覆写',
   ragignore: '目录 .ragignore',
   space_rule: '目录规则表',
-  file_tagger: '业务标签自动升档',
+  file_tagger: '标签规则',
   space_default: '空间默认'
 };
 function kbIndexBadge(mode){
@@ -36,9 +36,9 @@ function kbSpaceRulesModal(space){
       + '<div style="display:grid;gap:8px;margin-top:8px;grid-template-columns:repeat(auto-fit,minmax(160px,1fr))">'
       + '<input class="tv-input" id="kbRulePat" placeholder="例如 规范库/** 或 01_效果图/">'
       + '<select class="tv-select" id="kbRuleLv">'
-      + '<option value="meta_only">L1 仅文件（不解析）</option>'
-      + '<option value="text_only">L2 全文（不耗模型）</option>'
-      + '<option value="full_rag" selected>L3 核心RAG（向量/识字）</option>'
+      + '<option value="meta_only">L1 仅建目录（0 成本）</option>'
+      + '<option value="text_only">L2 全文检索（不调 AI）</option>'
+      + '<option value="full_rag" selected>L3 智能识字与入账</option>'
       + '<option value="ignore">L0 彻底忽略</option></select>'
       + '<input class="tv-input" id="kbRulePrio" type="number" min="1" max="9999" value="100" placeholder="优先级">'
       + '<input class="tv-input" id="kbRuleNote" placeholder="业务说明（如 2026差旅报销制度）">'

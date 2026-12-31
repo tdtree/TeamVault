@@ -23,7 +23,7 @@ kbBatchMountModal=function(){
    +'<label class="tv-row" style="display:flex;gap:4px;align-items:center"><input type="checkbox" id="bmPublic"><span>全员公共</span></label>'
    +(depts.length?depts.map(function(d){return '<label class="tv-row" style="display:flex;gap:4px;align-items:center"><input type="checkbox" data-bm-dept="'+esc(d.id)+'"><span>'+esc(d.name||d.code||('部门 #'+d.id))+'</span></label>'}).join(''):'<span class="tv-muted">暂无部门板块。</span>')
    +'</div></div><label class="tv-row"><span class="tv-muted">默认索引级别</span><select class="tv-select" id="bmIndexMode">'
-   +'<option value="">按部门智能推荐</option><option value="meta_only">L1 仅文件</option><option value="text_only">L2 全文</option><option value="full_rag">L3 核心问答</option></select></label></div>'
+   +'<option value="">按部门智能推荐</option><option value="meta_only">L1 仅建目录（0 成本）</option><option value="text_only">L2 全文检索（不调 AI）</option><option value="full_rag">L3 智能识字与入账</option></select></label></div>'
    +'</div><div class="tv-row" style="margin-top:10px"><button type="button" class="tv-btn tv-btn-primary" id="bmSubmit">一键批量挂载</button></div>';
   var content=TV.modal('批量挂载 NAS 目录',html);if(!content)return;
   var modal=content.closest?content.closest('.tv-modal'):null;if(modal){modal.style.maxWidth='820px';modal.style.width='94vw'}

@@ -108,20 +108,28 @@ describe('Track 3: backfill-ledger endpoint & AI report finance ACL', () => {
     }
   })
 
-  it('skips kb_only spaces with clear Chinese message and marks eligible both/ledger_inbox files pending', async () => {
+  it('skips non-L3 spaces with clear Chinese message and marks eligible L3 files pending regardless of ingest_mode', async () => {
     const env = await setup()
     try {
-      const resEmpty = await env.req('POST', '/api/spaces/backfill-ledger', env.adminToken, {})
+      const l2SpaceId = Number(
+        env.db
+          .prepare(
+            `INSERT INTO mount_spaces (code, name, host_mount_path, lan_path_prefix, ingest_mode, index_mode, allow_cloud_ocr, enabled, last_scan_at, created_at)
+             VALUES ('l2_docs', '普通文档', '', '', 'both', 'text_only', 0, 1, 0, ?)`,
+          )
+          .run(env.now).lastInsertRowid,
+      )
+      const resEmpty = await env.req('POST', '/api/spaces/backfill-ledger', env.adminToken, { spaceId: l2SpaceId })
       expect(resEmpty.status).toBe(200)
       expect(resEmpty.json.data.spacesProcessed).toBe(0)
-      expect(resEmpty.json.data.skippedKbOnlySpaces).toBeGreaterThanOrEqual(1)
-      expect(resEmpty.json.data.message).toContain('kb_only')
+      expect(resEmpty.json.data.skippedKbOnlySpaces).toBe(1)
+      expect(resEmpty.json.data.message).toContain('L3 智能识字与入账')
 
       const spaceId = Number(
         env.db
           .prepare(
             `INSERT INTO mount_spaces (code, name, host_mount_path, lan_path_prefix, ingest_mode, index_mode, allow_cloud_ocr, enabled, last_scan_at, created_at)
-             VALUES ('fin_box', '财务收件箱', '', '', 'both', 'full_rag', 0, 1, 0, ?)`,
+             VALUES ('fin_box', '财务收件箱', '', '', 'kb_only', 'full_rag', 0, 1, 0, ?)`,
           )
           .run(env.now).lastInsertRowid,
       )

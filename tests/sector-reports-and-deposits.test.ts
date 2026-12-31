@@ -579,7 +579,7 @@ describe('sector reports, deposits, project tracks & KB sync', () => {
       db
         .prepare(
           `INSERT INTO mount_spaces (code, name, host_mount_path, lan_path_prefix, ingest_mode, index_mode, enabled, created_at)
-           VALUES ('nas_both', '总公司资料盘', ?, '', 'both', 'text_only', 1, ?)`,
+           VALUES ('nas_both', '总公司资料盘', ?, '', 'both', 'full_rag', 1, ?)`,
         )
         .run(bothDir, now).lastInsertRowid,
     )

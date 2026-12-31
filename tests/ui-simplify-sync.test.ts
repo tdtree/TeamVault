@@ -164,13 +164,13 @@ describe('ui-simplify-sync · 简化 NAS 空间、预算参数与移除冗余同
     expect(kbSpacesJs).toContain('空间编码（可选，留空自动生成）')
     expect(kbSpacesJs).toContain('if(!payload.code)delete payload.code')
 
-    const advStart = kbSpacesJs.indexOf('高级选项')
+    const advStart = kbSpacesJs.indexOf('允许识字（扫描 PDF 与图片）')
     expect(advStart).toBeGreaterThan(-1)
-    const afterAdv = kbSpacesJs.slice(advStart)
-    for (const id of ['kbSpAutoPromote', 'kbSpAllowImgOcr', 'kbSpAllowOcr']) {
-      expect(afterAdv).toContain(id)
-    }
-    expect(kbSpacesJs).toContain('<details ')
+    expect(kbSpacesJs).toContain('kbSpAllowOcr')
+    expect(kbSpacesJs).not.toContain('kbSpAutoPromote')
+    expect(kbSpacesJs).not.toContain('kbSpAllowImgOcr')
+    expect(kbSpacesJs).toContain('L3 智能识字与入账')
+    expect(kbSpacesJs).not.toContain('高级选项')
   })
 
   it('settings-models 将次要参数折叠进 高级参数（默认自动），发票账龄预警天数已移至提醒与备份页签', () => {
