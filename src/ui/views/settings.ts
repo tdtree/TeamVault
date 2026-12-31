@@ -9,6 +9,7 @@ import { settingsMonitorJs } from './settings-monitor.js'
 import { settingsDeptsJs } from './settings-depts.js'
 import { settingsUserDeptsJs } from './settings-user-depts.js'
 import { settingsRegisterJs } from './settings-register.js'
+import { settingsTabsJs } from './settings-tabs.js'
 
 const settingsCoreJs = String.raw`
 (function(){
@@ -26,18 +27,23 @@ var ST_FLAGS=[['is_admin','管理员'],['can_view_all_quotes','查看全部报�
 
 var ST_HTML='<div class="tv-card" id="stNotice" hidden style="margin-bottom:10px"><b>仅管理员可查看系统设置</b>'
  +'<p class="tv-muted">成员权限、接口密钥、提醒推送与操作审计仅管理员可见；你可以在下方修改自己的登录密码。</p></div>'
- +'<div class="tv-tabs st-admin" id="stTabs" style="margin-bottom:10px">'
- +'<button type="button" class="tv-tab active" data-sttab="general">系统设置</button>'
- +'<button type="button" class="tv-tab" data-sttab="dept">部门板块</button></div>'
- +'<div class="tv-card st-admin" id="stUsersCard" style="margin-bottom:10px">'
+ +'<div class="tv-tabs st-admin" id="stTabs" style="margin-bottom:10px;flex-wrap:wrap">'
+ +'<button type="button" class="tv-tab active" data-sttab="users">成员与权限</button>'
+ +'<button type="button" class="tv-tab" data-sttab="dept">部门板块</button>'
+ +'<button type="button" class="tv-tab" data-sttab="models">模型与识别</button>'
+ +'<button type="button" class="tv-tab" data-sttab="ledger">自动台账</button>'
+ +'<button type="button" class="tv-tab" data-sttab="ops">提醒与备份</button>'
+ +'<button type="button" class="tv-tab" data-sttab="monitor">反馈与审计</button>'
+ +'<button type="button" class="tv-tab" data-sttab="account">账号安全</button></div>'
+ +'<div class="tv-card st-admin" id="stUsersCard" data-sttab-panel="users" style="margin-bottom:10px">'
  +'<div class="tv-row" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><b>成员与权限</b>'
  +'<span class="tv-muted">一屏勾选每个账号可访问的资料空间与 6 项功能开关，保存后立即生效</span><span style="flex:1"></span>'
  +'<button type="button" class="tv-btn tv-btn-primary" id="stUserAdd">+ 新增成员</button></div>'
  +'<div id="stRegPolicyBox" style="margin-top:8px"></div>'
  +'<div style="overflow-x:auto;margin-top:8px"><table class="tv-table"><thead><tr>'
  +'<th>成员</th><th>用户名</th><th>状态</th><th>功能权限</th><th>可访问空间</th><th>操作</th></tr></thead><tbody id="stUserBody"></tbody></table></div></div>'
- +'<div class="tv-card st-admin" id="stAiCard" style="margin-bottom:10px"></div>'
- +'<div class="tv-card st-admin" id="stAiLedgerCard" style="margin-bottom:10px"><b>AI 自动直写正式台账与专用导出目录</b>'
+ +'<div class="tv-card st-admin" id="stAiCard" data-sttab-panel="models" hidden style="margin-bottom:10px"></div>'
+ +'<div class="tv-card st-admin" id="stAiLedgerCard" data-sttab-panel="ledger" hidden style="margin-bottom:10px"><b>AI 自动直写正式台账与专用导出目录</b>'
  +'<p class="tv-muted">开启后，所有来源（对话 / 上传 / NAS 自动扫描）中<b>字段齐全且无重复警告</b>的单据会直接写入正式台账（审计留痕 <code>ai_auto</code>），并自动把 Excel 台账汇总导出到独立专用文件夹 <code>data/ai-ledger/</code>（绝不覆盖任何只读挂载的原文件）。缺项或疑似重复项仍进入待确认。</p>'
  +'<div class="tv-row" style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:8px">'
  +'<label class="tv-row" style="display:inline-flex;gap:6px;align-items:center;cursor:pointer"><input type="checkbox" id="stAiAutoLedger"><span>开启 AI 自动直写正式台账</span></label>'
@@ -46,13 +52,14 @@ var ST_HTML='<div class="tv-card" id="stNotice" hidden style="margin-bottom:10px
  +'<span class="tv-muted" id="stAiLedgerHint"></span></div>'
  +'<div id="stAiLedgerFiles" class="tv-list" style="margin-top:8px"></div>'
  +'<div id="stAiLedgerAcl" style="margin-top:10px"></div></div>'
- +'<div class="tv-card st-admin" id="stRemindCard" style="margin-bottom:10px"><b>到期提醒与数据热备</b>'
- +'<p class="tv-muted">每天到点把到期清单推送到群机器人，并保留最近 14 天自动热备；热备文件已剥离明文密钥。</p>'
+ +'<div class="tv-card st-admin" id="stRemindCard" data-sttab-panel="ops" hidden style="margin-bottom:10px"><b>到期提醒与数据热备</b>'
+ +'<p class="tv-muted">每天到点把到期清单推送到群机器人，配置发票账龄预警天数，并保留最近 14 天自动热备；热备文件已剥离明文密钥。</p>'
  +'<div class="tv-grid" style="display:grid;gap:8px;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));margin-top:8px">'
  +'<label class="tv-row"><span class="tv-muted">群机器人类型</span><select class="tv-select" id="stWhType">'
  +'<option value="none">不推送</option><option value="wecom">企业微信</option><option value="feishu">飞书</option><option value="dingtalk">钉钉</option><option value="custom">自定义</option></select></label>'
  +'<label class="tv-row"><span class="tv-muted">群机器人地址（留空表示不修改）</span><input class="tv-input" id="stWhUrl" type="password" autocomplete="off"><span class="tv-muted" id="stWhHint"></span></label>'
  +'<label class="tv-row"><span class="tv-muted">每日推送时间（0-23 点）</span><input class="tv-input" id="stRemindHour" type="number" min="0" max="23"></label>'
+ +'<label class="tv-row"><span class="tv-muted">发票账龄预警天数</span><input class="tv-input" id="stAgingDays" type="number" min="0"></label>'
  +'</div><div class="tv-row" style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px">'
  +'<button type="button" class="tv-btn tv-btn-primary" id="stSaveRemind">保存提醒配置</button>'
  +'<button type="button" class="tv-btn tv-btn-ghost" id="stTestWebhook">发送测试提醒</button>'
@@ -60,15 +67,16 @@ var ST_HTML='<div class="tv-card" id="stNotice" hidden style="margin-bottom:10px
  +'<div class="tv-muted" id="stWhTestResult" style="margin-top:6px"></div>'
  +'<div class="tv-muted" style="margin-top:10px"><b>最近备份（保留 14 天）</b></div>'
  +'<div id="stBackupList" class="tv-list" style="margin-top:6px"></div></div>'
- +'<div class="tv-card st-admin" id="stFeedbackCard" style="margin-bottom:10px"><b>知识盲区看板</b>'
+ +'<div class="st-admin" data-sttab-panel="monitor" hidden>'
+ +'<div class="tv-card" id="stFeedbackCard" style="margin-bottom:10px"><b>知识盲区看板</b>'
  +'<p class="tv-muted">同事点「没帮助」的提问会汇总到这里，方便补资料或加别名，处理后标记已解决。</p>'
  +'<div id="stFeedbackList" class="tv-list" style="margin-top:6px"></div></div>'
- +'<div class="tv-card st-admin" id="stAuditCard" style="margin-bottom:10px"><b>操作审计</b>'
+ +'<div class="tv-card" id="stAuditCard" style="margin-bottom:10px"><b>操作审计</b>'
  +'<p class="tv-muted">最近 200 条关键操作（确认入账、发票作废、权限修改、热备下载等）。</p>'
  +'<div style="overflow-x:auto;margin-top:6px"><table class="tv-table"><thead><tr>'
- +'<th>时间</th><th>操作人</th><th>动作</th><th>内容</th></tr></thead><tbody id="stAuditBody"></tbody></table></div></div>'
+ +'<th>时间</th><th>操作人</th><th>动作</th><th>内容</th></tr></thead><tbody id="stAuditBody"></tbody></table></div></div></div>'
  +'<div class="tv-card st-admin" id="stDeptPanel" data-sttab-panel="dept" hidden></div>'
- +'<div class="tv-card" id="stPwdCard"><b>修改密码</b>'
+ +'<div class="tv-card" id="stPwdCard" data-sttab-panel="account"><b>修改密码</b>'
  +'<p class="tv-muted">首次登录建议立即修改初始密码；新密码至少 6 位。</p>'
  +'<div class="tv-grid" style="display:grid;gap:8px;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));margin-top:8px">'
  +'<label class="tv-row"><span class="tv-muted">原密码</span><input class="tv-input" id="stPwdOld" type="password" autocomplete="current-password"></label>'
@@ -195,7 +203,10 @@ async function stRender(root){
   var notice=$('#stNotice');
   if(notice){if(admin)notice.setAttribute('hidden','hidden');else notice.removeAttribute('hidden')}
   stWirePassword();
-  if(!admin)return;
+  var pwdCard=$('#stPwdCard',root);
+  if(!admin){if(pwdCard)pwdCard.removeAttribute('hidden');return}
+  if(typeof stResetTabLoads==='function')stResetTabLoads();
+  if(typeof stWireAdmin==='function')stWireAdmin();
   if(typeof sdInit==='function')sdInit(root);
   var addBtn=$('#stUserAdd');
   if(addBtn)addBtn.onclick=function(){stUserModal(null)};
@@ -222,16 +233,10 @@ async function stRender(root){
       });
     }
   };
-  stLoadUsers();
-  if(typeof stLoadRegPolicy==='function')stLoadRegPolicy();
-  stLoadSettings();
-  if(typeof stLoadAiLedger==='function')stLoadAiLedger();
-  stLoadBackups();
-  stLoadFeedback();
-  stLoadAudit();
+  if(typeof stWireTabs==='function')stWireTabs(root);
 }
 
 TV.registerView('settings',{render:function(root){return stRender(root)}});
 `
 
-export const settingsViewJs = [settingsCoreJs, settingsAdminJs, settingsModelsJs, settingsMonitorJs, settingsDeptsJs, settingsUserDeptsJs, settingsRegisterJs, '\n})();\n'].join('\n')
+export const settingsViewJs = [settingsCoreJs, settingsAdminJs, settingsModelsJs, settingsMonitorJs, settingsDeptsJs, settingsUserDeptsJs, settingsRegisterJs, settingsTabsJs, '\n})();\n'].join('\n')

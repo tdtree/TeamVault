@@ -98,6 +98,29 @@ export const FIELD_LABELS: Record<string, string> = {
   requirement_diff: '要求变化对比',
   impact_schedule: '工期影响',
   impact_amount: '费用影响',
+  tx_no: '交易流水号',
+  account_name: '本方账户',
+  direction: '收支方向',
+  counterparty_name: '对方户名',
+  tx_date: '交易日期',
+  summary: '摘要',
+  branch_name: '分公司名称',
+  period_label: '账期标签',
+  calc_rule: '计提规则',
+  receivable_amount: '应收管理费',
+  received_amount: '已收管理费',
+  due_date: '应收日期',
+  person_name: '注册人员姓名',
+  id_card: '身份证号',
+  cert_no: '证书编号',
+  reg_unit: '注册单位',
+  social_security_status: '社保状态',
+  contract_start: '合同开始日期',
+  contract_end: '合同结束日期',
+  continuing_edu_due: '继续教育到期日',
+  cert_name: '证照名称',
+  cert_category: '证照类别',
+  holder_entity: '持证主体',
 }
 
 export function fieldLabel(key: string): string {
@@ -366,6 +389,53 @@ const SCHEMA_BY_TYPE: Record<string, FieldSpec[]> = {
     { key: 'impact_amount', label: '费用影响', kind: 'amount', required: false, aliases: ['impactAmount'] },
     { key: 'note', label: '备注', kind: 'text', required: false },
   ],
+  bank_flow: [
+    { key: 'tx_no', label: '交易流水号', kind: 'text', required: false, aliases: ['txNo'] },
+    { key: 'account_name', label: '本方账户', kind: 'text', required: false, aliases: ['accountName'] },
+    { key: 'direction', label: '收支方向', kind: 'text', required: false, aliases: ['收支', '借贷'] },
+    { key: 'amount', label: '交易金额', kind: 'amount', required: true, aliases: ['tx_amount', 'total_amount'] },
+    { key: 'counterparty_name', label: '对方户名', kind: 'text', required: false, aliases: ['counterpartyName', 'counterparty', 'payer_name', 'payee_name'] },
+    { key: 'tx_date', label: '交易日期', kind: 'date', required: true, aliases: ['txDate', 'date'] },
+    { key: 'summary', label: '摘要', kind: 'text', required: false, aliases: ['用途', '附言'] },
+    { key: 'note', label: '备注', kind: 'text', required: false },
+  ],
+  branch_fee: [
+    { key: 'branch_name', label: '分公司名称', kind: 'text', required: true, aliases: ['branchName'] },
+    { key: 'period_label', label: '账期标签', kind: 'text', required: true, aliases: ['periodLabel', 'period'] },
+    { key: 'contract_id', label: '关联合同ID', kind: 'pos_int', required: false, aliases: ['contractId'] },
+    { key: 'calc_rule', label: '计提规则', kind: 'text', required: false, aliases: ['calcRule'] },
+    { key: 'receivable_amount', label: '应收管理费', kind: 'amount', required: true, aliases: ['receivableAmount', 'amount'] },
+    { key: 'received_amount', label: '已收管理费', kind: 'amount', required: false, aliases: ['receivedAmount'] },
+    { key: 'due_date', label: '应收日期', kind: 'date', required: false, aliases: ['dueDate'] },
+    { key: 'status', label: '状态', kind: 'text', required: false },
+    { key: 'note', label: '备注', kind: 'text', required: false },
+  ],
+  registered_staff: [
+    { key: 'person_name', label: '注册人员姓名', kind: 'text', required: true, aliases: ['personName', 'name'] },
+    { key: 'id_card', label: '身份证号', kind: 'text', required: false, aliases: ['idCard', 'id_card_masked'] },
+    { key: 'specialty', label: '专业方向', kind: 'text', required: false },
+    { key: 'cert_no', label: '证书编号', kind: 'text', required: false, aliases: ['certNo'] },
+    { key: 'reg_unit', label: '注册单位', kind: 'text', required: false, aliases: ['regUnit'] },
+    { key: 'social_security_status', label: '社保状态', kind: 'text', required: false, aliases: ['socialSecurityStatus'] },
+    { key: 'contract_start', label: '合同开始日期', kind: 'date', required: false, aliases: ['contractStart'] },
+    { key: 'contract_end', label: '合同结束日期', kind: 'date', required: false, aliases: ['contractEnd', 'expire_date'] },
+    { key: 'continuing_edu_due', label: '继续教育到期日', kind: 'date', required: false, aliases: ['continuingEduDue'] },
+    { key: 'remind_days', label: '提醒天数', kind: 'pos_int', required: false, aliases: ['remindDays'] },
+    { key: 'status', label: '状态', kind: 'text', required: false },
+    { key: 'note', label: '备注', kind: 'text', required: false },
+  ],
+  company_cert: [
+    { key: 'cert_name', label: '证照名称', kind: 'text', required: true, aliases: ['certName', 'name'] },
+    { key: 'cert_category', label: '证照类别', kind: 'text', required: false, aliases: ['certCategory', 'category'] },
+    { key: 'cert_no', label: '证书编号', kind: 'text', required: false, aliases: ['certNo'] },
+    { key: 'holder_entity', label: '持证主体', kind: 'text', required: false, aliases: ['holderEntity', 'entity_name'] },
+    { key: 'issue_date', label: '发证日期', kind: 'date', required: false, aliases: ['issueDate'] },
+    { key: 'expire_date', label: '到期日期', kind: 'date', required: false, aliases: ['expireDate'] },
+    { key: 'remind_days', label: '提醒天数', kind: 'pos_int', required: false, aliases: ['remindDays'] },
+    { key: 'status', label: '状态', kind: 'text', required: false },
+    { key: 'entity_relation', label: '单位关系', kind: 'text', required: false, aliases: ['entityRelation'] },
+    { key: 'note', label: '备注', kind: 'text', required: false },
+  ],
 }
 
 export function getRequiredFieldKeys(type: string): string[] {
@@ -473,6 +543,13 @@ export function validateDraft(
     }
   }
 
+  // 银行流水：归一化收支方向
+  if (type === 'bank_flow') {
+    const d = textOf(fields.direction).toLowerCase()
+    if (/^(out|支出|支|付款|借|debit|expense|-)$/.test(d)) fields.direction = 'out'
+    else if (/^(in|收入|收|收款|贷|credit|income|\+)$/.test(d)) fields.direction = 'in'
+    else if (!d) fields.direction = 'in'
+  }
   // 发票/收款允许保留 contract_id
   if (type === 'invoice' || type === 'payment') {
     const cid = positiveIntOf(src.contract_id ?? src.contractId)
@@ -626,6 +703,12 @@ export function validateCommit(
       missing.push('contract_id')
       errors.push('委外分包须提供关联合同ID（contract_id）或项目名称（project_name）')
     }
+  }
+  if (type === 'bank_flow') {
+    const d = textOf(fields.direction).toLowerCase()
+    if (/^(out|支出|支|付款|借|debit|expense|-)$/.test(d)) fields.direction = 'out'
+    else if (/^(in|收入|收|收款|贷|credit|income|\+)$/.test(d)) fields.direction = 'in'
+    else if (!d) fields.direction = 'in'
   }
 
   return {

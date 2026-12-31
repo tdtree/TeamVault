@@ -95,7 +95,7 @@ function rpAiBriefingHtml(aiHub){
   }
   if(run && (run.status === 'skipped_no_llm' || run.status === 'failed')){
     var errText = isAdmin
-      ? (esc(run.error_msg || '在线大模型尚未就绪') + ' · <a href="#/settings">前往配置模型</a>')
+      ? (esc(run.error_msg || '在线大模型尚未就绪') + ' · <a href="#/settings?tab=models">前往配置模型</a>')
       : (run.status === 'skipped_no_llm' ? '在线大模型尚未就绪，请联系管理员配置模型' : '最近一次分析更新未完成，请联系管理员排查');
     h += '<div class="tv-card" style="padding:7px 10px;border-color:var(--amber);background:var(--amber-soft);color:var(--amber);font-size:12px">'
       + errText + '</div>';

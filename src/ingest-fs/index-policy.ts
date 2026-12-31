@@ -38,8 +38,10 @@ export const LEDGER_WHITELIST_TAGS = new Set([
   'contracts',
   'invoices',
   'bank_flows',
+  'branch_fees',
   'quotes',
   'company_certs',
+  'registered_staff',
 ])
 
 export const VALID_INDEX_LEVELS = new Set<IndexLevel>(['ignore', 'meta_only', 'text_only', 'full_rag'])

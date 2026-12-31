@@ -125,8 +125,10 @@ function sdDeptModal(dept){
     +'<label class="tv-model-row" style="margin-top:8px"><span class="tv-muted">部门说明</span><input class="tv-input" id="sdFDesc" value="'+esc(d.description||'')+'"></label>'
     +'<label class="tv-row" style="margin-top:8px"><input type="checkbox" id="sdFEnabled"'+(d.enabled!==false?' checked':'')+'> <span>启用该部门板块</span></label>'
     +'<div style="margin-top:10px"><div class="tv-muted">启用的业务插件</div><div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:4px">';
+  var hiddenSelected=[];
   (sdState.plugins||[]).forEach(function(p){
     var on=selected.indexOf(String(p.code))>=0;
+    if(p.hidden===true){if(on)hiddenSelected.push(String(p.code));return}
     html+='<label class="tv-row" style="display:inline-flex;gap:4px;align-items:center;border:1px solid var(--border);border-radius:8px;padding:4px 8px" title="'+esc(p.description||'')+'"><input type="checkbox" data-sd-plugin="'+esc(p.code)+'"'+(on?' checked':'')+'> <span>'+esc(p.name)+'</span></label>';
   });
   html+='</div></div><div style="margin-top:10px"><div class="tv-muted">关联 NAS 资料空间（可选）</div><div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:4px">';
@@ -145,7 +147,7 @@ function sdDeptModal(dept){
     if(!code){TV.toast('请填写部门编码','warn');return}
     if(!name){TV.toast('请填写部门名称','warn');return}
     var enabledEl=$('#sdFEnabled',body);
-    var payload={name:name,icon:val('sdFIcon')||'folder',description:val('sdFDesc'),sortOrder:Number(val('sdFSort')||10),enabled:Boolean(enabledEl&&enabledEl.checked),enabledPlugins:[],nasSpaceIds:[]};
+    var payload={name:name,icon:val('sdFIcon')||'folder',description:val('sdFDesc'),sortOrder:Number(val('sdFSort')||10),enabled:Boolean(enabledEl&&enabledEl.checked),enabledPlugins:hiddenSelected.slice(),nasSpaceIds:[]};
     if(!isEdit)payload.code=code;
     $$('[data-sd-plugin]',body).forEach(function(inp){if(inp.checked)payload.enabledPlugins.push(inp.getAttribute('data-sd-plugin'))});
     $$('[data-sd-space]',body).forEach(function(inp){if(inp.checked)payload.nasSpaceIds.push(Number(inp.getAttribute('data-sd-space')))});
@@ -194,27 +196,6 @@ async function sdUsersModal(dept){
 function sdAfterChange(){
   try{if(typeof TV.refreshDepartments==='function')TV.refreshDepartments()}catch(e){}
 }
-var sdQueryDone=false;
-var sdHashWired=false;
-/* 读取路由参数：tab=dept/depts 直接切到部门板块；action=create 数据加载后自动弹出新建弹窗（只触发一次并温和清理地址） */
-function sdQueryIntent(){
-  var q=(TV.state&&TV.state.query)||{};
-  var tab=String(q.tab||'');
-  if(tab!=='dept'&&tab!=='depts')return '';
-  sdShowTab('dept');
-  if(String(q.action||'')!=='create'||sdQueryDone)return '';
-  sdQueryDone=true;
-  try{if(typeof history!=='undefined'&&history.replaceState)history.replaceState(null,'','#/settings?tab=dept')}catch(e){}
-  return 'create';
-}
-function sdShowTab(name){
-  var tab=name==='dept'?'dept':'general';
-  $$('.tv-card.st-admin').forEach(function(el){
-    var hide=tab==='dept'?(el.id!=='stDeptPanel'):(el.id==='stDeptPanel');
-    if(hide)el.setAttribute('hidden','hidden');else el.removeAttribute('hidden');
-  });
-  $$('#stTabs [data-sttab]').forEach(function(b){b.classList.toggle('active',b.getAttribute('data-sttab')===tab)});
-}
 function sdInit(root){
   if(!isAdmin())return;
   var panel=$('#stDeptPanel',root);
@@ -227,11 +208,6 @@ function sdInit(root){
       +'<div id="sdList" class="tv-list"></div>'
       +'<div id="sdMatrixCard" style="margin-top:14px;padding-top:12px;border-top:1px solid var(--border)"></div>';
   }
-  var tabs=$('#stTabs',root);
-  if(tabs)tabs.onclick=function(ev){
-    var b=ev.target&&ev.target.closest?ev.target.closest('[data-sttab]'):null;
-    if(b)sdShowTab(b.getAttribute('data-sttab'));
-  };
   var add=$('#sdAdd',root);if(add)add.onclick=function(){sdDeptModal(null)};
   var rf=$('#sdRefresh',root);if(rf)rf.onclick=function(){sdLoad()};
   var list=$('#sdList',root);
@@ -252,10 +228,5 @@ function sdInit(root){
       });
     }
   };
-  var intent=sdQueryIntent();
-  if(!intent)sdShowTab('general');
-  var p=sdLoad();
-  if(intent==='create'&&p&&typeof p.then==='function')p.then(function(){sdDeptModal(null)});
-  if(!sdHashWired){sdHashWired=true;window.addEventListener('hashchange',function(){if(TV.state&&TV.state.route==='settings')sdQueryIntent()})}
 }
 `

@@ -285,7 +285,14 @@ export function getContractWorkbook(db: Db, opts: ContractQueryOptions = {}) {
 
   const depAggMap = new Map<
     number,
-    { contract_id: number; deposit_paid: number; deposit_returned: number; deposit_unreturned: number }
+    {
+      contract_id: number
+      deposit_count: number
+      deposit_paid: number
+      deposit_returned: number
+      deposit_unreturned: number
+      deposit_forfeited_count: number
+    }
   >()
   const msAggMap = new Map<
     number,
@@ -296,18 +303,22 @@ export function getContractWorkbook(db: Db, opts: ContractQueryOptions = {}) {
     const depRows = db
       .prepare(
         `SELECT contract_id,
+                COUNT(*) AS deposit_count,
                 ROUND(COALESCE(SUM(paid_amount), 0), 2) AS deposit_paid,
                 ROUND(COALESCE(SUM(returned_amount), 0), 2) AS deposit_returned,
-                ROUND(COALESCE(SUM(CASE WHEN status = 'forfeited' THEN 0 ELSE MAX(0, paid_amount - returned_amount) END), 0), 2) AS deposit_unreturned
+                ROUND(COALESCE(SUM(CASE WHEN status = 'forfeited' THEN 0 ELSE MAX(0, paid_amount - returned_amount) END), 0), 2) AS deposit_unreturned,
+                SUM(CASE WHEN status = 'forfeited' THEN 1 ELSE 0 END) AS deposit_forfeited_count
          FROM contract_deposits
          WHERE contract_id IN (${ph})
          GROUP BY contract_id`,
       )
       .all(...contractIds) as Array<{
       contract_id: number
+      deposit_count: number
       deposit_paid: number
       deposit_returned: number
       deposit_unreturned: number
+      deposit_forfeited_count: number
     }>
     for (const r of depRows) depAggMap.set(Number(r.contract_id), r)
 
@@ -349,9 +360,11 @@ export function getContractWorkbook(db: Db, opts: ContractQueryOptions = {}) {
       subcontract_paid: subPaid,
       subcontract_invoiced: subInv,
       missing_input_invoice: Math.max(0, Math.round((subTotal - subInv) * 100) / 100),
+      deposit_count: Number(dep?.deposit_count ?? 0),
       deposit_paid: Number(dep?.deposit_paid ?? 0),
       deposit_returned: Number(dep?.deposit_returned ?? 0),
       deposit_unreturned: Number(dep?.deposit_unreturned ?? 0),
+      deposit_forfeited_count: Number(dep?.deposit_forfeited_count ?? 0),
       milestone_total_count: Number(ms?.milestone_total_count ?? 0),
       milestone_paid_count: Number(ms?.milestone_paid_count ?? 0),
       next_milestone_stage: ms?.next_milestone_stage ?? '',
@@ -408,17 +421,39 @@ export function getContractWorkbook(db: Db, opts: ContractQueryOptions = {}) {
               ROUND(COALESCE(SUM(unpaid_amount), 0), 2) AS unpaid_amount,
               ROUND(COALESCE(SUM(invoiced_amount), 0), 2) AS invoiced_amount,
               ROUND(COALESCE(SUM(invoiced_unpaid), 0), 2) AS invoiced_unpaid
-       FROM v_contract_progress`,
+       FROM v_contract_progress
+       WHERE COALESCE(exclude_from_finance, 0) = 0`,
     )
     .get() as any
   const subKpi = db
     .prepare(
-      `SELECT ROUND(COALESCE(SUM(subcontract_amount), 0), 2) AS subcontract_amount,
-              ROUND(COALESCE(SUM(paid_amount), 0), 2) AS subcontract_paid,
-              ROUND(COALESCE(SUM(invoiced_amount), 0), 2) AS subcontract_invoiced
-       FROM contract_subcontracts`,
+      `SELECT ROUND(COALESCE(SUM(s.subcontract_amount), 0), 2) AS subcontract_amount,
+              ROUND(COALESCE(SUM(s.paid_amount), 0), 2) AS subcontract_paid,
+              ROUND(COALESCE(SUM(s.invoiced_amount), 0), 2) AS subcontract_invoiced
+       FROM contract_subcontracts s
+       JOIN contracts c ON c.id = s.contract_id
+       WHERE COALESCE(c.exclude_from_finance, 0) = 0`,
     )
     .get() as any
+
+  const excludedCids = new Set<number>(
+    (db.prepare(`SELECT id FROM contracts WHERE COALESCE(exclude_from_finance, 0) = 1`).all() as Array<{ id: number }>).map(
+      (r) => Number(r.id),
+    ),
+  )
+  const kpiDeposits = allDeposits.filter((d) => !d.contract_id || !excludedCids.has(Number(d.contract_id)))
+  const depPaidKpi = Math.round(kpiDeposits.reduce((s, d) => s + Number(d.paid_amount || 0), 0) * 100) / 100
+  const depRetKpi = Math.round(kpiDeposits.reduce((s, d) => s + Number(d.returned_amount || 0), 0) * 100) / 100
+  const depUnretKpi =
+    Math.round(
+      kpiDeposits.reduce(
+        (s, d) => s + (d.status === 'forfeited' ? 0 : Math.max(0, Number(d.paid_amount || 0) - Number(d.returned_amount || 0))),
+        0,
+      ) * 100,
+    ) / 100
+  const depOverdueItems = kpiDeposits.filter((d) => Boolean(d.is_overdue))
+  const depOverdueAmtKpi =
+    Math.round(depOverdueItems.reduce((s, d) => s + Math.max(0, Number(d.unreturned_amount || 0)), 0) * 100) / 100
 
   const subAmt = Number(subKpi?.subcontract_amount ?? 0)
   const subInvAmt = Number(subKpi?.subcontract_invoiced ?? 0)
@@ -440,11 +475,11 @@ export function getContractWorkbook(db: Db, opts: ContractQueryOptions = {}) {
       subcontract_paid: Number(subKpi?.subcontract_paid ?? 0),
       subcontract_invoiced: subInvAmt,
       missing_input_invoice: Math.max(0, Math.round((subAmt - subInvAmt) * 100) / 100),
-      deposit_paid: depositResult.kpis.total_paid,
-      deposit_returned: depositResult.kpis.total_returned,
-      deposit_unreturned: depositResult.kpis.total_unreturned,
-      deposit_overdue_amount: depositResult.kpis.overdue_unreturned_amount,
-      deposit_overdue_count: depositResult.kpis.overdue_count,
+      deposit_paid: depPaidKpi,
+      deposit_returned: depRetKpi,
+      deposit_unreturned: depUnretKpi,
+      deposit_overdue_amount: depOverdueAmtKpi,
+      deposit_overdue_count: depOverdueItems.length,
     },
   }
 }

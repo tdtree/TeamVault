@@ -44,12 +44,13 @@ function rpFinKpisHtml(hub, activeFilter, tab){
   var k = fin.kpis || {};
   var contracts = Array.isArray(fin.contracts) ? fin.contracts : [];
   var deposits = Array.isArray(fin.deposits) ? fin.deposits : [];
-  var cTotal = k.contract_amount != null ? Number(k.contract_amount) : contracts.reduce(function(s,c){ return s + Number(c.total_amount||0); }, 0);
-  var cInv = k.invoiced_amount != null ? Number(k.invoiced_amount) : contracts.reduce(function(s,c){ return s + Number(c.invoiced_amount||0); }, 0);
-  var cPaid = k.paid_amount != null ? Number(k.paid_amount) : contracts.reduce(function(s,c){ return s + Number(c.paid_amount||0); }, 0);
-  var cInvUnpaid = k[KEY_INV_UNPAID] != null ? Number(k[KEY_INV_UNPAID]) : contracts.reduce(function(s,c){ return s + Math.max(0, Number(c.invoiced_amount||0) - Number(c.paid_amount||0)); }, 0);
-  var overMsCnt = contracts.filter(function(c){ return Number(c.overdue_milestone_count||0) > 0; }).length;
-  var subMissCnt = contracts.filter(function(c){ return Number(c.missing_input_invoice||0) > 0; }).length;
+  var acctContracts = contracts.filter(function(c){ return Number(c.exclude_from_finance) !== 1; });
+  var cTotal = k.contract_amount != null ? Number(k.contract_amount) : acctContracts.reduce(function(s,c){ return s + Number(c.total_amount||0); }, 0);
+  var cInv = k.invoiced_amount != null ? Number(k.invoiced_amount) : acctContracts.reduce(function(s,c){ return s + Number(c.invoiced_amount||0); }, 0);
+  var cPaid = k.paid_amount != null ? Number(k.paid_amount) : acctContracts.reduce(function(s,c){ return s + Number(c.paid_amount||0); }, 0);
+  var cInvUnpaid = k[KEY_INV_UNPAID] != null ? Number(k[KEY_INV_UNPAID]) : acctContracts.reduce(function(s,c){ return s + Math.max(0, Number(c.invoiced_amount||0) - Number(c.paid_amount||0)); }, 0);
+  var overMsCnt = acctContracts.filter(function(c){ return Number(c.overdue_milestone_count||0) > 0; }).length;
+  var subMissCnt = acctContracts.filter(function(c){ return Number(c.missing_input_invoice||0) > 0; }).length;
   var depUnret = k.deposit_unreturned != null ? Number(k.deposit_unreturned) : (k.deposit_unreturned_amount != null ? Number(k.deposit_unreturned_amount) : deposits.reduce(function(s,d){ return s + rpDepUnret(d); }, 0));
   var depOverCnt = k.deposit_overdue_count != null ? Number(k.deposit_overdue_count) : deposits.filter(rpIsOverdueDeposit).length;
   function pill(fKey, label, val, cls){
@@ -95,11 +96,27 @@ function rpFilterContracts(rows, filter, deposits){
     return true;
   });
 }
+function rpContractDepositCellHtml(c, depInfo){
+  var cnt = depInfo.count || Number(c.deposit_count || 0);
+  var paid = depInfo.paid || Number(c.deposit_paid || 0);
+  var ret = depInfo.returned || Number(c.deposit_returned || 0);
+  var unret = depInfo.unret != null ? depInfo.unret : Number(c.deposit_unreturned || c.deposit_unreturned_amount || c.unreturned_deposit_amount || 0);
+  var forfeited = depInfo.forfeited || Number(c.deposit_forfeited_count || 0);
+  if(cnt <= 0 && paid <= 0 && unret <= 0) return '<span class="tv-muted">无</span>';
+  var badge = unret > 0.01 ? (depInfo.over ? '<span class="tv-badge red">超期未退</span>' : '<span class="tv-badge amber">未退</span>')
+    : (forfeited > 0 && ret <= 0.01 ? '<span class="tv-badge red">已扣除</span>' : '<span class="tv-badge green">已退清</span>');
+  return '<div>' + rpMoney(paid || unret) + ' ' + badge + '</div>'
+    + (unret > 0.01 ? ('<div class="tv-muted" style="font-size:10.5px">未退 ' + rpMoney(unret) + '</div>') : '');
+}
 function rpFinContractsHtml(rows, filter, activeId, deposits){
   var depMap = {};
   (Array.isArray(deposits) ? deposits : []).forEach(function(d){
     var cid = Number(d.contract_id || 0); if(!cid) return;
-    depMap[cid] = (depMap[cid] || 0) + rpDepUnret(d);
+    if(!depMap[cid]) depMap[cid] = { count:0, paid:0, returned:0, unret:0, forfeited:0, over:false };
+    var di = depMap[cid];
+    di.count++; di.paid += rpDepPaid(d); di.returned += Number(d.returned_amount || 0); di.unret += rpDepUnret(d);
+    if(d.status === 'forfeited') di.forfeited++;
+    if(rpIsOverdueDeposit(d)) di.over = true;
   });
   var list = rpFilterContracts(rows, filter, deposits);
   var tk = 'rp_fin_c';
@@ -112,7 +129,7 @@ function rpFinContractsHtml(rows, filter, activeId, deposits){
     paid: { type:'num', get:function(c){ return Number(c.paid_amount || 0); } },
     unpaid: { type:'num', get:function(c){ return Number(c.unpaid_amount || 0); } },
     sub: { type:'num', get:function(c){ return Number(c.subcontract_amount || 0); } },
-    dep: { type:'num', get:function(c){ return depMap[Number(c.id)] != null ? depMap[Number(c.id)] : Number(c.deposit_unreturned || c.deposit_unreturned_amount || c.unreturned_deposit_amount || 0); } },
+    dep: { type:'num', get:function(c){ var di = depMap[Number(c.id)]; return di ? di.unret : Number(c.deposit_unreturned || c.deposit_unreturned_amount || c.unreturned_deposit_amount || 0); } },
     status: { type:'text', get:function(c){ return (RP_CT_ST[c.status] && RP_CT_ST[c.status][1]) || c.status || ''; } },
     _latest: { type:'date', get:function(c){ return c.sign_date || ''; } }
   };
@@ -123,7 +140,7 @@ function rpFinContractsHtml(rows, filter, activeId, deposits){
     + th('total', '合同金额', 'num tv-col-sep') + th('progress', '付款节点进度')
     + th('invoiced', '已开票', 'num tv-col-sep') + th('paid', '已收款', 'num') + th('unpaid', '未收尾款', 'num')
     + th('sub', '分包总额', 'num tv-col-sep') + '<th class="num">分包受票 / 缺票</th>'
-    + th('dep', '未退保证金', 'num tv-col-sep')
+    + th('dep', '保证金 / 状态', 'num tv-col-sep')
     + th('status', '状态 / 原件', 'tv-col-sep') + '</tr></thead><tbody>';
   if(!list.length){
     return h + '<tr><td colspan="11" class="tv-muted" style="text-align:center;padding:18px">当前筛选下暂无合同财务记录。</td></tr></tbody></table>';
@@ -138,12 +155,13 @@ function rpFinContractsHtml(rows, filter, activeId, deposits){
     var subInv = Number(c.subcontract_invoiced || c.subcontract_invoiced_amount || 0);
     var subMiss = Math.max(0, subAmt - subInv);
     var missFlag = Number(c.missing_input_invoice || 0) > 0 || subMiss > 0.01;
-    var depUnret = depMap[Number(c.id)] != null ? depMap[Number(c.id)] : Number(c.deposit_unreturned || c.deposit_unreturned_amount || c.unreturned_deposit_amount || 0);
+    var depInfo = depMap[Number(c.id)] || { count:0, paid:0, returned:0, unret:Number(c.deposit_unreturned || c.deposit_unreturned_amount || c.unreturned_deposit_amount || 0), forfeited:0, over:false };
+    var isExcl = Number(c.exclude_from_finance) === 1;
     var st = RP_CT_ST[c.status] || ['blue', c.status || '履约中'];
     var titleText = (c.project_name || c.contract_no || ('合同 #' + c.id)) + (c.contract_no && c.project_name ? (' [' + c.contract_no + ']') : '');
     var msText = msTotal > 0 ? (msPaid + '/' + msTotal + '节点') : (p + '%');
-    h += '<tr class="tv-wb-row-click' + (sel ? ' selected' : '') + '" data-rp-cid="' + esc(c.id) + '">'
-      + '<td class="tv-sticky-col">' + TV.fitTextHtml(titleText, { bold:true, maxW:240 }) + (over > 0 ? ('<span class="tv-badge red" style="margin-top:1px">逾期' + over + '</span>') : '') + '</td>'
+    h += '<tr class="tv-wb-row-click' + (sel ? ' selected' : '') + '" data-rp-cid="' + esc(c.id) + '"' + (isExcl ? ' style="opacity:.72"' : '') + '>'
+      + '<td class="tv-sticky-col">' + TV.fitTextHtml(titleText, { bold:true, maxW:240 }) + (isExcl ? ' <span class="tv-badge">仅展示</span>' : '') + (over > 0 && !isExcl ? ('<span class="tv-badge red" style="margin-top:1px">逾期' + over + '</span>') : '') + '</td>'
       + '<td>' + TV.fitTextHtml(c.customer_name, { maxW:190, muted:true }) + '</td>'
       + '<td class="num tv-col-sep">' + rpMoney(c.total_amount) + '</td>'
       + '<td style="min-width:118px"><div class="tv-row" style="gap:5px;flex-wrap:nowrap"><div class="tv-wb-bar-mini" style="flex:1;min-width:52px"><span style="width:' + p + '%"></span></div><span class="tv-num" style="font-size:11px">' + esc(msText) + '</span></div></td>'
@@ -152,7 +170,7 @@ function rpFinContractsHtml(rows, filter, activeId, deposits){
       + '<td class="num" style="color:var(--amber)">' + rpMoney(c.unpaid_amount) + '</td>'
       + '<td class="num tv-col-sep">' + (subAmt > 0 ? rpMoney(subAmt) : '<span class="tv-muted">-</span>') + '</td>'
       + '<td class="num">' + (subAmt > 0 ? (rpMoney(subInv) + (missFlag ? (' <span class="tv-badge amber">缺' + rpCompactMoney(subMiss) + '</span>') : ' <span class="tv-badge green">齐</span>')) : '<span class="tv-muted">-</span>') + '</td>'
-      + '<td class="num tv-col-sep">' + (depUnret > 0.01 ? ('<b style="color:var(--amber)">' + rpMoney(depUnret) + '</b>') : '<span class="tv-muted">-</span>') + '</td>'
+      + '<td class="num tv-col-sep">' + rpContractDepositCellHtml(c, depInfo) + '</td>'
       + '<td class="tv-col-sep" style="white-space:nowrap"><span class="tv-badge ' + st[0] + '">' + esc(st[1]) + '</span> '
       + (rpIsPreviewableRef(c.source_ref) ? ('<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-preview-open="' + esc(c.source_ref) + '" data-preview-title="合同原件">原件</button>') : '')
       + '</td></tr>';

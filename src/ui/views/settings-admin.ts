@@ -27,6 +27,7 @@ function stFillSettings(s){
   if(typeof stFillAiFields==='function')stFillAiFields(s);
   var set=function(id,val){var el=$('#'+id);if(el)el.value=val==null?'':String(val)};
   set('stRemindHour',s.remind_hour!=null?s.remind_hour:9);
+  set('stAgingDays',s[K_AGING]!=null?s[K_AGING]:60);
   set('stWhType',s.webhook_type||'none');
   var whEl=$('#stWhUrl');
   if(whEl){whEl.value='';whEl.placeholder=s.webhook_url_set?(s.webhook_url_masked||'已保存'):'尚未设置'}
@@ -58,11 +59,21 @@ async function stSaveRemind(){
   var btn=$('#stSaveRemind');if(!btn)return;
   var typeEl=$('#stWhType');
   var hourEl=$('#stRemindHour');
+  var agingEl=$('#stAgingDays');
   var urlEl=$('#stWhUrl');
   var payload={webhook_type:typeEl?String(typeEl.value||'none'):'none',remind_hour:Number(hourEl?hourEl.value:9)};
   if(!isFinite(payload.remind_hour)||payload.remind_hour<0||payload.remind_hour>23){
     TV.toast('每日推送时间应在 0 到 23 点之间','warn');
     return;
+  }
+  if(agingEl){
+    var agingRaw=String(agingEl.value||'').trim();
+    var agingNum=agingRaw===''?60:Number(agingRaw);
+    if(!isFinite(agingNum)||agingNum<0){
+      TV.toast('发票账龄预警天数需为不小于 0 的数字','warn');
+      return;
+    }
+    payload[K_AGING]=Math.floor(agingNum);
   }
   var whUrl=urlEl?String(urlEl.value||'').trim():'';
   if(whUrl)payload['webhook_url']=whUrl;
@@ -208,23 +219,53 @@ async function stExportAiLedgerNow(btn){
   if(btn){btn.disabled=false;btn.textContent='立即刷新导出 Excel'}
 }
 
+async function stBackfillLedgerNow(btn){
+  var box=$('#stBackfillResult');
+  if(btn){btn.disabled=true;btn.textContent='补提中…'}
+  try{
+    var res=await TV.api('POST','/api/spaces/backfill-ledger',{});
+    res=res||{};
+    var msg=String(res.message||('已扫描 '+(res.scanned||0)+' 份，排队 '+(res.queued||0)+' 份，跳过 '+(res.skipped||0)+' 份'));
+    if(box)box.textContent=msg;
+    TV.toast(msg,(res.queued||0)>0?'ok':'warn');
+  }catch(e){
+    var em=(e&&e.message)||'补提失败，请重试';
+    if(box)box.textContent=em;
+    TV.toast(em,'err');
+  }
+  if(btn){btn.disabled=false;btn.textContent='补提存量挂载文件'}
+}
+function stEnsureBackfillButton(){
+  var exp=$('#stExportAiLedger');
+  if(!exp||$('#stBackfillLedger'))return;
+  var btn=document.createElement('button');
+  btn.type='button';btn.className='tv-btn tv-btn-ghost tv-btn-sm';btn.id='stBackfillLedger';
+  btn.textContent='补提存量挂载文件';
+  btn.onclick=function(){stBackfillLedgerNow(btn)};
+  exp.parentNode.insertBefore(btn,exp.nextSibling);
+  var res=document.createElement('div');
+  res.id='stBackfillResult';res.className='tv-muted';res.style.marginTop='6px';
+  exp.parentNode.parentNode.insertBefore(res,exp.parentNode.nextSibling);
+}
 function stWireAdmin(){
   if(typeof stWireAi==='function')stWireAi();
   var saveRemind=$('#stSaveRemind');if(saveRemind)saveRemind.onclick=function(){stSaveRemind()};
   var tWh=$('#stTestWebhook');if(tWh)tWh.onclick=function(){stRunTest('webhook',tWh)};
   var sAi=$('#stSaveAiLedger');if(sAi)sAi.onclick=function(){stSaveAiLedger(sAi)};
   var eAi=$('#stExportAiLedger');if(eAi)eAi.onclick=function(){stExportAiLedgerNow(eAi)};
+  stEnsureBackfillButton();
 }
 
 async function stLoadSettings(){
-  stWireAdmin();
   try{
     var s=await TV.api('GET','/api/settings');
     stState.settings=s||{};
     stFillSettings(stState.settings);
+    return stState.settings;
   }catch(e){
     var info=$('#stBudgetInfo');
     if(info)info.textContent='设置加载失败：'+(e.message||'请检查管理员权限');
+    throw e;
   }
 }
 `

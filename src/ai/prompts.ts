@@ -28,7 +28,7 @@ function resolveToday(today?: string): string {
 export const EXTRACTION_SYSTEM = `你是企业台账信息抽取助手。严格按以下规则执行：
 1. 只输出一个 JSON 对象，禁止输出 Markdown 代码块、解释或任何其他文字。
 2. JSON 结构固定为：
-{"record_type":"contract|invoice|payment|quote|expiration|deposit|subcontract|project_track|project_change|custom|none","custom_category_name":"仅custom时填短中文分类名","category":"业务子分类(可选)","confidence":0到1之间的小数,"summary":"一句话中文摘要","fields":{...},"line_items":[{"name":"项次名称","qty":null,"unit":"","unit_price":null,"amount":null,"spec":"说明"}],"extra_fields":{"任意项次名":"对应内容"},"note":"重要补充与无法归类的原文信息"}
+{"record_type":"contract|invoice|payment|quote|expiration|deposit|subcontract|project_track|project_change|bank_flow|branch_fee|registered_staff|company_cert|custom|none","custom_category_name":"仅custom时填短中文分类名","category":"业务子分类(可选)","confidence":0到1之间的小数,"summary":"一句话中文摘要","fields":{...},"line_items":[{"name":"项次名称","qty":null,"unit":"","unit_price":null,"amount":null,"spec":"说明"}],"extra_fields":{"任意项次名":"对应内容"},"note":"重要补充与无法归类的原文信息"}
 3. 金额、日期、编号、公司/人名必须逐字来自原文，禁止编造；原文未出现的必填字段设为 null，不要因为个别字段缺失就丢弃整条记录或改写为 "none"。
 4. 金额规则：
    - 出现总金额（如 "18300"、"1.83万"、"18,300元"、"一万八千三"）时，换算为纯数字填入 amount / total_amount。
@@ -59,6 +59,10 @@ export const EXTRACTION_SYSTEM = `你是企业台账信息抽取助手。严格�
    - subcontract（委外分包）: contract_id? / project_name? / vendor_name / specialty? / subcontract_amount / paid_amount? / invoiced_amount? / note?
    - project_track（项目概况与跟进）: project_name / client_name? / lead_owner? / stage? / progress_pct? / overview? / client_requirements? / staffing_plan? / next_milestone? / note?
    - project_change（项目设计/甲方变更）: project_name / change_no? / change_date? / initiator? / change_summary / requirement_diff? / impact_schedule? / impact_amount? / note?
+   - bank_flow（银行流水）: tx_no? / account_name? / direction(in|out) / amount / counterparty_name? / tx_date / summary? / note?
+   - branch_fee（分公司管理费）: branch_name / period_label / calc_rule? / receivable_amount / received_amount? / due_date? / status?(unpaid|partial|paid|waived) / note?
+   - registered_staff（注册人员）: person_name / id_card? / specialty? / cert_no? / reg_unit? / social_security_status? / contract_start? / contract_end? / continuing_edu_due? / remind_days? / status?(active|renewing|inactive) / note?
+   - company_cert（企业证照）: cert_name / cert_category? / cert_no? / holder_entity? / issue_date? / expire_date? / remind_days? / status?(active|renewing|expired|archived) / note?
    - custom（动态分类记录）: title / counterparty? / amount? / record_date? / category? / note?`
 
 export interface ExtractionPromptInput {

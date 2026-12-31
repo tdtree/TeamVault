@@ -42,6 +42,7 @@ import {
   shouldSkipPoisonFile,
 } from './job-queue.js'
 import { markFileOutOfScope, restoreFileInScope } from './rag-retention.js'
+import { autoTagFiles } from '../ledger/file-tagger.js'
 import { autoSyncSectorReportsAfterScan } from '../ledger/sector-reports.js'
 import {
   parseBufferToMarkdown,
@@ -1474,6 +1475,11 @@ async function runScanSpace(
     if (!onlyRelRaw && hasWorkerBinary()) {
       await scanSpaceWithWorker(db, space, rootReal, opts, nowMs, result, myOwner)
       markLastScanAt()
+      try {
+        autoTagFiles(db, { spaceId, now: nowMs })
+      } catch (err: any) {
+        console.warn(`[auto-tag] 空间 #${spaceId} 自动打标失败：${String(err?.message ?? err)}`)
+      }
       if (result.indexed > 0) {
         await autoSyncSectorReportsAfterScan(db, { spaceId })
       }
@@ -2214,6 +2220,13 @@ async function runScanSpace(
         }
       }
       markLastScanAt()
+    }
+    if (!onlyRelRaw || result.indexed > 0) {
+      try {
+        autoTagFiles(db, { spaceId, now: nowMs })
+      } catch (err: any) {
+        console.warn(`[auto-tag] 空间 #${spaceId} 自动打标失败：${String(err?.message ?? err)}`)
+      }
     }
     if (result.indexed > 0) {
       await autoSyncSectorReportsAfterScan(db, { spaceId })

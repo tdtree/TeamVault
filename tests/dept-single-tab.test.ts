@@ -251,7 +251,7 @@ describe('dept-single-tab · deptTabList 与单 Sheet 传参', () => {
     fin.clickTab('deposits')
     expect(fin.reportCalls.slice(1)).toEqual([
       { deptId: 10, opts: { deptId: 10, singleSheet: true, defaultTab: 'fin_contracts', allowedTabs: ['fin_contracts'] } },
-      { deptId: 10, opts: { deptId: 10, singleSheet: true, defaultTab: 'fin_details', allowedTabs: ['fin_details'] } },
+      { deptId: 10, opts: { deptId: 10, singleSheet: true, defaultTab: 'fin_details', allowedTabs: ['fin_details'], defaultFinSub: 'invoices' } },
       { deptId: 10, opts: { deptId: 10, singleSheet: true, defaultTab: 'fin_deposits', allowedTabs: ['fin_deposits'] } },
     ])
 

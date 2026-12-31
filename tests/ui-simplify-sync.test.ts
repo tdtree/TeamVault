@@ -10,6 +10,7 @@ import type { ApiContext, Router } from '../src/server/http.js'
 import { kbViewJs } from '../src/ui/views/kb.js'
 import { kbSpacesJs } from '../src/ui/views/kb-spaces.js'
 import { kbBatchMountJs } from '../src/ui/views/kb-batch-mount.js'
+import { settingsViewJs } from '../src/ui/views/settings.js'
 import { settingsModelsJs } from '../src/ui/views/settings-models.js'
 import { deptViewJs } from '../src/ui/views/dept.js'
 import { reportsViewJs } from '../src/ui/views/reports.js'
@@ -172,7 +173,7 @@ describe('ui-simplify-sync · 简化 NAS 空间、预算参数与移除冗余同
     expect(kbSpacesJs).toContain('<details ')
   })
 
-  it('settings-models 将次要参数折叠进 高级参数（默认自动），发票账龄预警天数保持可见', () => {
+  it('settings-models 将次要参数折叠进 高级参数（默认自动），发票账龄预警天数已移至提醒与备份页签', () => {
     const foldIdx = settingsModelsJs.indexOf('<details ')
     const summaryIdx = settingsModelsJs.indexOf('高级参数（默认自动）')
     const foldEndIdx = settingsModelsJs.indexOf('</details>', foldIdx)
@@ -186,13 +187,24 @@ describe('ui-simplify-sync · 简化 NAS 空间、预算参数与移除冗余同
 
     expect(beforeFold).toContain('stMpMount')
     expect(beforeFold).toContain('stBindMount')
-    expect(beforeFold).toContain('stAgingDays')
+    expect(beforeFold).not.toContain('stAgingDays')
     expect(afterFold).toContain('stSaveBudget')
 
     for (const id of ['stSimilarity', 'stMaxPages', 'stDailyBudget', 'stMaxIngest', 'stOcrConc', 'stScanMin']) {
       expect(insideFold, `${id} 应在折叠的高级参数内`).toContain(id)
     }
     expect(insideFold).not.toContain('stAgingDays')
+    expect(afterFold).not.toContain('payload[K_AGING]')
+
+    const remindIdx = settingsViewJs.indexOf('id="stRemindCard"')
+    const remindEnd = settingsViewJs.indexOf('id="stBackupList"', remindIdx)
+    expect(remindIdx).toBeGreaterThan(-1)
+    expect(remindEnd).toBeGreaterThan(remindIdx)
+    const remindCard = settingsViewJs.slice(remindIdx, remindEnd)
+    expect(remindCard).toContain('data-sttab-panel="ops"')
+    expect(remindCard).toContain('id="stAgingDays"')
+    expect(settingsViewJs).toContain('stSaveRemind')
+    expect(settingsViewJs).toContain('payload[K_AGING]=Math.floor(agingNum)')
   })
 
   it('dept / reports 移除手动同步按钮并更新自动同步说明', () => {

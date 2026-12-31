@@ -204,6 +204,7 @@ CREATE TABLE IF NOT EXISTS contracts (
   total_amount REAL NOT NULL,
   sign_date TEXT NOT NULL DEFAULT '',
   status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','completed','terminated')),
+  exclude_from_finance INTEGER NOT NULL DEFAULT 0,
   source_ref TEXT NOT NULL DEFAULT '',
   file_hash TEXT NOT NULL DEFAULT '',
   note TEXT NOT NULL DEFAULT '',
@@ -264,7 +265,7 @@ CREATE INDEX IF NOT EXISTS idx_payments_contract ON payments(contract_id);
 CREATE VIEW IF NOT EXISTS v_contract_progress AS
 SELECT
   c.id, c.contract_no, c.customer_name, c.project_name, c.signing_entity,
-  c.total_amount, c.sign_date, c.status, c.source_ref, c.note,
+  c.total_amount, c.sign_date, c.status, c.exclude_from_finance, c.source_ref, c.note,
   ROUND(COALESCE((SELECT SUM(i.amount) FROM invoices i WHERE i.contract_id = c.id AND i.status != 'voided'), 0), 2) AS invoiced_amount,
   ROUND(COALESCE((SELECT SUM(p.amount) FROM payments p WHERE p.contract_id = c.id), 0), 2) AS paid_amount,
   ROUND(c.total_amount - COALESCE((SELECT SUM(p.amount) FROM payments p WHERE p.contract_id = c.id), 0), 2) AS unpaid_amount,
@@ -292,7 +293,7 @@ CREATE TABLE IF NOT EXISTS pending_drafts (
   file_hash TEXT NOT NULL DEFAULT '',
   business_fp TEXT NOT NULL DEFAULT '',
   duplicate_warning TEXT NOT NULL DEFAULT '',
-  record_type TEXT NOT NULL CHECK(record_type IN ('contract','invoice','payment','quote','expiration','kb_doc','custom','deposit','subcontract','project_track','project_change')),
+  record_type TEXT NOT NULL CHECK(record_type IN ('contract','invoice','payment','quote','expiration','kb_doc','custom','deposit','subcontract','project_track','project_change','bank_flow','branch_fee','registered_staff','company_cert')),
   summary TEXT NOT NULL,
   fields_json TEXT NOT NULL,
   candidates_json TEXT NOT NULL DEFAULT '[]',
@@ -908,6 +909,7 @@ CREATE TABLE IF NOT EXISTS ai_report_boards (
   sort_order INTEGER NOT NULL DEFAULT 50,
   origin TEXT NOT NULL DEFAULT 'ai_auto' CHECK(origin IN ('ai_auto','ai_prompt','manual')),
   pinned INTEGER NOT NULL DEFAULT 0,
+  require_finance INTEGER NOT NULL DEFAULT 0,
   status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','archived')),
   created_by TEXT NOT NULL DEFAULT 'system',
   created_at INTEGER NOT NULL,
@@ -1188,7 +1190,11 @@ function ensurePendingDraftsAllowsCustom(db: Db): void {
       row.sql.includes("'deposit'") &&
       row.sql.includes("'subcontract'") &&
       row.sql.includes("'project_track'") &&
-      row.sql.includes("'project_change'"))
+      row.sql.includes("'project_change'") &&
+      row.sql.includes("'bank_flow'") &&
+      row.sql.includes("'branch_fee'") &&
+      row.sql.includes("'registered_staff'") &&
+      row.sql.includes("'company_cert'"))
   ) {
     return
   }
@@ -1205,7 +1211,7 @@ function ensurePendingDraftsAllowsCustom(db: Db): void {
           file_hash TEXT NOT NULL DEFAULT '',
           business_fp TEXT NOT NULL DEFAULT '',
           duplicate_warning TEXT NOT NULL DEFAULT '',
-          record_type TEXT NOT NULL CHECK(record_type IN ('contract','invoice','payment','quote','expiration','kb_doc','custom','deposit','subcontract','project_track','project_change')),
+          record_type TEXT NOT NULL CHECK(record_type IN ('contract','invoice','payment','quote','expiration','kb_doc','custom','deposit','subcontract','project_track','project_change','bank_flow','branch_fee','registered_staff','company_cert')),
           summary TEXT NOT NULL,
           fields_json TEXT NOT NULL,
           candidates_json TEXT NOT NULL DEFAULT '[]',
@@ -1458,6 +1464,35 @@ export function initSchema(db: Db, now: number = Date.now()): void {
   ensureColumns(db, 'registered_staff', VERSION_CHAIN_MIGRATE_COLUMNS)
   ensureColumns(db, 'quotes', FLEX_META_MIGRATE_COLUMNS)
   ensureColumns(db, 'contracts', FLEX_META_MIGRATE_COLUMNS)
+  ensureColumns(db, 'contracts', [['exclude_from_finance', `INTEGER NOT NULL DEFAULT 0`]])
+  ensureColumns(db, 'ai_report_boards', [['require_finance', `INTEGER NOT NULL DEFAULT 0`]])
+  const vpRow = db
+    .prepare(`SELECT sql FROM sqlite_master WHERE type = 'view' AND name = 'v_contract_progress'`)
+    .get() as { sql?: string } | undefined
+  if (!vpRow?.sql || !vpRow.sql.includes('exclude_from_finance')) {
+    db.exec(`DROP VIEW IF EXISTS v_contract_progress;
+CREATE VIEW v_contract_progress AS
+SELECT
+  c.id, c.contract_no, c.customer_name, c.project_name, c.signing_entity,
+  c.total_amount, c.sign_date, c.status, c.exclude_from_finance, c.source_ref, c.note,
+  ROUND(COALESCE((SELECT SUM(i.amount) FROM invoices i WHERE i.contract_id = c.id AND i.status != 'voided'), 0), 2) AS invoiced_amount,
+  ROUND(COALESCE((SELECT SUM(p.amount) FROM payments p WHERE p.contract_id = c.id), 0), 2) AS paid_amount,
+  ROUND(c.total_amount - COALESCE((SELECT SUM(p.amount) FROM payments p WHERE p.contract_id = c.id), 0), 2) AS unpaid_amount,
+  ROUND(COALESCE((SELECT SUM(i.amount) FROM invoices i WHERE i.contract_id = c.id AND i.status != 'voided'), 0)
+      - COALESCE((SELECT SUM(p.amount) FROM payments p WHERE p.contract_id = c.id), 0), 2) AS invoiced_unpaid,
+  CASE WHEN c.total_amount > 0
+    THEN ROUND(COALESCE((SELECT SUM(p.amount) FROM payments p WHERE p.contract_id = c.id), 0) * 100.0 / c.total_amount, 1)
+    ELSE 0 END AS paid_percent,
+  CASE WHEN c.total_amount > 0
+    THEN ROUND(COALESCE((SELECT SUM(i.amount) FROM invoices i WHERE i.contract_id = c.id AND i.status != 'voided'), 0) * 100.0 / c.total_amount, 1)
+    ELSE 0 END AS invoiced_percent,
+  (SELECT COUNT(*) FROM contract_milestones m
+   WHERE m.contract_id = c.id AND m.status = 'pending'
+     AND m.due_date != '' AND m.due_date < date('now','localtime')) AS overdue_milestone_count,
+  COALESCE((SELECT CAST(julianday('now','localtime') - julianday(MIN(i.issue_date)) AS INTEGER)
+   FROM invoices i WHERE i.contract_id = c.id AND i.status = 'valid'), 0) AS oldest_invoice_days
+FROM contracts c;`)
+  }
   ensureColumns(db, 'invoices', FLEX_META_MIGRATE_COLUMNS)
   ensureColumns(db, 'payments', FLEX_META_MIGRATE_COLUMNS)
   ensureColumns(db, 'expirations', [

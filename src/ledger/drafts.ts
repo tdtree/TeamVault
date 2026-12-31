@@ -2,12 +2,15 @@ import { createHash } from 'node:crypto'
 import type { Db } from './db.js'
 import { getManualPublicSpace, writeAuditLog } from './db.js'
 import { assertCanConfirm, computeBusinessFp, detectDuplicate, type DupResult } from './dedup.js'
-import { learnAlias } from './matcher.js'
+import { learnAlias, scoreContractsForRecord } from './matcher.js'
 import { validateCommit } from '../ai/draft-validator.js'
 import { createCustomRecord, normalizeExtraFields, normalizeLineItems } from './custom-records.js'
 import { createDeposit } from './deposits.js'
 import { createProjectChange, upsertProjectTrack } from './project-tracks.js'
 import { createSubcontract } from './workbook.js'
+import { importBankFlows } from './bank-flows.js'
+import { createBranchFee } from './branch-fees.js'
+import { createCompanyCert, createRegisteredStaff } from './certs-staff.js'
 
 export { validateCommit }
 import type {
@@ -32,6 +35,10 @@ export const DRAFT_RECORD_TYPES: DraftRecordType[] = [
   'subcontract',
   'project_track',
   'project_change',
+  'bank_flow' as DraftRecordType,
+  'branch_fee' as DraftRecordType,
+  'registered_staff' as DraftRecordType,
+  'company_cert' as DraftRecordType,
 ]
 export const DRAFT_SOURCE_ORIGINS: DraftSourceOrigin[] = ['chat', 'upload', 'nas_auto']
 export const UNDO_WINDOW_MS = 10_000
@@ -49,6 +56,10 @@ const DELETE_RECORD_SQL: Record<string, string> = {
   subcontract: `DELETE FROM contract_subcontracts WHERE id = ?`,
   project_track: `DELETE FROM project_tracks WHERE id = ?`,
   project_change: `DELETE FROM project_changes WHERE id = ?`,
+  bank_flow: `DELETE FROM bank_transactions WHERE id = ?`,
+  branch_fee: `DELETE FROM branch_management_fees WHERE id = ?`,
+  registered_staff: `DELETE FROM registered_staff WHERE id = ?`,
+  company_cert: `DELETE FROM company_certs WHERE id = ?`,
 }
 
 const RECORD_TYPE_LABEL: Record<string, string> = {
@@ -63,6 +74,10 @@ const RECORD_TYPE_LABEL: Record<string, string> = {
   subcontract: '委外分包',
   project_track: '项目跟进',
   project_change: '项目变更',
+  bank_flow: '银行流水',
+  branch_fee: '分公司管理费',
+  registered_staff: '注册人员',
+  company_cert: '企业证照',
 }
 
 // ==================== 字段读取与校验 ====================
@@ -685,11 +700,34 @@ export function confirmDraft(
         break
       }
       case 'deposit': {
+        let contractId = resolveContractId(db, merged, draft, opts.overrideContractId)
+        if (!contractId && opts.overrideContractId !== null) {
+          const pname = optionalText(merged, 'project_name')
+          if (pname) {
+            const hits = db
+              .prepare(`SELECT id FROM contracts WHERE project_name = ? ORDER BY id DESC LIMIT 2`)
+              .all(pname) as Array<{ id: number }>
+            if (hits.length === 1) contractId = Number(hits[0].id)
+          }
+          if (!contractId) {
+            const matched = scoreContractsForRecord(db, {
+              record_type: 'invoice',
+              fields: {
+                ...merged,
+                customer_name: merged.customer_name || merged.payee_name,
+                amount: merged.amount ?? merged.paid_amount,
+              },
+            })
+            if (matched.auto_selected && matched.suggested_contract_id !== null) {
+              contractId = matched.suggested_contract_id
+            }
+          }
+        }
         const created = createDeposit(
           db,
           {
             ...merged,
-            contract_id: resolveContractId(db, merged, draft, opts.overrideContractId),
+            contract_id: contractId,
             paid_source_ref: optionalText(merged, 'paid_source_ref', optionalText(merged, 'source_ref', draft.source_ref)),
             file_hash: optionalText(merged, 'file_hash', draft.file_hash),
           },
@@ -701,13 +739,25 @@ export function confirmDraft(
       }
       case 'subcontract': {
         let contractId = resolveContractId(db, merged, draft, opts.overrideContractId)
-        if (!contractId) {
+        if (!contractId && opts.overrideContractId !== null) {
           const pname = optionalText(merged, 'project_name')
           if (pname) {
             const hit = db
               .prepare(`SELECT id FROM contracts WHERE project_name = ? ORDER BY id DESC LIMIT 1`)
               .get(pname) as { id: number } | undefined
             if (hit) contractId = Number(hit.id)
+          }
+          if (!contractId) {
+            const matched = scoreContractsForRecord(db, {
+              record_type: 'invoice',
+              fields: {
+                ...merged,
+                amount: merged.amount ?? merged.subcontract_amount,
+              },
+            })
+            if (matched.auto_selected && matched.suggested_contract_id !== null) {
+              contractId = matched.suggested_contract_id
+            }
           }
         }
         if (!contractId) throw new Error('未能匹配到关联合同，请先选择合同后再确认分包入库')
@@ -749,6 +799,107 @@ export function confirmDraft(
           {
             ...merged,
             source_ref: optionalText(merged, 'source_ref', draft.source_ref),
+          },
+          username,
+          now,
+        )
+        recordId = created.id
+        break
+      }
+      case 'bank_flow' as string: {
+        const srcRef = optionalText(merged, 'source_ref', draft.source_ref)
+        const baseNote = optionalText(merged, 'note')
+        const fullNote = srcRef && !baseNote.includes(srcRef) ? [baseNote, `来源：${srcRef}`].filter(Boolean).join('；') : baseNote
+        const imported = importBankFlows(
+          db,
+          [
+            {
+              tx_no: optionalText(merged, 'tx_no'),
+              account_name: optionalText(merged, 'account_name'),
+              direction: optionalText(merged, 'direction', 'in'),
+              amount: requireAmount(merged, 'amount', '交易金额'),
+              counterparty_name: optionalText(merged, 'counterparty_name'),
+              tx_date: requireDate(merged, 'tx_date', '交易日期'),
+              summary: optionalText(merged, 'summary'),
+            },
+          ],
+          { createdBy: username, accountName: optionalText(merged, 'account_name') },
+          now,
+        )
+        if (imported.errors.length > 0) throw new Error(imported.errors.join('；'))
+        if (imported.skippedDuplicates > 0 || imported.rows.length === 0) {
+          throw new Error('银行流水号已存在，跳过重复入账')
+        }
+        recordId = imported.rows[0].id
+        if (fullNote) {
+          db.prepare(`UPDATE bank_transactions SET note = ? WHERE id = ?`).run(fullNote, recordId)
+        }
+        break
+      }
+      case 'branch_fee' as string: {
+        const srcRef = optionalText(merged, 'source_ref', draft.source_ref)
+        const baseNote = optionalText(merged, 'note')
+        const fullNote = srcRef && !baseNote.includes(srcRef) ? [baseNote, `来源：${srcRef}`].filter(Boolean).join('；') : baseNote
+        const created = createBranchFee(
+          db,
+          {
+            branch_name: requireText(merged, 'branch_name', '分公司名称'),
+            period_label: requireText(merged, 'period_label', '账期标签'),
+            contract_id: resolveContractId(db, merged, draft, opts.overrideContractId),
+            calc_rule: optionalText(merged, 'calc_rule'),
+            receivable_amount: requireAmount(merged, 'receivable_amount', '应收管理费'),
+            received_amount: optionalAmount(merged, 'received_amount', 0),
+            due_date: optionalDate(merged, 'due_date', '应收日期'),
+            status: optionalText(merged, 'status') as any || undefined,
+            note: fullNote,
+          },
+          username,
+          now,
+        )
+        recordId = created.id
+        break
+      }
+      case 'registered_staff' as string: {
+        const srcRef = optionalText(merged, 'source_ref', draft.source_ref)
+        const baseNote = optionalText(merged, 'note')
+        const fullNote = srcRef && !baseNote.includes(srcRef) ? [baseNote, `来源：${srcRef}`].filter(Boolean).join('；') : baseNote
+        const created = createRegisteredStaff(
+          db,
+          {
+            person_name: requireText(merged, 'person_name', '注册人员姓名'),
+            id_card: optionalText(merged, 'id_card') || undefined,
+            specialty: optionalText(merged, 'specialty'),
+            cert_no: optionalText(merged, 'cert_no'),
+            reg_unit: optionalText(merged, 'reg_unit'),
+            social_security_status: optionalText(merged, 'social_security_status'),
+            contract_start: optionalDate(merged, 'contract_start', '合同开始日期'),
+            contract_end: optionalDate(merged, 'contract_end', '合同结束日期'),
+            continuing_edu_due: optionalDate(merged, 'continuing_edu_due', '继续教育到期日'),
+            remind_days: optionalPositiveInt(merged, 'remind_days', 60),
+            status: (optionalText(merged, 'status') || 'active') as any,
+            note: fullNote,
+          },
+          username,
+          now,
+        )
+        recordId = created.id
+        break
+      }
+      case 'company_cert' as string: {
+        const created = createCompanyCert(
+          db,
+          {
+            cert_name: requireText(merged, 'cert_name', '证照名称'),
+            cert_category: optionalText(merged, 'cert_category', '资质证书'),
+            cert_no: optionalText(merged, 'cert_no'),
+            holder_entity: optionalText(merged, 'holder_entity'),
+            issue_date: optionalDate(merged, 'issue_date', '发证日期'),
+            expire_date: optionalDate(merged, 'expire_date', '到期日期'),
+            remind_days: optionalPositiveInt(merged, 'remind_days', 60),
+            status: (optionalText(merged, 'status') || 'active') as any,
+            entity_relation: optionalText(merged, 'entity_relation') || undefined,
+            source_ref: optionalText(merged, 'source_ref', draft.source_ref),
+            note: optionalText(merged, 'note'),
           },
           username,
           now,

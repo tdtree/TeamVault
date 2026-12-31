@@ -24,6 +24,10 @@ export const AI_LEDGER_SHEETS: AiLedgerSheetMeta[] = [
   { key: 'payments', filename: '回款记录.xlsx', label: '回款记录', sensitive: true },
   { key: 'quotes', filename: '报价记录.xlsx', label: '报价记录', sensitive: true },
   { key: 'expirations', filename: '到期台账.xlsx', label: '到期台账' },
+  { key: 'bank_flows', filename: '银行流水.xlsx', label: '银行流水', sensitive: true },
+  { key: 'branch_fees', filename: '分公司管理费.xlsx', label: '分公司管理费', sensitive: true },
+  { key: 'registered_staff', filename: '注册人员.xlsx', label: '注册人员' },
+  { key: 'company_certs', filename: '企业证照.xlsx', label: '企业证照' },
   { key: 'custom_records', filename: '自定义业务台账.xlsx', label: '自定义业务台账' },
   { key: 'ai_logs', filename: 'AI入账日志.xlsx', label: 'AI入账日志' },
 ]
@@ -204,7 +208,7 @@ function buildSheets(db: Db): Array<{ filename: string; sheet: XlsxSheetInput; r
   const contracts = queryRows(
     db,
     `SELECT id, contract_no, customer_name, project_name, signing_entity, total_amount,
-            invoiced_amount, paid_amount, unpaid_amount, invoiced_unpaid, sign_date, status, note, source_ref
+            invoiced_amount, paid_amount, unpaid_amount, invoiced_unpaid, sign_date, status, exclude_from_finance, note, source_ref
      FROM v_contract_progress ORDER BY id DESC LIMIT ${MAX_EXPORT_ROWS}`,
   )
   const invoices = queryRows(
@@ -227,6 +231,26 @@ function buildSheets(db: Db): Array<{ filename: string; sheet: XlsxSheetInput; r
     db,
     `SELECT id, category, target_name, expire_date, remind_days, owner_name, status, note, source_ref
      FROM expirations ORDER BY expire_date ASC, id DESC LIMIT ${MAX_EXPORT_ROWS}`,
+  )
+  const bankFlows = queryRows(
+    db,
+    `SELECT id, tx_no, account_name, direction, amount, counterparty_name, tx_date, summary, reconcile_status, note, created_by
+     FROM bank_transactions ORDER BY tx_date DESC, id DESC LIMIT ${MAX_EXPORT_ROWS}`,
+  )
+  const branchFees = queryRows(
+    db,
+    `SELECT id, branch_name, period_label, contract_id, calc_rule, receivable_amount, received_amount, due_date, status, note, created_by
+     FROM branch_management_fees ORDER BY due_date DESC, id DESC LIMIT ${MAX_EXPORT_ROWS}`,
+  )
+  const registeredStaff = queryRows(
+    db,
+    `SELECT id, person_name, id_card_masked, specialty, cert_no, reg_unit, social_security_status, contract_start, contract_end, continuing_edu_due, status, note, created_by
+     FROM registered_staff WHERE COALESCE(is_latest, 1) = 1 ORDER BY id DESC LIMIT ${MAX_EXPORT_ROWS}`,
+  )
+  const companyCerts = queryRows(
+    db,
+    `SELECT id, cert_name, cert_category, cert_no, holder_entity, entity_relation, issue_date, expire_date, status, note, source_ref, created_by
+     FROM company_certs WHERE COALESCE(is_latest, 1) = 1 ORDER BY expire_date ASC, id DESC LIMIT ${MAX_EXPORT_ROWS}`,
   )
   const customRecords = queryRows(
     db,
@@ -253,10 +277,11 @@ function buildSheets(db: Db): Array<{ filename: string; sheet: XlsxSheetInput; r
       rowCount: contracts.length,
       sheet: {
         name: '合同台账',
-        columns: ['ID', '合同编号', '客户名称', '项目名称', '签约主体', '合同总额', '已开票', '已回款', '未收尾款', '已开票未回款', '签订日期', '状态', '备注', '来源'],
+        columns: ['ID', '合同编号', '客户名称', '项目名称', '签约主体', '合同总额', '已开票', '已回款', '未收尾款', '已开票未回款', '签订日期', '状态', '是否纳入核算', '备注', '来源'],
         rows: contracts.map((r) => [
           r.id, r.contract_no, r.customer_name, r.project_name, r.signing_entity, r.total_amount,
-          r.invoiced_amount, r.paid_amount, r.unpaid_amount, r.invoiced_unpaid, r.sign_date, r.status, r.note, r.source_ref,
+          r.invoiced_amount, r.paid_amount, r.unpaid_amount, r.invoiced_unpaid, r.sign_date, r.status,
+          Number(r.exclude_from_finance ?? 0) === 1 ? '仅展示(不计入)' : '纳入核算', r.note, r.source_ref,
         ]),
       },
     },
@@ -305,6 +330,54 @@ function buildSheets(db: Db): Array<{ filename: string; sheet: XlsxSheetInput; r
         rows: expirations.map((r) => [
           r.id, r.category, r.target_name, r.expire_date, r.remind_days,
           r.owner_name, r.status, r.note, r.source_ref,
+        ]),
+      },
+    },
+    {
+      filename: '银行流水.xlsx',
+      rowCount: bankFlows.length,
+      sheet: {
+        name: '银行流水',
+        columns: ['ID', '交易流水号', '本方账户', '收支方向', '金额', '对方户名', '交易日期', '摘要', '对账状态', '备注', '入账人'],
+        rows: bankFlows.map((r) => [
+          r.id, r.tx_no ?? '', r.account_name, r.direction, r.amount, r.counterparty_name,
+          r.tx_date, r.summary, r.reconcile_status, r.note, r.created_by,
+        ]),
+      },
+    },
+    {
+      filename: '分公司管理费.xlsx',
+      rowCount: branchFees.length,
+      sheet: {
+        name: '分公司管理费',
+        columns: ['ID', '分公司', '账期', '合同ID', '计提规则', '应收管理费', '已收管理费', '应收日期', '状态', '备注', '入账人'],
+        rows: branchFees.map((r) => [
+          r.id, r.branch_name, r.period_label, r.contract_id ?? '', r.calc_rule, r.receivable_amount,
+          r.received_amount, r.due_date, r.status, r.note, r.created_by,
+        ]),
+      },
+    },
+    {
+      filename: '注册人员.xlsx',
+      rowCount: registeredStaff.length,
+      sheet: {
+        name: '注册人员',
+        columns: ['ID', '姓名', '身份证号(脱敏)', '专业', '注册证书号', '注册单位', '社保状态', '合同开始', '合同结束', '继续教育到期', '状态', '备注', '入账人'],
+        rows: registeredStaff.map((r) => [
+          r.id, r.person_name, r.id_card_masked, r.specialty, r.cert_no, r.reg_unit,
+          r.social_security_status, r.contract_start, r.contract_end, r.continuing_edu_due, r.status, r.note, r.created_by,
+        ]),
+      },
+    },
+    {
+      filename: '企业证照.xlsx',
+      rowCount: companyCerts.length,
+      sheet: {
+        name: '企业证照',
+        columns: ['ID', '证照名称', '类别', '编号', '持证主体', '单位关系', '发证日期', '到期日期', '状态', '备注', '来源', '入账人'],
+        rows: companyCerts.map((r) => [
+          r.id, r.cert_name, r.cert_category, r.cert_no, r.holder_entity, r.entity_relation,
+          r.issue_date, r.expire_date, r.status, r.note, r.source_ref, r.created_by,
         ]),
       },
     },

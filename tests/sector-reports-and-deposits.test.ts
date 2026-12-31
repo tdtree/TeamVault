@@ -474,7 +474,7 @@ describe('sector reports, deposits, project tracks & KB sync', () => {
     expect(html).not.toContain('导出 CSV')
     expect(html).toContain('#/reports')
     expect(html).toContain('业务板块报表')
-    expect(html).toContain('部门实时报表')
+    expect(html).toContain('数据总览')
     expect(html).toContain('TV.fitTextHtml')
     expect(html).toContain('.tv-fit-sm')
     expect(html).toContain('.tv-fit-xs')

@@ -101,8 +101,16 @@ export function registerAiReportsRoutes(router: Router, _appCtx: AppContext): vo
     const user = requireAdmin(ctx)
     const id = parseId(ctx)
     const body = await ctx.readJson()
+    const rawPatch: Record<string, any> = { ...(body ?? {}) }
+    if (body && ('require_finance' in body || 'requireFinance' in body)) {
+      const rf = body.require_finance ?? body.requireFinance
+      if (typeof rf !== 'boolean' && rf !== 0 && rf !== 1) {
+        throw ctx.fail(400, 'require_finance 必须是布尔值')
+      }
+      rawPatch.require_finance = Boolean(rf)
+    }
     try {
-      const updated = updateAiReportBoardMeta(ctx.db, id, body ?? {}, user.username, ctx.nowMs())
+      const updated = updateAiReportBoardMeta(ctx.db, id, rawPatch, user.username, ctx.nowMs())
       if (!updated) throw ctx.fail(404, '报表板块不存在')
       if (String(body?.steering_note ?? '').trim()) {
         recordReportCorrection(ctx.db, {

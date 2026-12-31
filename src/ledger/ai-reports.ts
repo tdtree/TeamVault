@@ -70,6 +70,7 @@ export interface AiReportBoardRow {
   sort_order: number
   origin: 'ai_auto' | 'ai_prompt' | 'manual'
   pinned: boolean
+  require_finance: boolean
   status: 'active' | 'archived'
   created_by: string
   created_at: number
@@ -198,6 +199,7 @@ function hydrateBoard(row: any): AiReportBoardRow {
     sort_order: Number(row.sort_order ?? 50),
     origin: row.origin,
     pinned: Number(row.pinned ?? 0) === 1,
+    require_finance: Number(row.require_finance ?? 0) === 1,
     status: row.status,
     created_by: String(row.created_by || 'system'),
     created_at: Number(row.created_at ?? 0),
@@ -248,15 +250,28 @@ export function getAiReportBoardByCode(db: Db, code: string): AiReportBoardRow |
   return row ? hydrateBoard(row) : null
 }
 
+const FINANCE_BOARD_RE =
+  /finance|invoice|bank|branch_fee|contract|payment|deposit|财务|发票|流水|管理费|合同|收款|保证金/i
+
+export function isFinanceBoardHeuristic(board: Pick<AiReportBoardRow, 'code' | 'name'>): boolean {
+  return FINANCE_BOARD_RE.test(`${board.code ?? ''} ${board.name ?? ''}`)
+}
+
 export function canAccessAiReportBoard(
   db: Db,
   user: AuthUser,
-  board: Pick<AiReportBoardRow, 'department_id' | 'status'>,
+  board: Pick<AiReportBoardRow, 'department_id' | 'status' | 'code' | 'name'> & {
+    require_finance?: boolean
+  },
 ): boolean {
   const isAdmin = Number(user.is_admin) === 1 && !isDefaultMemberUser(user)
   if (isAdmin) return true
   if (board.status !== 'active') return false
   if (board.department_id && !getAccessibleDepartmentIds(db, user).includes(board.department_id)) {
+    return false
+  }
+  const needsFinance = Boolean(board.require_finance) || (!board.department_id && isFinanceBoardHeuristic(board))
+  if (needsFinance && !hasFeature(user, 'can_view_finance')) {
     return false
   }
   return true
@@ -279,6 +294,7 @@ export function upsertAiReportBoard(
     sort_order?: number
     origin?: 'ai_auto' | 'ai_prompt' | 'manual'
     pinned?: boolean
+    require_finance?: boolean
     status?: 'active' | 'archived'
   },
   username: string,
@@ -307,7 +323,7 @@ export function upsertAiReportBoard(
       `UPDATE ai_report_boards
        SET name = ?, sector_group = ?, department_id = ?, description = ?, doc_hints = ?,
            columns_json = ?, entity_key_field = ?, extract_prompt = ?, mounted_skill_codes_json = ?,
-           builtin_link = ?, schema_version = ?, schema_hash = ?, sort_order = ?, status = ?, updated_at = ?
+           builtin_link = ?, schema_version = ?, schema_hash = ?, sort_order = ?, require_finance = ?, status = ?, updated_at = ?
        WHERE id = ?`,
     ).run(
       name,
@@ -323,6 +339,7 @@ export function upsertAiReportBoard(
       nextVer,
       schemaHash,
       input.sort_order ?? existing.sort_order,
+      input.require_finance !== undefined ? (input.require_finance ? 1 : 0) : (existing.require_finance ? 1 : 0),
       input.status ?? existing.status,
       now,
       existing.id,
@@ -335,8 +352,8 @@ export function upsertAiReportBoard(
       `INSERT INTO ai_report_boards (
          code, name, sector_group, department_id, description, doc_hints, columns_json,
          entity_key_field, extract_prompt, mounted_skill_codes_json, builtin_link,
-         schema_version, schema_hash, sort_order, origin, pinned, status, created_by, created_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, 'active', ?, ?, ?)`,
+         schema_version, schema_hash, sort_order, origin, pinned, require_finance, status, created_by, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, 'active', ?, ?, ?)`,
     )
     .run(
       code,
@@ -354,6 +371,7 @@ export function upsertAiReportBoard(
       input.sort_order ?? 50,
       input.origin ?? 'ai_auto',
       input.pinned ? 1 : 0,
+      input.require_finance ? 1 : 0,
       username,
       now,
       now,
@@ -383,6 +401,7 @@ export function updateAiReportBoardMeta(
     extract_prompt?: string
     mounted_skill_codes?: string[]
     pinned?: boolean
+    require_finance?: boolean
     status?: 'active' | 'archived'
     sort_order?: number
   },
@@ -404,7 +423,7 @@ export function updateAiReportBoardMeta(
     `UPDATE ai_report_boards
      SET name = ?, sector_group = ?, department_id = ?, description = ?, doc_hints = ?,
          columns_json = ?, entity_key_field = ?, extract_prompt = ?, mounted_skill_codes_json = ?,
-         schema_version = ?, schema_hash = ?, pinned = ?, status = ?, sort_order = ?, updated_at = ?
+         schema_version = ?, schema_hash = ?, pinned = ?, require_finance = ?, status = ?, sort_order = ?, updated_at = ?
      WHERE id = ?`,
   ).run(
     patch.name !== undefined ? String(patch.name).trim() || existing.name : existing.name,
@@ -421,6 +440,7 @@ export function updateAiReportBoardMeta(
     schemaChanged ? existing.schema_version + 1 : existing.schema_version,
     schemaHash,
     patch.pinned !== undefined ? (patch.pinned ? 1 : 0) : (existing.pinned ? 1 : 0),
+    patch.require_finance !== undefined ? (patch.require_finance ? 1 : 0) : (existing.require_finance ? 1 : 0),
     patch.status ?? existing.status,
     patch.sort_order ?? existing.sort_order,
     now,
@@ -717,8 +737,7 @@ export function getAiReportsHub(
   const allBoards = listAiReportBoards(db)
   const visibleBoards = allBoards.filter((b) => {
     if (opts.deptId && b.department_id && b.department_id !== opts.deptId) return false
-    if (!isAdmin && b.department_id && !allowedDepts.has(b.department_id)) return false
-    return true
+    return canAccessAiReportBoard(db, user, b)
   })
 
   const authorizedSkills = listAuthorizedReportSkills(db, user)

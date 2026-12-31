@@ -676,7 +676,11 @@ export function findReconcileCandidates(db: Db, txId: number): ReconcileCandidat
   const candidates: ReconcileCandidate[] = []
 
   const contracts = db
-    .prepare(`SELECT * FROM v_contract_progress WHERE unpaid_amount > 0 ORDER BY id DESC LIMIT 500`)
+    .prepare(
+      `SELECT * FROM v_contract_progress
+       WHERE unpaid_amount > 0 AND COALESCE(exclude_from_finance, 0) = 0
+       ORDER BY id DESC LIMIT 500`,
+    )
     .all() as ContractProgressRow[]
   for (const contract of contracts) {
     const remaining = round2(Number(contract.unpaid_amount))

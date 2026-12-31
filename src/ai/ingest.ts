@@ -121,6 +121,10 @@ const RECORD_LABEL: Record<string, string> = {
   subcontract: '委外分包',
   project_track: '项目跟进',
   project_change: '项目变更',
+  bank_flow: '银行流水',
+  branch_fee: '分公司管理费',
+  registered_staff: '注册人员',
+  company_cert: '企业证照',
 }
 
 const VALID_EXTRACT_TYPES = new Set([
@@ -134,6 +138,10 @@ const VALID_EXTRACT_TYPES = new Set([
   'subcontract',
   'project_track',
   'project_change',
+  'bank_flow',
+  'branch_fee',
+  'registered_staff',
+  'company_cert',
 ])
 const DEFAULT_DATA_DIR = 'data'
 
@@ -167,6 +175,10 @@ function fallbackSummary(type: string, fields: Record<string, any>, missing: str
     textOf(fields.payer_name) ||
     textOf(fields.payee_name) ||
     textOf(fields.vendor_name) ||
+    textOf(fields.counterparty_name) ||
+    textOf(fields.branch_name) ||
+    textOf(fields.person_name) ||
+    textOf(fields.cert_name) ||
     textOf(fields.target_name) ||
     textOf(fields.counterparty) ||
     textOf(fields.title) ||
@@ -176,10 +188,13 @@ function fallbackSummary(type: string, fields: Record<string, any>, missing: str
     textOf(fields.project_name) ||
     textOf(fields.project_or_product) ||
     textOf(fields.change_summary) ||
+    textOf(fields.period_label) ||
+    textOf(fields.cert_no) ||
     (textOf(fields.counterparty) && textOf(fields.title) ? textOf(fields.title) : '') ||
     (typeof fields.amount === 'number' ? `金额 ${fields.amount}` : '') ||
     (typeof fields.total_amount === 'number' ? `金额 ${fields.total_amount}` : '') ||
     (typeof fields.paid_amount === 'number' ? `金额 ${fields.paid_amount}` : '') ||
+    (typeof fields.receivable_amount === 'number' ? `应收 ${fields.receivable_amount}` : '') ||
     (typeof fields.subcontract_amount === 'number' ? `金额 ${fields.subcontract_amount}` : '') ||
     textOf(fields.expire_date) ||
     ''
@@ -424,13 +439,32 @@ export async function extractLedgerFromText(
       : textOf(parsed.summary) || fallbackSummary(recordType, fields)
   const confidence = clampConfidence(parsed.confidence)
 
-  // 发票/收款：合同自动匹配打分，高置信度自动预选
+  // 发票/收款/分包/保证金：合同自动匹配打分，高置信度自动预选
   let candidates: unknown[] = []
   let suggestedContractId: number | null = null
-  if (recordType === 'invoice' || recordType === 'payment') {
+  if (
+    recordType === 'invoice' ||
+    recordType === 'payment' ||
+    recordType === 'subcontract' ||
+    recordType === 'deposit'
+  ) {
+    const matchFields: Record<string, any> =
+      recordType === 'deposit'
+        ? {
+            ...fields,
+            customer_name: fields.customer_name || fields.payee_name,
+            amount: fields.amount ?? fields.paid_amount,
+          }
+        : recordType === 'subcontract'
+          ? {
+              ...fields,
+              amount: fields.amount ?? fields.subcontract_amount,
+            }
+          : fields
     const matched = scoreContractsForRecord(db, {
-      record_type: recordType,
-      fields,
+      record_type:
+        recordType === 'payment' ? 'payment' : 'invoice',
+      fields: matchFields,
       contract_id: typeof fields.contract_id === 'number' ? fields.contract_id : undefined,
     })
     candidates = matched.candidates

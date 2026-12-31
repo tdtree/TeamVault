@@ -185,7 +185,21 @@ async function rpOpenContractDrawer(cid, onRefresh){
     var ms = d.milestones || [], inv = d.invoices || [], pay = d.payments || [], subs = d.subcontracts || [];
     var deps = d.deposits || ((rpState.hub && rpState.hub.finance && rpState.hub.finance.deposits) || []).filter(function(x){ return Number(x.contract_id) === id; });
     if(title) title.textContent = (c.project_name || c.customer_name || ('合同 #' + id)) + (c.contract_no ? (' · ' + c.contract_no) : '');
+    var isExcl = Number(c.exclude_from_finance) === 1;
+    if(acts){
+      acts.innerHTML = (rpCanEdit() ? ('<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" id="rpDrToggleExcl">' + (isExcl ? '恢复财务核算' : '设为仅展示') + '</button>') : '')
+        + '<a class="tv-btn tv-btn-ghost tv-btn-sm" href="#/contracts">完整工作簿</a>';
+      var tgEx = acts.querySelector('#rpDrToggleExcl');
+      if(tgEx) tgEx.onclick = function(){
+        var next = isExcl ? 0 : 1; tgEx.disabled = true;
+        TV.api('PUT', '/api/contracts/' + id, { exclude_from_finance: next }).then(function(){
+          TV.toast(next ? '已设为仅展示（不纳入财务核算）' : '已恢复纳入财务核算', 'ok');
+          rpOpenContractDrawer(id, onRefresh); if(onRefresh) onRefresh();
+        }).catch(function(e){ tgEx.disabled = false; TV.toast((e && e.message) || '更新失败', 'err'); });
+      };
+    }
     var h = '<div class="tv-wb-kpis" style="padding:0 0 6px;margin-bottom:8px">'
+      + (isExcl ? '<span class="tv-badge">仅展示（不纳入财务核算）</span>' : '')
       + '<span class="tv-wb-kpi"><span class="tv-muted">合同</span><b>' + rpMoney(c.total_amount) + '</b></span>'
       + '<span class="tv-wb-kpi"><span class="tv-muted">已收</span><b style="color:var(--green)">' + rpMoney(c.paid_amount) + '</b></span>'
       + '<span class="tv-wb-kpi"><span class="tv-muted">未收</span><b style="color:var(--amber)">' + rpMoney(c.unpaid_amount) + '</b></span>'
@@ -194,7 +208,8 @@ async function rpOpenContractDrawer(cid, onRefresh){
     h += '<div class="tv-drawer-section"><h4>付款节点（' + ms.length + '）</h4>'
       + (ms.length ? ms.map(function(m){ return '<div class="tv-row" style="padding:3px 0;border-bottom:1px solid var(--border);font-size:12px"><span style="flex:1">' + esc(m.stage_name || '-') + '</span><span class="tv-num">' + rpMoney(m.planned_amount) + '</span><span class="tv-badge ' + (m.status === 'paid' ? 'green' : 'blue') + '">' + (m.status === 'paid' ? '已收' : (m.status === 'waived' ? '豁免' : '待收')) + '</span></div>'; }).join('') : '<p class="tv-muted">暂无节点</p>') + '</div>';
     h += '<div class="tv-drawer-section"><h4>销项发票（' + inv.length + '）与实收款（' + pay.length + '）</h4>'
-      + (inv.length ? inv.map(function(i){ return '<div class="tv-row" style="padding:3px 0;border-bottom:1px solid var(--border);font-size:12px"><span class="tv-num">' + esc(i.invoice_no || ('#' + i.id)) + '</span><span class="tv-muted" style="flex:1">' + esc(String(i.issue_date || '').slice(0, 10)) + '</span><span class="tv-num">' + rpMoney(i.amount) + '</span>' + (rpIsPreviewableRef(i.source_ref) ? ('<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-preview-open="' + esc(i.source_ref) + '" data-preview-title="发票原件">预览</button>') : '') + '</div>'; }).join('') : '<p class="tv-muted">暂无发票</p>') + '</div>';
+      + (inv.length ? inv.map(function(i){ return '<div class="tv-row" style="padding:3px 0;border-bottom:1px solid var(--border);font-size:12px"><span class="tv-badge blue">发票</span><span class="tv-num">' + esc(i.invoice_no || ('#' + i.id)) + '</span><span class="tv-muted" style="flex:1">' + esc(String(i.issue_date || '').slice(0, 10)) + '</span><span class="tv-num">' + rpMoney(i.amount) + '</span>' + (rpIsPreviewableRef(i.source_ref) ? ('<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-preview-open="' + esc(i.source_ref) + '" data-preview-title="发票原件">预览</button>') : '') + '</div>'; }).join('') : '<p class="tv-muted">暂无发票</p>')
+      + (pay.length ? pay.map(function(p){ return '<div class="tv-row" style="padding:3px 0;border-bottom:1px solid var(--border);font-size:12px"><span class="tv-badge green">收款</span><span>' + esc(p.payer_name || p.receiver_entity || ('收款 #' + p.id)) + '</span><span class="tv-muted" style="flex:1">' + esc(String(p.pay_date || '').slice(0, 10)) + '</span><span class="tv-num" style="color:var(--green)">' + rpMoney(p.amount) + '</span>' + (rpIsPreviewableRef(p.source_ref) ? ('<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-preview-open="' + esc(p.source_ref) + '" data-preview-title="收款回单">预览</button>') : '') + '</div>'; }).join('') : '<p class="tv-muted">暂无实收款</p>') + '</div>';
     h += '<div class="tv-drawer-section"><h4>委外分包与受票（' + subs.length + '）</h4>'
       + (subs.length ? subs.map(function(s){ var miss = Number(s.missing_invoice_amount || Math.max(0, Number(s.subcontract_amount||0) - Number(s.invoiced_amount||0))); return '<div class="tv-row" style="padding:3px 0;border-bottom:1px solid var(--border);font-size:12px"><b>' + esc(s.vendor_name || '-') + '</b><span class="tv-muted" style="flex:1">' + esc(s.specialty || '') + '</span><span class="tv-num">' + rpMoney(s.subcontract_amount) + '</span>' + (miss > 0.01 ? ('<span class="tv-badge amber">缺' + rpCompactMoney(miss) + '</span>') : '<span class="tv-badge green">齐</span>') + '</div>'; }).join('') : '<p class="tv-muted">暂无分包</p>') + '</div>';
     h += '<div class="tv-drawer-section"><div class="tv-row" style="margin-bottom:3px"><h4 style="margin:0;flex:1">保证金收退（' + deps.length + '）</h4><button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" id="rpDrAddDep">+ 登记保证金</button></div>'

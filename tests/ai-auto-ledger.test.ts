@@ -130,7 +130,7 @@ describe('AI 自动直写正式台账与专用 Excel 导出目录', () => {
       const ledgerDir = aiLedgerDirOf(dataDir)
       expect(existsSync(join(ledgerDir, 'AI自动入账总表.xlsx'))).toBe(true)
       expect(existsSync(join(ledgerDir, '报价记录.xlsx'))).toBe(true)
-      expect(listAiLedgerFiles(dataDir).length).toBe(8)
+      expect(listAiLedgerFiles(dataDir).length).toBe(12)
 
       // 5. 缺必填项单据即使开启也不直写正式台账
       const rMiss = await extractLedgerFromText(

@@ -2289,6 +2289,166 @@ export function registerSpacesRoutes(router: Router, _appCtx: AppContext): void 
     ctx.ok({ cleared, dbStats })
   })
 
+  // ==================== 存量挂载文件补提台账（管理员触发，不绕过待确认草稿红线） ====================
+
+  const handleBackfillLedger = async (ctx: ApiContext, forcedSpaceId?: number): Promise<void> => {
+    const user = requireAdmin(ctx)
+    const body = await ctx
+      .readJson<{ spaceId?: number; space_id?: number; limit?: number }>()
+      .catch(() => ({} as { spaceId?: number; space_id?: number; limit?: number }))
+    const rawSpaceId = forcedSpaceId ?? Number(body?.spaceId ?? body?.space_id ?? 0)
+    const hasSpaceId = Number.isInteger(rawSpaceId) && rawSpaceId > 0
+    const rawLimit = Number(body?.limit ?? 100)
+    const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(500, Math.floor(rawLimit)) : 100
+    const now = ctx.nowMs()
+
+    const targetSpaces = hasSpaceId
+      ? (ctx.db
+          .prepare(`SELECT * FROM mount_spaces WHERE id = ?`)
+          .all(rawSpaceId) as MountSpaceRow[])
+      : (ctx.db
+          .prepare(`SELECT * FROM mount_spaces WHERE enabled = 1 ORDER BY id ASC`)
+          .all() as MountSpaceRow[])
+
+    if (hasSpaceId && targetSpaces.length === 0) {
+      throw ctx.fail(404, `挂载空间 #${rawSpaceId} 不存在`)
+    }
+
+    let spacesProcessed = 0
+    let skippedKbOnlySpaces = 0
+    let scanned = 0
+    let queued = 0
+    let skipped = 0
+    let errors = 0
+    let remaining = limit
+
+    const markPendingStmt = ctx.db.prepare(
+      `UPDATE indexed_files SET parse_status = 'pending', updated_at = ? WHERE id = ?`,
+    )
+    const activeScanJobStmt = ctx.db.prepare(
+      `SELECT id FROM ingest_jobs
+       WHERE space_id = ? AND job_type = 'space_scan' AND status IN ('queued', 'running')
+       LIMIT 1`,
+    )
+
+    for (const space of targetSpaces) {
+      const mode = String(space.ingest_mode ?? 'kb_only')
+      if (mode !== 'ledger_inbox' && mode !== 'both') {
+        skippedKbOnlySpaces++
+        continue
+      }
+      if (Number(space.enabled) !== 1) continue
+      spacesProcessed++
+      if (remaining <= 0) continue
+
+      const spaceId = Number(space.id)
+      const compiled = compileSpaceRules(loadSpaceIndexRules(ctx.db, spaceId))
+      const policySpace = toPolicySpaceInput(space)
+      const tagMap = loadDetailedTagMapForSpace(ctx.db, spaceId)
+      const ragIgnoreRules = loadRagIgnoreSafe(space.host_mount_path)
+      const files = ctx.db
+        .prepare(
+          `SELECT id, rel_path, file_ext, file_size, index_level_override
+           FROM indexed_files
+           WHERE space_id = ? AND status IN ('indexed', 'ocr_capped')
+           ORDER BY updated_at DESC, id DESC
+           LIMIT ?`,
+        )
+        .all(spaceId, remaining) as Array<{
+        id: number
+        rel_path: string
+        file_ext: string
+        file_size?: number
+        index_level_override?: string | null
+      }>
+
+      let spaceQueued = 0
+      const tx = ctx.db.transaction(() => {
+        for (const f of files) {
+          scanned++
+          const policy = resolveIndexPolicy(
+            {
+              relPath: f.rel_path,
+              fileExt: f.file_ext,
+              fileSize: Number(f.file_size ?? 0),
+              indexLevelOverride: f.index_level_override ?? null,
+              tagCodes: resolveTagCodesFromMap(tagMap, f.rel_path, f.file_ext),
+            },
+            policySpace,
+            compiled,
+            ragIgnoreRules,
+          )
+          if (!policy.allowLedgerExtract) {
+            skipped++
+            continue
+          }
+          markPendingStmt.run(now, Number(f.id))
+          queued++
+          spaceQueued++
+          remaining--
+        }
+      })
+      tx()
+
+      if (spaceQueued > 0 && String(space.host_mount_path ?? '').trim()) {
+        try {
+          if (!activeScanJobStmt.get(spaceId)) {
+            enqueueIngestJob(ctx.db, {
+              job_type: 'space_scan',
+              space_id: spaceId,
+              department_id: (space as any).department_id ?? null,
+              ingest_mode: mode,
+              created_by: user.username,
+              priority: 10,
+              nowMs: now,
+            })
+          }
+        } catch {
+          errors++
+        }
+      }
+    }
+
+    const message =
+      spacesProcessed === 0
+        ? `未找到开启台账收件箱（both / ledger_inbox）的挂载空间；已跳过 ${skippedKbOnlySpaces} 个仅知识库（kb_only）空间。请先在空间设置中将读取模式切换为 both 或 ledger_inbox。`
+        : `已扫描 ${scanned} 个文件，标记 ${queued} 个文件待重提并排队扫描任务；跳过 ${skipped} 个不满足台账策略的文件（另跳过 ${skippedKbOnlySpaces} 个 kb_only 空间）。提取结果将按系统设置进入待确认草稿箱或自动入账。`
+
+    writeAuditLog(
+      ctx.db,
+      {
+        username: user.username,
+        action: 'ledger_backfill_triggered',
+        target_type: 'mount_space',
+        target_id: hasSpaceId ? String(rawSpaceId) : 'all',
+        summary: message,
+        snapshot: { spacesProcessed, skippedKbOnlySpaces, scanned, queued, skipped, errors, limit },
+      },
+      now,
+    )
+
+    ctx.ok({
+      ok: true,
+      spacesProcessed,
+      skippedKbOnlySpaces,
+      scanned,
+      queued,
+      extracted: 0,
+      skipped,
+      errors,
+      message,
+    })
+  }
+
+  router.add('POST', '/api/spaces/backfill-ledger', async (ctx) => {
+    await handleBackfillLedger(ctx)
+  })
+
+  router.add('POST', '/api/spaces/:id/backfill-ledger', async (ctx) => {
+    const id = parseId(ctx)
+    await handleBackfillLedger(ctx, id)
+  })
+
   // ==================== 扫描触发 / 文件列表 / 单文件重索引 ====================
 
   router.add('POST', '/api/spaces/:id/scan', async (ctx) => {

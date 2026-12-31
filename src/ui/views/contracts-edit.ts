@@ -21,6 +21,7 @@ function ctEditContractModal(c){
     +'<option value="completed"'+(c.status==='completed'?' selected':'')+'>已完工</option>'
     +'<option value="terminated"'+(c.status==='terminated'?' selected':'')+'>已终止</option></select></label>'
     +'<label class="tv-model-row"><span class="tv-muted">备注</span><input class="tv-input" data-ce="note" value="'+esc(c.note||'')+'"></label>'
+    +'<label class="tv-check" style="grid-column:1/-1"><input type="checkbox" data-ce="exclude_from_finance"'+(Number(c.exclude_from_finance)===1?' checked':'')+'> <span>仅展示，不纳入财务核算（剔除出总额、回款、逾期提醒与银行流水核销）</span></label>'
     +'<div class="tv-model-row" style="grid-column:1/-1"><span class="tv-muted">合同原件引用</span>'
     +'<div class="tv-row"><input class="tv-input" data-ce="source_ref" style="flex:1" value="'+esc(c.source_ref||'')+'">'
     +'<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" id="ctCePickRef">选 NAS 文件</button></div></div>'
@@ -32,7 +33,7 @@ function ctEditContractModal(c){
   var cc=box.querySelector('#ctCeCancel');if(cc)cc.onclick=function(){TV.closeModal()};
   var btn=box.querySelector('#ctCeSave');if(!btn)return;
   btn.onclick=function(){
-    var f={};$$('[data-ce]',box).forEach(function(el){f[el.getAttribute('data-ce')]=String(el.value||'').trim()});
+    var f={};$$('[data-ce]',box).forEach(function(el){var k=el.getAttribute('data-ce');f[k]=el.type==='checkbox'?(el.checked?1:0):String(el.value||'').trim()});
     if(!f.customer_name||!f.project_name){TV.toast('客户名称与项目名称不能为空','warn');return}
     var amt=Number(String(f.total_amount||'').replace(/[,，\s¥￥]/g,''));
     if(!isFinite(amt)||amt<0){TV.toast('请填写有效的合同总额','warn');return}

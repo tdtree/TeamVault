@@ -37,7 +37,7 @@ var RP_TAB_META = [
   ['proj_tracks', '项目·跟进', false],
   ['proj_changes', '项目·变更', false],
   ['proj_staffing', '项目·分包人员', false],
-  ['biz_ops', '商务资质', false]
+  ['biz_ops', '历史报价', false]
 ];
 function rpCanFinance(){
   if(rpState.hub && rpState.hub.permissions && rpState.hub.permissions.canViewFinance !== undefined) return Boolean(rpState.hub.permissions.canViewFinance);
@@ -209,6 +209,7 @@ function rpMount(root, opts){
   rpState.allowedTabs = Array.isArray(opts.allowedTabs) ? opts.allowedTabs : null;
   rpState.singleSheet = Boolean(opts.singleSheet && rpState.allowedTabs && rpState.allowedTabs.length === 1);
   rpState.filter = ''; rpState.search = ''; rpState.lastVersion = '';
+  rpState.finSub = opts.defaultFinSub || 'milestones';
   if(opts.defaultTab) rpState.tab = opts.defaultTab;
   else if(rpState.allowedTabs && rpState.allowedTabs.length) rpState.tab = rpState.allowedTabs[0];
   else rpState.tab = 'ai_briefing';
@@ -275,6 +276,7 @@ TV.sectorReports = {
       rpMount(panel, {
         embed: true, deptId: Number(forceTabOrOpts.deptId || (dept && dept.id) || 0),
         allowedTabs: optTabs, defaultTab: forceTabOrOpts.defaultTab || optTabs[0],
+        defaultFinSub: forceTabOrOpts.defaultFinSub,
         singleSheet: Boolean(forceTabOrOpts.singleSheet && optTabs.length === 1)
       });
       return;

@@ -215,7 +215,7 @@ function buildVpFilter(
   alias = '',
 ): { clause: string; params: unknown[] } {
   const prefix = alias ? `${alias}.` : ''
-  const parts: string[] = ['1 = 1']
+  const parts: string[] = [`COALESCE(${prefix}exclude_from_finance, 0) = 0`]
   const params: unknown[] = []
   const signingEntity = opts.signingEntity?.trim()
   if (signingEntity) {
@@ -417,6 +417,7 @@ export function listOverdueReceivables(
        FROM contract_milestones m
        JOIN contracts c ON c.id = m.contract_id
        WHERE m.status = 'pending' AND m.due_date != '' AND m.due_date < ?
+         AND COALESCE(c.exclude_from_finance, 0) = 0
        ORDER BY m.due_date ASC, m.id ASC LIMIT 500`,
     )
     .all(today, today) as OverdueMilestoneItem[]
@@ -430,6 +431,7 @@ export function listOverdueReceivables(
     .prepare(
       `SELECT * FROM v_contract_progress
        WHERE invoiced_unpaid > 0 AND oldest_invoice_days >= ?
+         AND COALESCE(exclude_from_finance, 0) = 0
        ORDER BY oldest_invoice_days DESC, invoiced_unpaid DESC, id DESC LIMIT 500`,
     )
     .all(alertDays) as ContractProgressRow[]

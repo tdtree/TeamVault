@@ -12,6 +12,7 @@ export interface PluginCatalogItem {
   code: string
   name: string
   description: string
+  hidden?: boolean
 }
 
 // 10 个原子业务插件 + 板块专属插件（与预置部门挂载项一一对应）
@@ -23,19 +24,19 @@ export const PLUGIN_CATALOG: PluginCatalogItem[] = [
   { code: 'quotes', name: '历史报价', description: '客户历史报价查询与防报错' },
   { code: 'aliases', name: '客户主体别名', description: '客户/主体别名归一与规范全称匹配' },
   { code: 'contract_drafter', name: '模板与合同起草', description: 'Word 模板管理、变量扫描、合同起草与转财务草稿' },
-  { code: 'kb_docs', name: '知识库文档', description: '网页文档、规范图集与混合检索' },
+  { code: 'kb_docs', name: '通用知识库', description: '网页文档、手册制度与混合检索' },
   { code: 'nas_spaces', name: 'NAS 空间', description: '只读挂载空间的文档索引与压缩包直读' },
-  { code: 'doc_templates', name: '模板与合同起草', description: 'Word 模板管理、变量扫描、合同起草与转财务草稿（兼容旧编码，与合同起草合并显示）' },
+  { code: 'doc_templates', name: '模板与合同起草', description: 'Word 模板管理、变量扫描、合同起草与转财务草稿（兼容旧编码，与合同起草合并显示）', hidden: true },
   { code: 'company_certs', name: '企业证照', description: '营业执照、资质证书与年检期限管理' },
   { code: 'registered_staff', name: '注册人员', description: '注册人员证照、聘用与继续教育期限管理' },
   { code: 'employees', name: '员工档案', description: '员工劳动合同、试用期与人事档案' },
-  { code: 'cert_packager', name: '证照打包', description: '投标证照一键带水印 ZIP 打包' },
-  { code: 'outputs', name: '部门成果库', description: '多表整合汇总、新编表格与部门可读写成品库' },
+  { code: 'cert_packager', name: '投标证照打包', description: '投标证照一键带水印 ZIP 打包' },
+  { code: 'outputs', name: '部门成品库', description: '多表整合汇总、新编表格与部门可读写成品库' },
   { code: 'private_ledger', name: '私账记账', description: '高密级多工作表私账流水、账户余额与分类统计（独立白名单授权）' },
-  { code: 'design_standards', name: '规范查询', description: '建筑/结构/机电等现行与作废规范库，联动 NAS 在线预览' },
-  { code: 'design_deliverables', name: '项目成果查询', description: '按项目/阶段/专业树状归档与在线阅图' },
-  { code: 'design_vendors', name: '委外名录', description: '设计委外团队专业、报价参考、评分及作品集' },
-  { code: 'design_issues', name: '技术问题库', description: '审图意见、技术问题现象与节点详图对比' },
+  { code: 'design_standards', name: '设计规范库', description: '建筑/结构/机电等现行与作废规范库，联动 NAS 在线预览' },
+  { code: 'design_deliverables', name: '设计图纸成果', description: '按项目/阶段/专业树状归档与在线阅图' },
+  { code: 'design_vendors', name: '委外分包名录', description: '设计委外团队专业、报价参考、评分及作品集' },
+  { code: 'design_issues', name: '审图与技术问题', description: '审图意见、技术问题现象与节点详图对比' },
   { code: 'design_schedule', name: '人员排期', description: '人员 × 时间轴轻量排期甘特表与负荷预警' },
   { code: 'deposits', name: '保证金追踪', description: '投标/履约/质保金支付、应退日期与未退回跟踪' },
   { code: 'project_tracking', name: '项目持续跟进', description: '项目概况、甲方要求、中间多次变更、分包人员安排与进度' },

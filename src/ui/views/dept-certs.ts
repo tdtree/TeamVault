@@ -23,7 +23,7 @@ var FORM_SPEC={
   employees:{title:'员工档案',api:'/api/employees',statuses:[['active','在职'],['probation','试用期'],['resigned','离职']],
     fields:[{k:'emp_name',l:'姓名',req:1},{k:'department_code',l:'部门编码'},{k:'job_title',l:'岗位'},{k:'phone',l:'电话'},{k:'hire_date',l:'入职日期',t:'date'},{k:'probation_end',l:'试用期结束',t:'date'},{k:'contract_start',l:'合同开始',t:'date'},{k:'contract_end',l:'合同到期',t:'date'},{k:'remind_days',l:'提前提醒天数',t:'number',def:45},{k:'status',l:'状态',t:'select'},{k:'note',l:'备注'}]}
 };
-var wb={sheet:'certs_internal',q:'',hist:false,certs:[],profiles:[],staff:[],emps:[]};
+var wb={sheet:'certs_internal',q:'',hist:false,certs:[],profiles:[],staff:[],emps:[],err:''};
 function isCertSheet(s){return s==='certs_internal'||s==='certs_external'||s==='certs_pending'}
 function sheetKind(k){if(k==='registered_staff'||k==='employees'||k==='cert_packager')return k;return 'certs_internal'}
 function certRowsForSheet(){
@@ -53,16 +53,21 @@ function kpiHtml(){
     +'<span class="tv-wb-kpi"><span class="tv-muted">证照总数</span><b>'+total+'</b></span>';
 }
 function certTableHtml(){
-  var rawRows=certRowsForSheet();
-  var pending=rawRows.filter(function(r){return Number(r.needs_review)===1||r.entity_relation==='unknown'}).length;
-  var banner=(wb.sheet==='certs_pending'&&pending&&canEdit())
+  var allPending=(wb.certs||[]).filter(function(r){return Number(r.needs_review)===1||r.entity_relation==='unknown'}).length;
+  var errBar=wb.err?'<div class="tv-row" style="gap:8px;padding:7px 10px;background:var(--red-soft);border-bottom:1px solid var(--border-strong);color:var(--red)"><b>数据加载失败：</b><span>'+esc(wb.err)+'</span></div>':'';
+  var banner=(wb.sheet==='certs_pending'&&allPending&&canEdit())
     ?'<div class="tv-row" style="gap:8px;padding:7px 10px;background:var(--red-soft);border-bottom:1px solid var(--border-strong);flex-wrap:wrap">'
-      +'<b style="color:var(--red)">有 '+pending+' 条证照暂未判断归属关系</b><span class="tv-muted">直接用一句话告诉系统哪些是本公司、分包商或合作单位。</span>'
+      +'<b style="color:var(--red)">有 '+allPending+' 条证照暂未判断归属关系</b><span class="tv-muted">直接用一句话告诉系统哪些是本公司、分包商或合作单位。</span>'
       +'<button type="button" class="tv-btn tv-btn-primary tv-btn-sm" data-ct-guide="1">白话引导归类</button></div>':'';
   var rows=TV.tableSort?TV.tableSort.sort(certRowsForSheet(),'dc_c',{name:{type:'text',get:function(r){return r.cert_name||''}},holder:{type:'text',get:function(r){return r.holder_entity||''}},rel:{type:'text',get:function(r){return r.entity_relation||''}},expire:{type:'date',get:function(r){return r.expire_date||''}},st:{type:'text',get:function(r){return ST_LABEL[r.status]||r.status||''}}},'expire','desc'):certRowsForSheet();
   var th=function(ck,lb,cls,dd){return TV.tableSort?TV.tableSort.th('dc_c',ck,lb,cls,dd):'<th class="'+(cls||'')+'">'+esc(lb)+'</th>'};
-  var h=banner+'<table class="tv-table tv-table-dense"><thead><tr>'+th('name','证照名称','tv-sticky-col')+th('holder','持有主体')+th('rel','归属关系')+'<th>证照编号</th>'+th('expire','到期日','num','desc')+'<th>判断依据</th>'+th('st','状态')+'<th>操作</th></tr></thead><tbody>';
-  if(!rows.length)return h+'<tr><td colspan="8" class="tv-muted" style="text-align:center;padding:18px">当前工作表暂无匹配记录。</td></tr></tbody></table>';
+  var h=errBar+banner+'<table class="tv-table tv-table-dense"><thead><tr>'+th('name','证照名称','tv-sticky-col')+th('holder','持有主体')+th('rel','归属关系')+'<th>证照编号</th>'+th('expire','到期日','num','desc')+'<th>判断依据</th>'+th('st','状态')+'<th>操作</th></tr></thead><tbody>';
+  if(!rows.length){
+    var emptyMsg=(wb.sheet==='certs_internal'&&allPending>0&&!wb.q)
+      ?'暂无已确认的本公司证照，但有 <b>'+allPending+'</b> 条证照等待确认归属。<button type="button" class="tv-btn tv-btn-primary tv-btn-sm" data-cw-sh="certs_pending" style="margin-left:8px">前往待确认归属</button>'
+      :'当前工作表暂无匹配记录。';
+    return h+'<tr><td colspan="8" class="tv-muted" style="text-align:center;padding:18px">'+emptyMsg+'</td></tr></tbody></table>';
+  }
   rows.forEach(function(r){
     var acts=(canEdit()?'<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-ct-renew="'+esc(r.id)+'">换版</button> ':'')
       +'<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" data-ct-ver="'+esc(r.id)+'">版本</button> '
@@ -184,7 +189,12 @@ function renderWorkbook(container){
     var tabs=[['certs_internal','本公司证照'],['certs_external','外部单位证照'],['certs_pending','待确认归属'+(pending?' ('+pending+')':'')],['profiles','单位关系档案'],['registered_staff','注册人员']];
     if(canOps())tabs.push(['employees','员工档案']);
     if(canDl())tabs.push(['cert_packager','证照打包']);
-    sheets.innerHTML=tabs.map(function(t){return '<button type="button" class="tv-wb-tab'+(wb.sheet===t[0]?' active':'')+'" data-cw-sh="'+t[0]+'">'+esc(t[1])+'</button>'}).join('');
+    sheets.innerHTML=tabs.map(function(t){
+      var label=t[0]==='certs_pending'&&pending
+        ?esc('待确认归属')+' <span class="tv-badge red" style="margin-left:3px">'+pending+'</span>'
+        :esc(t[1]);
+      return '<button type="button" class="tv-wb-tab'+(wb.sheet===t[0]?' active':'')+'" data-cw-sh="'+t[0]+'">'+label+'</button>';
+    }).join('');
   }
   var pb=$('#ctPackBtn',container);
   if(pb)pb.onclick=async function(){
@@ -207,11 +217,17 @@ function renderWorkbook(container){
 }
 async function loadAll(container){
   var qh=wb.hist?'?includeHistorical=1':'';
-  var reqs=[TV.api('GET','/api/company-certs'+qh).catch(function(){return []}),TV.api('GET','/api/entity-profiles').catch(function(){return []}),TV.api('GET','/api/registered-staff'+qh).catch(function(){return []})];
-  if(canOps())reqs.push(TV.api('GET','/api/employees').catch(function(){return []}));
+  var errs=[];
+  function safeGet(url,label){
+    return TV.api('GET',url).then(function(r){return Array.isArray(r)?r:[]}).catch(function(e){errs.push(label+'：'+(e&&e.message||'加载失败'));return []});
+  }
+  var reqs=[safeGet('/api/company-certs'+qh,'企业证照'),safeGet('/api/entity-profiles','单位规则'),safeGet('/api/registered-staff'+qh,'注册人员')];
+  if(canOps())reqs.push(safeGet('/api/employees','员工档案'));
   var res=await Promise.all(reqs);
-  wb.certs=Array.isArray(res[0])?res[0]:[];wb.profiles=Array.isArray(res[1])?res[1]:[];wb.staff=Array.isArray(res[2])?res[2]:[];
-  if(canOps())wb.emps=Array.isArray(res[3])?res[3]:[];
+  wb.certs=res[0];wb.profiles=res[1];wb.staff=res[2];
+  if(canOps())wb.emps=res[3]||[];
+  wb.err=errs.join('；');
+  if(wb.err)TV.toast(wb.err,'err');
   renderWorkbook(container);
 }
 function openPanel(kind,container){

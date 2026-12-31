@@ -222,12 +222,14 @@ export function registerLedgerRoutes(router: Router, _appCtx: AppContext): void 
       if (!CONTRACT_STATUSES.includes(statusRaw)) throw new Error('合同状态取值无效')
       const contractNo = asText(body?.contract_no ?? body?.contractNo)
       const signDate = parseDate(pick(body, ['sign_date', 'signDate']), '签订日期', false)
+      const rawExcl = pick(body, ['exclude_from_finance', 'excludeFromFinance'])
+      const excludeFromFinance = rawExcl === true || rawExcl === 1 || rawExcl === '1' || rawExcl === 'true' ? 1 : 0
       const now = ctx.nowMs()
       const info = ctx.db
         .prepare(
           `INSERT INTO contracts (contract_no, customer_name, project_name, signing_entity, total_amount,
-             sign_date, status, source_ref, file_hash, note, created_by, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+             sign_date, status, exclude_from_finance, source_ref, file_hash, note, created_by, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           contractNo || null,
@@ -237,6 +239,7 @@ export function registerLedgerRoutes(router: Router, _appCtx: AppContext): void 
           totalAmount,
           signDate,
           statusRaw,
+          excludeFromFinance,
           asText(body?.source_ref ?? body?.sourceRef),
           asText(body?.file_hash ?? body?.fileHash),
           asText(body?.note),
@@ -308,11 +311,18 @@ export function registerLedgerRoutes(router: Router, _appCtx: AppContext): void 
         hasOwn(body, 'file_hash') || hasOwn(body, 'fileHash')
           ? asText(body?.file_hash ?? body?.fileHash)
           : existing.file_hash
+      const hasExcl = hasOwn(body, 'exclude_from_finance') || hasOwn(body, 'excludeFromFinance')
+      const excludeFromFinance = hasExcl
+        ? (() => {
+            const raw = pick(body, ['exclude_from_finance', 'excludeFromFinance'])
+            return raw === true || raw === 1 || raw === '1' || raw === 'true' ? 1 : 0
+          })()
+        : Number(existing.exclude_from_finance ?? 0)
       const now = ctx.nowMs()
       ctx.db
         .prepare(
           `UPDATE contracts SET contract_no = ?, customer_name = ?, project_name = ?,
-             signing_entity = ?, total_amount = ?, sign_date = ?, status = ?, source_ref = ?,
+             signing_entity = ?, total_amount = ?, sign_date = ?, status = ?, exclude_from_finance = ?, source_ref = ?,
              file_hash = ?, note = ?
            WHERE id = ?`,
         )
@@ -324,6 +334,7 @@ export function registerLedgerRoutes(router: Router, _appCtx: AppContext): void 
           totalAmount,
           signDate,
           status,
+          excludeFromFinance,
           sourceRef,
           fileHash,
           note,
@@ -337,7 +348,7 @@ export function registerLedgerRoutes(router: Router, _appCtx: AppContext): void 
           target_type: 'contract',
           target_id: id,
           summary: `更新合同 #${id}`,
-          snapshot: { before: existing, after: { customer_name: customerName, project_name: projectName, total_amount: totalAmount, status } },
+          snapshot: { before: existing, after: { customer_name: customerName, project_name: projectName, total_amount: totalAmount, status, exclude_from_finance: excludeFromFinance } },
         },
         now,
       )

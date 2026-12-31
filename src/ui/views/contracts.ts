@@ -26,6 +26,7 @@ var CT_HTML='<div class="tv-workbook" id="ctWb">'
  +'<input class="tv-input" id="ctEntity" placeholder="签约主体" style="width:110px">'
  +'<label class="tv-check"><input type="checkbox" id="ctOnlyOverdue">逾期节点</label>'
  +'<label class="tv-check"><input type="checkbox" id="ctOnlyInvUnpaid">已开票未回款</label>'
+ +'<label class="tv-check"><input type="checkbox" id="ctHideExcl">隐藏仅展示合同</label>'
  +'<span style="flex:1"></span>'
  +'<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" id="ctPickBtn">导入发票</button>'
  +'<input type="file" id="ctFile" multiple hidden accept="image/*,.pdf,.txt,.csv,.xlsx,.xls">'
@@ -161,6 +162,7 @@ async function ctRenderView(root){
   }
   bindFilter('ctSearch','input');bindFilter('ctEntity','input');
   bindFilter('ctOnlyOverdue','change');bindFilter('ctOnlyInvUnpaid','change');
+  var heEl=$('#ctHideExcl');if(heEl)heEl.addEventListener('change',ctRenderSheet);
   var tabs=$('#ctWbSheets');
   if(tabs)tabs.onclick=function(ev){
     var b=ev.target&&ev.target.closest?ev.target.closest('[data-ct-sheet]'):null;
@@ -189,6 +191,14 @@ async function ctRenderView(root){
       var ceid=Number(cedit.getAttribute('data-wb-cedit'));
       var crow=(ctState.wb.summary||[]).filter(function(x){return Number(x.id)===ceid})[0];
       if(crow)ctEditContractModal(crow);return;
+    }
+    var cexcl=t.closest('[data-wb-cexcl]');
+    if(cexcl){
+      var xid=Number(cexcl.getAttribute('data-wb-cexcl')),xnext=Number(cexcl.getAttribute('data-wb-cexcl-next')||'0');
+      TV.api('PUT','/api/contracts/'+xid,{exclude_from_finance:xnext}).then(function(){
+        TV.toast(xnext?'已设为仅展示（不纳入财务核算）':'已恢复纳入财务核算','ok');ctLoadAll();
+        if(Number(ctState.activeCid)===xid)ctOpenDrawer(xid);
+      }).catch(function(e){TV.toast((e&&e.message)||'更新失败','err')});return;
     }
     var ie=t.closest('[data-wb-invedit]');
     if(ie){

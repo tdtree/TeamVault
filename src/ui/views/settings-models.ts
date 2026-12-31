@@ -15,9 +15,6 @@ function stAiCardHtml(){
    +'<p class="tv-muted">四组模型均可配置主通道与备用通道，主通道失败时按顺序自动切换；密钥加密保存且不回显。扫描页识字按每日页数预算熔断。</p>'
    +'<div id="stMpMount"></div>'
    +'<div id="stBindMount"></div>'
-   +'<div class="tv-model-fields" style="margin-top:10px">'
-   +'<label class="tv-model-row"><span class="tv-muted">发票账龄预警天数</span><input class="tv-input" id="stAgingDays" type="number" min="0"></label>'
-   +'</div>'
    +'<details style="margin-top:10px;border:1px solid var(--border);border-radius:8px;padding:6px 10px"><summary style="cursor:pointer;color:var(--muted);font-weight:600">高级参数（默认自动）</summary>'
    +'<div class="tv-model-fields" style="margin-top:8px">'
    +'<label class="tv-model-row"><span class="tv-muted">相似度阈值（0-1）</span><input class="tv-input" id="stSimilarity" type="number" step="0.01" min="0" max="1"></label>'
@@ -45,7 +42,6 @@ function stFillAiFields(s){
   set('stSimilarity',s[K_SIM]!=null?s[K_SIM]:'');
   set('stMaxPages',s[K_MAX_PAGES]!=null?s[K_MAX_PAGES]:'');
   set('stDailyBudget',s[K_BUDGET]!=null?s[K_BUDGET]:'');
-  set('stAgingDays',s[K_AGING]!=null?s[K_AGING]:'');
   set('stScanMin',s[K_SCAN]!=null?s[K_SCAN]:'');
   set('stMaxIngest',s[K_MAX_INGEST]!=null?s[K_MAX_INGEST]:0);
   set('stOcrConc',s[K_CONC]!=null?s[K_CONC]:3);
@@ -54,7 +50,7 @@ function stFillAiFields(s){
     var used=Number(s[K_TODAY]||0),budget=Number(s[K_BUDGET]||0),cap=Number(s[K_MAX_PAGES]||0);
     var budgetTxt=budget>0?('今日已用识字页数：'+used+' / '+budget+' 页'):('今日已用识字页数：'+used+' 页 · 每日预算不限制');
     var capTxt=cap>0?('单文件上限 '+cap+' 页'):'单文件上限不限制';
-    info.textContent=budgetTxt+' · '+capTxt+' · 发票账龄预警 '+(s[K_AGING]||60)+' 天';
+    info.textContent=budgetTxt+' · '+capTxt;
   }
   if(typeof stV2Fill==='function')stV2Fill(s);
 }
@@ -67,7 +63,6 @@ async function stSaveBudget(){
   payload[K_SIM]=Number(val('stSimilarity')||0.5);
   payload[K_MAX_PAGES]=Number(val('stMaxPages'));
   payload[K_BUDGET]=Number(val('stDailyBudget'));
-  payload[K_AGING]=Number(val('stAgingDays'));
   payload[K_SCAN]=Number(val('stScanMin')||3);
   payload[K_MAX_INGEST]=Number(val('stMaxIngest')||0);
   var conc=Number(val('stOcrConc')||3);

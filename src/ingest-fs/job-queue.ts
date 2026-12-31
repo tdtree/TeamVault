@@ -12,6 +12,7 @@ import {
 } from '../kb/vec-index.js'
 import { float32ToBlob, toFloat32Normalized } from '../kb/vector.js'
 import { getManualPublicSpace } from '../ledger/db.js'
+import { autoTagFiles } from '../ledger/file-tagger.js'
 import { autoSyncSectorReportsAfterScan } from '../ledger/sector-reports.js'
 import type { IngestJobRow, IngestJobStatus, IngestJobType, MountSpaceRow } from '../ledger/types.js'
 import { resolveBlobPath, sha256Buffer } from '../perf/stream-blob.js'
@@ -1351,8 +1352,8 @@ async function processBlobImport(
           ingestMode: mode,
         })
         if (cbResult && cbResult.draftId) draftId = Number(cbResult.draftId)
-      } catch {
-        /* 台账草稿失败不阻断知识库入库 */
+      } catch (err: any) {
+        console.warn(`[ingest-job] 上传文件 #${jobId} 台账提取失败（不阻断知识库入库）：${String(err?.message ?? err)}`)
       }
     }
   }
@@ -1468,6 +1469,11 @@ async function processBlobImport(
   const stage2 = applyCheckpoint(docId, draftId)
   if (stage2 !== 'ok') return stage2
 
+  try {
+    autoTagFiles(db, { spaceId, limit: 100, now: Date.now() })
+  } catch (err: any) {
+    console.warn(`[auto-tag] 上传任务 #${jobId} 自动打标失败：${String(err?.message ?? err)}`)
+  }
   const finalParts = [autoRaiseNotice, embedWarning].filter(Boolean)
   const finalErrorMsg = finalParts.length > 0 ? sanitizeError(finalParts.join('；')) : ''
   db.prepare(

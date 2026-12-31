@@ -34,7 +34,9 @@ import {
 } from '../ledger/ai-reports.js'
 import type { Db } from '../ledger/db.js'
 import { writeAuditLog } from '../ledger/db.js'
-import { createDraft } from '../ledger/drafts.js'
+import { confirmDraft, createDraft } from '../ledger/drafts.js'
+import { exportAiLedgerWorkbooks, isAiAutoCommitEnabled } from '../ledger/ai-ledger-export.js'
+import { validateDraft } from './draft-validator.js'
 import { todayDateString } from '../ledger/queries.js'
 import type { LlmClient } from './llm-client.js'
 import { callLlmJson, recordAiCallLog, resolveConfiguredLlm } from './llm-json.js'
@@ -571,14 +573,35 @@ interface ExtractOutput {
     confidence: number
   }>
   financial_draft_candidates?: Array<{
-    record_type: 'contract' | 'invoice' | 'payment' | 'quote' | 'deposit' | 'subcontract'
+    record_type:
+      | 'contract'
+      | 'invoice'
+      | 'payment'
+      | 'quote'
+      | 'deposit'
+      | 'subcontract'
+      | 'bank_flow'
+      | 'branch_fee'
+      | 'registered_staff'
+      | 'company_cert'
     summary: string
     fields: Record<string, unknown>
     confidence?: number
   }>
 }
 
-const FIN_DRAFT_TYPES = new Set(['contract', 'invoice', 'payment', 'quote', 'deposit', 'subcontract'])
+const FIN_DRAFT_TYPES = new Set([
+  'contract',
+  'invoice',
+  'payment',
+  'quote',
+  'deposit',
+  'subcontract',
+  'bank_flow',
+  'branch_fee',
+  'registered_staff',
+  'company_cert',
+])
 
 async function runStageExtract(
   db: Db,
@@ -786,8 +809,9 @@ JSON 格式：
         affectedBoardIds.add(board.id)
       }
 
-      // 财务红线：敏感单据一律先进 pending_drafts，绝不直写正式财务表
+      // 财务红线：敏感单据一律先校验后入 pending_drafts；仅显式开启 ai_auto_commit_ledger 且字段齐全无重复警告才经 confirmDraft 自动入账
       if (allowFinDrafts && res.value.financial_draft_candidates?.length) {
+        const autoCommitOn = isAiAutoCommitEnabled(db)
         for (const cand of res.value.financial_draft_candidates.slice(0, 3)) {
           const rt = asText(cand?.record_type).toLowerCase()
           if (!FIN_DRAFT_TYPES.has(rt) || !cand?.fields || typeof cand.fields !== 'object') continue
@@ -796,6 +820,11 @@ JSON 格式：
             .get(rt, sourceRef)
           if (existsDraft) continue
           try {
+            const validated = validateDraft(
+              rt,
+              { ...(cand.fields as Record<string, any>), source_ref: sourceRef, file_hash: doc.content_hash },
+              { today: opts.today },
+            )
             const dr = createDraft(db, {
               source_origin: 'nas_auto',
               space_id: doc.space_id,
@@ -803,13 +832,66 @@ JSON 格式：
               file_hash: doc.content_hash,
               record_type: rt as any,
               summary: asText(cand.summary) || `${doc.title}`,
-              fields: { ...(cand.fields as Record<string, any>), source_ref: sourceRef, file_hash: doc.content_hash },
+              fields: { ...validated.fields, source_ref: sourceRef, file_hash: doc.content_hash },
               confidence: Number.isFinite(Number(cand.confidence)) ? Number(cand.confidence) : 0.75,
               created_by: user.username,
             })
-            if (!dr.skipped && dr.draft) stats.draftsCreated++
-          } catch {
-            /* 字段不足则忽略草稿创建 */
+            if (!dr.skipped && dr.draft) {
+              stats.draftsCreated++
+              const dupWarn = asText(dr.draft.duplicate_warning)
+              if (autoCommitOn && validated.missing_fields.length === 0 && !dupWarn) {
+                const committed = confirmDraft(db, Number(dr.draft.id), { username: 'ai_auto' })
+                let exportOk = false
+                if (opts.dataDir) {
+                  try {
+                    exportAiLedgerWorkbooks(db, opts.dataDir)
+                    exportOk = true
+                  } catch (expErr: any) {
+                    try {
+                      writeAuditLog(db, {
+                        username: 'ai_auto',
+                        action: 'ai_auto_export_failed',
+                        target_type: 'ai_ledger',
+                        target_id: dr.draft.id,
+                        summary: `报表流水线自动入账导出 Excel 失败：${String(expErr?.message ?? expErr)}`,
+                      })
+                    } catch {
+                      /* ignore audit failure */
+                    }
+                  }
+                }
+                try {
+                  writeAuditLog(db, {
+                    username: 'ai_auto',
+                    action: 'ai_auto_commit',
+                    target_type: 'pending_draft',
+                    target_id: dr.draft.id,
+                    summary: `AI 报表流水线自动入账：${rt} #${committed.record_id}`,
+                    snapshot: {
+                      record_type: rt,
+                      source_origin: 'nas_auto',
+                      committed_record_id: committed.record_id,
+                      export_ok: exportOk,
+                    },
+                  })
+                } catch {
+                  /* ignore audit failure */
+                }
+              }
+            }
+          } catch (candErr: any) {
+            try {
+              writeAuditLog(db, {
+                username: user.username,
+                action: 'report_draft_error',
+                target_type: 'pending_draft',
+                target_id: doc.id,
+                summary: `报表抽取生成草稿失败（${rt} / ${doc.title}）：${String(candErr?.message ?? candErr)}`,
+                snapshot: { doc_id: doc.id, record_type: rt, source_ref: sourceRef },
+              })
+            } catch {
+              /* ignore audit failure */
+            }
           }
         }
       }

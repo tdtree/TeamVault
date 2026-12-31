@@ -22,19 +22,19 @@ export const BUILTIN_FILE_TAGS: TagCatalogEntry[] = [
   { code: 'branch_fees', name: '分公司管理费', kind: 'builtin' },
   { code: 'quotes', name: '历史报价', kind: 'builtin' },
   { code: 'aliases', name: '客户主体别名', kind: 'builtin' },
-  { code: 'contract_drafter', name: '合同起草', kind: 'builtin' },
-  { code: 'kb_docs', name: '知识库文档', kind: 'builtin' },
-  { code: 'doc_templates', name: 'Word 模板库', kind: 'builtin' },
+  { code: 'contract_drafter', name: '模板与合同起草', kind: 'builtin' },
+  { code: 'kb_docs', name: '通用知识库', kind: 'builtin' },
+  { code: 'doc_templates', name: '模板与合同起草', kind: 'builtin' },
   { code: 'company_certs', name: '企业证照', kind: 'builtin' },
   { code: 'registered_staff', name: '注册人员', kind: 'builtin' },
   { code: 'employees', name: '员工档案', kind: 'builtin' },
-  { code: 'cert_packager', name: '证照打包', kind: 'builtin' },
-  { code: 'outputs', name: '部门成果库', kind: 'builtin' },
+  { code: 'cert_packager', name: '投标证照打包', kind: 'builtin' },
+  { code: 'outputs', name: '部门成品库', kind: 'builtin' },
   { code: 'private_ledger', name: '私账记账', kind: 'builtin' },
-  { code: 'design_standards', name: '规范查询', kind: 'builtin' },
-  { code: 'design_deliverables', name: '项目成果查询', kind: 'builtin' },
-  { code: 'design_vendors', name: '委外名录', kind: 'builtin' },
-  { code: 'design_issues', name: '技术问题库', kind: 'builtin' },
+  { code: 'design_standards', name: '设计规范库', kind: 'builtin' },
+  { code: 'design_deliverables', name: '设计图纸成果', kind: 'builtin' },
+  { code: 'design_vendors', name: '委外分包名录', kind: 'builtin' },
+  { code: 'design_issues', name: '审图与技术问题', kind: 'builtin' },
   { code: 'design_schedule', name: '人员排期', kind: 'builtin' },
   { code: MISC_TAG_CODE, name: '其他杂类', kind: 'misc', description: '暂不归入业务标签的通用资料' },
 ]
@@ -210,6 +210,7 @@ export function autoTagFiles(
     title: string
     relPath: string
     ext: string
+    snippet: string
     spaceId: number | null
     deptId: number | null
   }> = []
@@ -226,7 +227,11 @@ export function autoTagFiles(
   }
   const nasRows = db
     .prepare(
-      `SELECT f.space_id, f.rel_path, f.file_ext, s.department_id
+      `SELECT f.space_id, f.rel_path, f.file_ext, s.department_id,
+              (SELECT SUBSTR(d.content_md, 1, 240)
+                 FROM kb_documents d
+                WHERE d.indexed_file_id = f.id AND d.enabled = 1
+                ORDER BY d.updated_at DESC, d.id DESC LIMIT 1) AS snippet
        FROM indexed_files f
        JOIN mount_spaces s ON s.id = f.space_id
        WHERE ${nasConds.join(' AND ')}
@@ -237,6 +242,7 @@ export function autoTagFiles(
     rel_path: string
     file_ext: string
     department_id: number | null
+    snippet: string | null
   }>
   for (const r of nasRows) {
     const clean = r.rel_path.replace(/\\/g, '/')
@@ -246,6 +252,7 @@ export function autoTagFiles(
       title,
       relPath: r.rel_path,
       ext: r.file_ext,
+      snippet: asText(r.snippet),
       spaceId: Number(r.space_id),
       deptId: r.department_id ? Number(r.department_id) : null,
     })
@@ -263,7 +270,7 @@ export function autoTagFiles(
   }
   const docRows = db
     .prepare(
-      `SELECT id, space_id, department_id, title, source_path
+      `SELECT id, space_id, department_id, title, source_path, SUBSTR(content_md, 1, 240) AS snippet
        FROM kb_documents WHERE ${docConds.join(' AND ')} ORDER BY updated_at DESC LIMIT ?`,
     )
     .all(...docParams, Math.min(500, limit)) as Array<{
@@ -272,6 +279,7 @@ export function autoTagFiles(
     department_id: number | null
     title: string
     source_path: string
+    snippet: string | null
   }>
   for (const d of docRows) {
     const sp = asText(d.source_path)
@@ -281,6 +289,7 @@ export function autoTagFiles(
       title: d.title,
       relPath: sp,
       ext: '',
+      snippet: asText(d.snippet),
       spaceId: d.space_id ? Number(d.space_id) : null,
       deptId: d.department_id ? Number(d.department_id) : null,
     })
@@ -311,6 +320,7 @@ export function autoTagFiles(
         title: c.title,
         relPath: c.relPath,
         ext: c.ext,
+        snippet: c.snippet,
         customTags,
       })
       delAuto.run(c.sourceRef)

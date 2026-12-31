@@ -22,16 +22,15 @@ function $(s,r){return (r||document).querySelector(s)}
 function $$(s,r){return Array.prototype.slice.call((r||document).querySelectorAll(s))}
 function ic(name,fb){try{return (typeof TV.icon==='function'&&TV.icon(name))||fb||''}catch(e){return fb||''}}
 var PLUGIN_LABEL={
-  _report:'部门实时报表',
+  _report:'数据总览',
   deposits:'保证金追踪',project_tracking:'项目持续跟进',
   contracts:'合同与收款',invoices:'发票与账龄',bank_flows:'银行流水',branch_fees:'分公司管理费',
-  quotes:'历史报价',aliases:'客户主体别名',contract_drafter:'模板与合同起草',kb_docs:'知识库文档',nas_spaces:'NAS 空间',
-  doc_templates:'模板与合同起草',company_certs:'企业证照',registered_staff:'注册人员',employees:'员工档案',cert_packager:'证照打包',outputs:'部门成果库',private_ledger:'私账记账',
-  design_standards:'规范查询',design_deliverables:'项目成果查询',design_vendors:'委外名录',design_issues:'技术问题库',design_schedule:'人员排期'
+  quotes:'历史报价',aliases:'客户主体别名',contract_drafter:'模板与合同起草',kb_docs:'通用知识库',nas_spaces:'NAS 空间',
+  doc_templates:'模板与合同起草',company_certs:'企业证照',registered_staff:'注册人员',employees:'员工档案',cert_packager:'投标证照打包',outputs:'部门成品库',private_ledger:'私账记账',
+  design_standards:'设计规范库',design_deliverables:'设计图纸成果',design_vendors:'委外分包名录',design_issues:'审图与技术问题',design_schedule:'人员排期'
 };
 var REPORT_PLUGINS={
-  contracts:true,invoices:true,quotes:true,deposits:true,project_tracking:true,
-  bank_flows:true,branch_fees:true,design_deliverables:true,design_schedule:true
+  contracts:true,invoices:true,quotes:true,deposits:true,project_tracking:true,design_schedule:true
 };
 var SINGLE_SHEET_MAP={
   contracts:'fin_contracts',invoices:'fin_details',quotes:'biz_ops',
@@ -79,7 +78,9 @@ function renderPanel(container){
   if(plugin==='_report'&&TV.sectorReports&&TV.sectorReports.renderDeptPanel){TV.sectorReports.renderDeptPanel(panel,dp.dept);return}
   if(SINGLE_SHEET_MAP[plugin]&&TV.sectorReports&&TV.sectorReports.renderDeptPanel){
     var targetTab=SINGLE_SHEET_MAP[plugin];
-    TV.sectorReports.renderDeptPanel(panel,dp.dept,{deptId:dp.dept.id,singleSheet:true,defaultTab:targetTab,allowedTabs:[targetTab]});
+    var rOpts={deptId:dp.dept.id,singleSheet:true,defaultTab:targetTab,allowedTabs:[targetTab]};
+    if(plugin==='invoices')rOpts.defaultFinSub='invoices';
+    TV.sectorReports.renderDeptPanel(panel,dp.dept,rOpts);
     return;
   }
   if(plugin==='bank_flows'&&TV.deptFinance&&TV.deptFinance.bankPanel){TV.deptFinance.bankPanel(panel,dp.dept);return}

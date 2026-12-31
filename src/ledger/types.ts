@@ -220,6 +220,7 @@ export interface ContractRow {
   total_amount: number
   sign_date: string
   status: ContractStatus
+  exclude_from_finance?: number
   source_ref: string
   file_hash: string
   note: string
@@ -281,6 +282,7 @@ export interface ContractProgressRow {
   total_amount: number
   sign_date: string
   status: ContractStatus
+  exclude_from_finance?: number
   source_ref: string
   note: string
   invoiced_amount: number

@@ -16,6 +16,7 @@ import type { Db } from './db.js'
 import { writeAuditLog } from './db.js'
 import { normalizeName } from './dedup.js'
 import { confirmDraft, createDraft } from './drafts.js'
+import { scoreContractsForRecord } from './matcher.js'
 import { createProjectChange, listProjectChanges, listProjectTracksEnriched, upsertProjectTrack } from './project-tracks.js'
 import { listAliases, listQuotes, todayDateString } from './queries.js'
 import { getContractWorkbook } from './workbook.js'
@@ -329,7 +330,37 @@ export function getSectorReportsHub(
        ORDER BY s.updated_at DESC LIMIT 200`,
     )
     .all() as any[]
+  // 用真实存在的 project_tracks.department_id 建立合同/项目归属映射，阻断跨部门 staffing 泄露
+  const trackDeptByContractId = new Map<number, number>()
+  const trackDeptByProjectName = new Map<string, number>()
+  const trackDeptRows = db
+    .prepare(`SELECT contract_id, project_name, department_id FROM project_tracks WHERE department_id IS NOT NULL`)
+    .all() as Array<{ contract_id: number | null; project_name: string; department_id: number }>
+  for (const td of trackDeptRows) {
+    const did = Number(td.department_id)
+    if (!Number.isInteger(did) || did <= 0) continue
+    if (td.contract_id && Number(td.contract_id) > 0) {
+      trackDeptByContractId.set(Number(td.contract_id), did)
+    }
+    const pn = normalizeName(td.project_name)
+    if (pn) trackDeptByProjectName.set(pn, did)
+  }
   for (const s of subRows) {
+    const linkedDeptId =
+      trackDeptByContractId.get(Number(s.contract_id)) ??
+      trackDeptByProjectName.get(normalizeName(s.project_name)) ??
+      null
+    if (!isAdmin) {
+      if (deptFilter) {
+        if (linkedDeptId !== deptFilter) continue
+      } else if (linkedDeptId !== null) {
+        if (!allowedDeptIds.has(linkedDeptId)) continue
+      } else if (!canViewFinance) {
+        continue
+      }
+    } else if (deptFilter && linkedDeptId !== deptFilter) {
+      continue
+    }
     if (search) {
       const hay = `${s.project_name} ${s.vendor_name} ${s.specialty}`.toLowerCase()
       if (!hay.includes(search.toLowerCase())) continue
@@ -1000,10 +1031,66 @@ export async function syncReportsFromMountedKb(
         const amtM = /(?:保证金金额|缴纳金额|保函金额|押金金额|金额|实缴)[：:\s¥￥]*([0-9]+(?:,[0-9]{3})*(?:\.[0-9]+)?\s*万?(?:元|圆)?)/.exec(content)
         const paidAmount = amtM ? parseMoneyFromText(amtM[1]) : null
         const paidDateM = /(?:缴纳日期|付款日期|支付日期|汇款日期|开具日期|打款日期)[：:\s]*(\d{4}[-/.年]\d{1,2}[-/.月]\d{1,2}日?)/.exec(content)
-        const returnDateM = /(?:应退日期|预计退回日期|退还日期|到期日|截止退回|有效期至)[：:\s]*(\d{4}[-/.年]\d{1,2}[-/.月]\d{1,2}日?)/.exec(content)
+        const returnDateM = /(?:应退日期|预计退回日期|到期日|截止退回|有效期至)[：:\s]*(\d{4}[-/.年]\d{1,2}[-/.月]\d{1,2}日?)/.exec(content)
         const condM = /(?:退回条件|退还条件|退款条件)[：:\s]+([^\n\r。；;]{2,80})/.exec(content)
+        const returnedAmtM = /(?:(?:已退回|已退还|退回|退还|实退)金额|已退回|已退还|实退)[：:\s¥￥]*([0-9]+(?:,[0-9]{3})*(?:\.[0-9]+)?\s*万?(?:元|圆)?)/.exec(content)
+        const returnedDateM = /(?:实际退回日期|实际退还日期|退回日期|退款日期|退还日期)[：:\s]*(\d{4}[-/.年]\d{1,2}[-/.月]\d{1,2}日?)/.exec(content)
+        const hasNegatedRefund = /(?:未退回|未退还|尚未退回|尚未退还|待退回|待退还|逾期未退|暂未退)/.test(content)
+        const hasFullRefundPhrase =
+          !hasNegatedRefund &&
+          /(?:已全部退回|已全额退还|已全额退回|已退清|已退还完毕|退回状态[：:\s]*已退|保证金已退回|保证金已退还)/.test(content)
+        const parsedReturnedAmt = returnedAmtM ? parseMoneyFromText(returnedAmtM[1]) : null
+        const returnedAmount =
+          parsedReturnedAmt !== null
+            ? parsedReturnedAmt
+            : hasFullRefundPhrase && paidAmount !== null
+              ? paidAmount
+              : 0
+        const returnedDate = parseDateSafe(returnedDateM ? returnedDateM[1] : '') || ''
+        const depositStatus =
+          paidAmount !== null && paidAmount > 0 && returnedAmount >= paidAmount
+            ? 'returned'
+            : returnedAmount > 0
+              ? 'partial'
+              : hasFullRefundPhrase
+                ? 'returned'
+                : 'unreturned'
+
+        // 关联合同：先精确/唯一匹配项目名，再回退高置信度打分
+        let contractId: number | null = null
+        if (projectName) {
+          const exactHits = db
+            .prepare(`SELECT id FROM contracts WHERE project_name = ? ORDER BY id DESC LIMIT 2`)
+            .all(projectName) as Array<{ id: number }>
+          if (exactHits.length === 1) contractId = Number(exactHits[0].id)
+          if (!contractId) {
+            const normTarget = normalizeName(projectName)
+            if (normTarget.length >= 2) {
+              const allC = db
+                .prepare(`SELECT id, project_name FROM contracts ORDER BY id DESC LIMIT 500`)
+                .all() as Array<{ id: number; project_name: string }>
+              const normHits = allC.filter((c) => normalizeName(c.project_name) === normTarget)
+              if (normHits.length === 1) contractId = Number(normHits[0].id)
+            }
+          }
+        }
+        if (!contractId) {
+          const matched = scoreContractsForRecord(db, {
+            record_type: 'invoice',
+            fields: {
+              project_name: projectName,
+              customer_name: payeeM ? payeeM[1].trim() : '',
+              amount: paidAmount ?? undefined,
+              summary: doc.title,
+            },
+          })
+          if (matched.auto_selected && matched.suggested_contract_id !== null) {
+            contractId = matched.suggested_contract_id
+          }
+        }
 
         const fields: Record<string, any> = {
+          contract_id: contractId,
           department_id: rawDocDeptId ?? spaceDeptId ?? effectiveDeptId ?? null,
           deposit_type: depositType,
           project_name: projectName,
@@ -1013,6 +1100,9 @@ export async function syncReportsFromMountedKb(
           paid_date: parseDateSafe(paidDateM ? paidDateM[1] : '') || asText(doc.file_mtime_date) || '',
           expected_return_date: parseDateSafe(returnDateM ? returnDateM[1] : '') || '',
           return_condition: condM ? condM[1].trim() : '',
+          returned_amount: returnedAmount,
+          returned_date: returnedDate,
+          status: depositStatus,
           source_ref: sourceRef,
           paid_source_ref: sourceRef,
           file_hash: contentHash,
@@ -1069,8 +1159,32 @@ export async function syncReportsFromMountedKb(
           const matchedContract = db
             .prepare(`SELECT id FROM contracts WHERE project_name = ? ORDER BY id DESC LIMIT 1`)
             .get(projectName) as { id: number } | undefined
+          let subContractId: number | null = matchedContract ? Number(matchedContract.id) : null
+          if (!subContractId) {
+            const normTarget = normalizeName(projectName)
+            if (normTarget.length >= 2) {
+              const allC = db
+                .prepare(`SELECT id, project_name FROM contracts ORDER BY id DESC LIMIT 500`)
+                .all() as Array<{ id: number; project_name: string }>
+              const normHits = allC.filter((c) => normalizeName(c.project_name) === normTarget)
+              if (normHits.length === 1) subContractId = Number(normHits[0].id)
+            }
+          }
+          if (!subContractId) {
+            const matched = scoreContractsForRecord(db, {
+              record_type: 'invoice',
+              fields: {
+                project_name: projectName,
+                amount: subAmount,
+                summary: doc.title,
+              },
+            })
+            if (matched.auto_selected && matched.suggested_contract_id !== null) {
+              subContractId = matched.suggested_contract_id
+            }
+          }
           const fields: Record<string, any> = {
-            contract_id: matchedContract ? Number(matchedContract.id) : null,
+            contract_id: subContractId,
             project_name: projectName,
             vendor_name: vendorName,
             specialty: specM ? specM[1].trim() : '',

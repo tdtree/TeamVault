@@ -1459,6 +1459,7 @@ export function listAllExpirations(db: Db, today?: string): FiveCategoryAlerts {
        FROM contract_milestones m
        JOIN contracts c ON c.id = m.contract_id
        WHERE m.status = 'pending' AND m.due_date != '' AND m.due_date <= ?
+         AND COALESCE(c.exclude_from_finance, 0) = 0
        ORDER BY m.due_date ASC, m.id ASC LIMIT ?`,
     )
     .all(cutoff, maxScan) as any[]
@@ -1484,6 +1485,7 @@ export function listAllExpirations(db: Db, today?: string): FiveCategoryAlerts {
     .prepare(
       `SELECT * FROM v_contract_progress
        WHERE invoiced_unpaid > 0 AND oldest_invoice_days >= ?
+         AND COALESCE(exclude_from_finance, 0) = 0
        ORDER BY oldest_invoice_days DESC, invoiced_unpaid DESC, id DESC LIMIT ?`,
     )
     .all(alertDays, maxScan) as any[]
@@ -1510,6 +1512,7 @@ export function listAllExpirations(db: Db, today?: string): FiveCategoryAlerts {
            AND (d.paid_amount - d.returned_amount) > 0
            AND d.expected_return_date != ''
            AND d.expected_return_date < ?
+           AND (c.id IS NULL OR COALESCE(c.exclude_from_finance, 0) = 0)
          ORDER BY d.expected_return_date ASC, d.id ASC
          LIMIT 100`,
       )
