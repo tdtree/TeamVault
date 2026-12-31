@@ -172,6 +172,27 @@ export interface PolicySpaceInput {
   allowCloudOcr?: number | boolean
   autoPromoteByTag?: number | boolean
   allowImageOcr?: number | boolean
+  extraLedgerTags?: Iterable<string>
+}
+
+export function loadLedgerExtraTags(db: Database.Database): string[] {
+  try {
+    const row = db.prepare(`SELECT ledger_extra_tags_json FROM app_settings WHERE id = 1`).get() as
+      | { ledger_extra_tags_json?: string | null }
+      | undefined
+    const raw = String(row?.ledger_extra_tags_json ?? '').trim()
+    if (!raw) return []
+    const parsed = JSON.parse(raw)
+    if (!Array.isArray(parsed)) return []
+    const out: string[] = []
+    for (const v of parsed) {
+      const code = String(v ?? '').trim()
+      if (code && code !== '_pending' && !out.includes(code)) out.push(code)
+    }
+    return out
+  } catch {
+    return []
+  }
 }
 
 export function isImageCandidateExt(ext: string): boolean {
@@ -361,7 +382,11 @@ export function loadDetailedTagMapForSpace(
   return out
 }
 
-export function toPolicySpaceInput(space: Partial<MountSpaceRow>, overrideAllowCloudOcr?: boolean): PolicySpaceInput {
+export function toPolicySpaceInput(
+  space: Partial<MountSpaceRow>,
+  overrideAllowCloudOcr?: boolean,
+  db?: Database.Database,
+): PolicySpaceInput {
   const allowOcr =
     overrideAllowCloudOcr !== undefined ? overrideAllowCloudOcr : Number(space.allow_cloud_ocr ?? 1) === 1
   return {
@@ -370,6 +395,7 @@ export function toPolicySpaceInput(space: Partial<MountSpaceRow>, overrideAllowC
     allowCloudOcr: allowOcr,
     autoPromoteByTag: false,
     allowImageOcr: allowOcr,
+    ...(db ? { extraLedgerTags: loadLedgerExtraTags(db) } : {}),
   }
 }
 
@@ -397,7 +423,8 @@ export function resolveIndexPolicy(
   const matchedRuleId = matchedRule ? Number(matchedRule.id) : null
 
   const tagCodes = Array.isArray(file.tagCodes) ? file.tagCodes : extractTagCodesForFile(relNorm, ext)
-  const hasLedgerTag = tagCodes.some((c) => LEDGER_WHITELIST_TAGS.has(c))
+  const extraSet = space.extraLedgerTags ? new Set(space.extraLedgerTags) : null
+  const hasLedgerTag = tagCodes.some((c) => LEDGER_WHITELIST_TAGS.has(c) || Boolean(extraSet?.has(c)))
 
   const finalize = (
     policy: Omit<ResolvedIndexPolicy, 'contextNote' | 'matchedRuleId' | 'matchedTagCodes'>,

@@ -148,7 +148,7 @@ function applySpacePolicyChange(
   const spaceId = Number(space.id)
   if (!Number.isInteger(spaceId) || spaceId <= 0) return out
   const compiled = compileSpaceRules(loadSpaceIndexRules(db, spaceId))
-  const policySpace = toPolicySpaceInput(space)
+  const policySpace = toPolicySpaceInput(space, undefined, db)
   const tagMap = loadDetailedTagMapForSpace(db, spaceId)
   const ragIgnoreRules = loadRagIgnoreSafe(space.host_mount_path)
 
@@ -1718,7 +1718,7 @@ export function registerSpacesRoutes(router: Router, _appCtx: AppContext): void 
         indexLevelOverride: fileRow?.index_level_override ?? null,
         tagCodes,
       },
-      toPolicySpaceInput(space),
+      toPolicySpaceInput(space, undefined, ctx.db),
       compiled,
       ragIgnoreRules,
     )
@@ -2377,7 +2377,7 @@ export function registerSpacesRoutes(router: Router, _appCtx: AppContext): void 
       if (remaining <= 0) continue
 
       const compiled = compileSpaceRules(loadSpaceIndexRules(ctx.db, spaceId))
-      const policySpace = toPolicySpaceInput(space)
+      const policySpace = toPolicySpaceInput(space, undefined, ctx.db)
       const tagMap = loadDetailedTagMapForSpace(ctx.db, spaceId)
       const ragIgnoreRules = loadRagIgnoreSafe(space.host_mount_path)
       const files = ctx.db
@@ -2564,7 +2564,7 @@ export function registerSpacesRoutes(router: Router, _appCtx: AppContext): void 
 
     const spaceRules = loadSpaceIndexRules(ctx.db, id)
     const compiledRules = compileSpaceRules(spaceRules)
-    const policySpace = toPolicySpaceInput(space)
+    const policySpace = toPolicySpaceInput(space, undefined, ctx.db)
     const cleanupPolicy = readRagCleanupPolicy(ctx.db)
     const nowMs = ctx.nowMs()
     const directRuleByDir = new Map<string, SpaceIndexRuleRow>()
@@ -2861,7 +2861,7 @@ export function registerSpacesRoutes(router: Router, _appCtx: AppContext): void 
     const now = ctx.nowMs()
     const spaceCanScan = Number(space.enabled) === 1 && String(space.host_mount_path ?? '').trim().length > 0
     const compiled = nextLevel === null ? compileSpaceRules(loadSpaceIndexRules(ctx.db, id)) : []
-    const policySpace = toPolicySpaceInput(space)
+    const policySpace = toPolicySpaceInput(space, undefined, ctx.db)
     const tagMap = nextLevel === null ? loadDetailedTagMapForSpace(ctx.db, id) : null
     const ragIgnoreRules = nextLevel === null ? loadRagIgnoreSafe(space.host_mount_path) : null
 
@@ -3125,7 +3125,7 @@ export function registerSpacesRoutes(router: Router, _appCtx: AppContext): void 
     const tagCodes = resolveFileTagCodes(ctx.db, id, row.rel_path, row.file_ext)
     const ragIgnoreRules = loadRagIgnoreSafe(space.host_mount_path)
     const compiledRules = compileSpaceRules(loadSpaceIndexRules(ctx.db, id))
-    const policySpace = toPolicySpaceInput(space)
+    const policySpace = toPolicySpaceInput(space, undefined, ctx.db)
 
     if (nextOverride === 'ignore') {
       const docRows = ctx.db

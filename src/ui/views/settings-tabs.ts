@@ -69,6 +69,7 @@ function stLoadTab(tab){
   }
   if(tab==='ledger'){
     if(typeof stLoadAiLedger==='function')stLoadAiLedger();
+    if(typeof stLoadLedgerTagPolicy==='function')stLoadLedgerTagPolicy();
     return Promise.resolve();
   }
   if(tab==='ops'){

@@ -10,6 +10,7 @@ import { settingsDeptsJs } from './settings-depts.js'
 import { settingsUserDeptsJs } from './settings-user-depts.js'
 import { settingsRegisterJs } from './settings-register.js'
 import { settingsTabsJs } from './settings-tabs.js'
+import { settingsAiPolicyJs } from './settings-ai-policy.js'
 
 const settingsCoreJs = String.raw`
 (function(){
@@ -51,7 +52,8 @@ var ST_HTML='<div class="tv-card" id="stNotice" hidden style="margin-bottom:10px
  +'<button type="button" class="tv-btn tv-btn-ghost tv-btn-sm" id="stExportAiLedger">立即刷新导出 Excel</button>'
  +'<span class="tv-muted" id="stAiLedgerHint"></span></div>'
  +'<div id="stAiLedgerFiles" class="tv-list" style="margin-top:8px"></div>'
- +'<div id="stAiLedgerAcl" style="margin-top:10px"></div></div>'
+ +'<div id="stAiLedgerAcl" style="margin-top:10px"></div>'
+ +'<div id="stLedgerTagPolicy" style="margin-top:10px"></div></div>'
  +'<div class="tv-card st-admin" id="stRemindCard" data-sttab-panel="ops" hidden style="margin-bottom:10px"><b>到期提醒与数据热备</b>'
  +'<p class="tv-muted">每天到点把到期清单推送到群机器人，配置发票账龄预警天数，并保留最近 14 天自动热备；热备文件已剥离明文密钥。</p>'
  +'<div class="tv-grid" style="display:grid;gap:8px;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));margin-top:8px">'
@@ -239,4 +241,4 @@ async function stRender(root){
 TV.registerView('settings',{render:function(root){return stRender(root)}});
 `
 
-export const settingsViewJs = [settingsCoreJs, settingsAdminJs, settingsModelsJs, settingsMonitorJs, settingsDeptsJs, settingsUserDeptsJs, settingsRegisterJs, settingsTabsJs, '\n})();\n'].join('\n')
+export const settingsViewJs = [settingsCoreJs, settingsAdminJs, settingsModelsJs, settingsMonitorJs, settingsDeptsJs, settingsUserDeptsJs, settingsRegisterJs, settingsTabsJs, settingsAiPolicyJs, '\n})();\n'].join('\n')

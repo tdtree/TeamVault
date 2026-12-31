@@ -740,7 +740,7 @@ async function scanSpaceWithWorker(
   const tagMap = loadDetailedTagMapForSpace(db, spaceId)
   const mode = space.ingest_mode
   const baseAllowCloudOcr = opts.parserOptions?.allowCloudOcr ?? Number(space.allow_cloud_ocr) === 1
-  const policySpace = toPolicySpaceInput(space, baseAllowCloudOcr)
+  const policySpace = toPolicySpaceInput(space, baseAllowCloudOcr, db)
   const spaceDepartmentName = resolveSpaceDepartmentName(db, space)
   const limits = readScanLimits(db, opts)
   const parseSlots = createSemaphore(limits.ocrConcurrency)
@@ -1596,7 +1596,7 @@ async function runScanSpace(
 
     const mode = space.ingest_mode
     const baseAllowCloudOcr = opts.parserOptions?.allowCloudOcr ?? Number(space.allow_cloud_ocr) === 1
-    const policySpace = toPolicySpaceInput(space, baseAllowCloudOcr)
+    const policySpace = toPolicySpaceInput(space, baseAllowCloudOcr, db)
     const spaceDepartmentName = resolveSpaceDepartmentName(db, space)
     const limits = readScanLimits(db, opts)
     const parseSlots = createSemaphore(limits.ocrConcurrency)

@@ -1332,7 +1332,7 @@ async function processBlobImport(
 
     const uploadPolicy = resolveIndexPolicy(
       { relPath, fileExt: ext, fileSize },
-      toPolicySpaceInput(space, allowCloudOcr),
+      toPolicySpaceInput(space, allowCloudOcr, db),
       loadSpaceIndexRules(db, spaceId),
     )
     if (uploadPolicy.allowLedgerExtract) {
