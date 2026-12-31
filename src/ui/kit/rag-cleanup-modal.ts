@@ -86,9 +86,9 @@ function ragCleanupModal(){
           ? '<div class="tv-row" style="gap:10px;flex-wrap:wrap;align-items:center">'
             + '<b>自动清理宽限期</b>'
             + '<label class="tv-row" style="gap:4px"><span class="tv-muted">L2 全文</span><input class="tv-input" id="tvClL2" type="number" min="1" max="365" value="' + Number(p.l2Days) + '" style="width:68px"><span class="tv-muted">天</span></label>'
-            + '<label class="tv-row" style="gap:4px"><span class="tv-muted">L3 核心RAG</span><input class="tv-input" id="tvClL3" type="number" min="1" max="365" value="' + Number(p.l3Days) + '" style="width:68px"><span class="tv-muted">天</span></label>'
+            + '<label class="tv-row" style="gap:4px"><span class="tv-muted">L3 智能识字与入账</span><input class="tv-input" id="tvClL3" type="number" min="1" max="365" value="' + Number(p.l3Days) + '" style="width:68px"><span class="tv-muted">天</span></label>'
             + '<button type="button" class="tv-btn tv-btn-primary tv-btn-sm" id="tvClSavePol">保存策略</button></div>'
-          : '<b>自动清理宽限期</b>：<span class="tv-muted">L2 全文 ' + Number(p.l2Days) + ' 天 · L3 核心RAG ' + Number(p.l3Days) + ' 天</span>';
+          : '<b>自动清理宽限期</b>：<span class="tv-muted">L2 全文 ' + Number(p.l2Days) + ' 天 · L3 智能识字与入账 ' + Number(p.l3Days) + ' 天</span>';
         var sv = content.querySelector('#tvClSavePol');
         if (sv) sv.onclick = function(){
           sv.disabled = true; sv.textContent = '保存中…';

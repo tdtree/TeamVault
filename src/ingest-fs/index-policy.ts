@@ -42,6 +42,7 @@ export const LEDGER_WHITELIST_TAGS = new Set([
   'quotes',
   'company_certs',
   'registered_staff',
+  'design_vendors',
 ])
 
 export const VALID_INDEX_LEVELS = new Set<IndexLevel>(['ignore', 'meta_only', 'text_only', 'full_rag'])

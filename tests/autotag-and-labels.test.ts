@@ -32,6 +32,31 @@ describe('Track B: autoTagFiles, whitelist & unified labels', () => {
     )
     expect(pStaff.level).toBe('full_rag')
     expect(pStaff.allowLedgerExtract).toBe(true)
+
+    const pIncomeExp = resolveIndexPolicy(
+      { relPath: '中衡设计收支-2020(财务资料).xlsx', fileExt: 'xlsx' },
+      { ingestMode: 'both', indexMode: 'full_rag', allowCloudOcr: true },
+      [],
+    )
+    expect(pIncomeExp.matchedTagCodes).toContain('bank_flows')
+    expect(pIncomeExp.allowLedgerExtract).toBe(true)
+
+    const pSubDetail = resolveIndexPolicy(
+      { relPath: '各工作室分包明细.xlsx', fileExt: 'xlsx' },
+      { ingestMode: 'both', indexMode: 'full_rag', allowCloudOcr: true },
+      [],
+    )
+    expect(pSubDetail.matchedTagCodes).toContain('contracts')
+    expect(pSubDetail.allowLedgerExtract).toBe(true)
+
+    const pVendorOnly = resolveIndexPolicy(
+      { relPath: '设计部/委外名录.xlsx', fileExt: 'xlsx' },
+      { ingestMode: 'both', indexMode: 'full_rag', allowCloudOcr: true },
+      [],
+    )
+    expect(pVendorOnly.matchedTagCodes).toContain('design_vendors')
+    expect(pVendorOnly.matchedTagCodes).not.toContain('contracts')
+    expect(pVendorOnly.allowLedgerExtract).toBe(true)
   })
 
   it('autoTagFiles uses document snippet, is idempotent, and preserves manual/user_confirmed tags', () => {
